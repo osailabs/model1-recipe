@@ -2,6 +2,8 @@
 
 First architectural exploration for OSAI Labs `model1`, built **JAX-first** with static-shape XLA lowering across **NVIDIA Blackwell**, **Tenstorrent Blackhole (`p150a`)**, and **Google TPUs**.
 
+![Model 1 arch_v1 Architecture](architecture.png)
+
 ## Architectural Summary
 
 ### Core Backbone

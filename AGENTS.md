@@ -20,7 +20,7 @@ This repository is the **OSAI Labs** generation-1 frontier model monorepo (`mode
 | `packages/inference`, `evals` | Unified serving/RL rollout protocols and `model1` adapters for the eval submodules | Raw eval benchmark repos (those live in `evals/`) |
 | `stages/{pretrain,midtrain,posttrain,rl}` | Thin stage-specific objectives, curricula, chat/tool templates, RL algos, rollouts, verifiers/envs | Copy-pasted distributed trainers or cross-stage imports |
 | `recipes/` | Official, schema-validated YAML configs (`tests/test_recipes.py` validates these) | Untested scratch sweeps |
-| `experiments/<topic>/` | Fast contributor research, ablations, and prototypes before graduation | Core code depended on by `packages/` or `stages/` |
+| `experiments/<topic>/` | Fast contributor research, ablations, prototypes, and one `architecture.png` diagram per architecture experiment | Core code depended on by `packages/` or `stages/` |
 | `evals/` | Pinned Git submodules (`pretrain-eval`, `general-eval`, `sft-eval`) | Unrequested edits inside submodules |
 
 ## Non-Negotiable Rules
@@ -31,10 +31,12 @@ This repository is the **OSAI Labs** generation-1 frontier model monorepo (`mode
    - Keep heavy optional frameworks (`jax`, `torch`, `ttnn`, `vllm`) lazily imported or gated so CPU-only `uv sync --extra dev && uv run pytest` always works on any OS.
 2. **Kernel parity is mandatory:**
    - Every custom kernel (`cuda`, `triton`, `pallas`, `tt_metal`) must have a mathematical reference in `packages/kernels/src/model1/kernels/reference/` and pass `model1.kernels.parity.assert_parity`.
-3. **Zero binary blobs in Git:**
-   - Never commit weights (`.safetensors`, `.pt`, `.ckpt`), datasets (`.parquet`, `.npy`, `.tar`), or profiler traces. Commit code, YAML configs, RFCs, and content-addressed manifests.
-4. **Leave `evals/*` submodules untouched** unless the user explicitly asks to modify or bump an eval submodule.
-5. **Layer 0–2 contract changes:** Keep canonical checkpoint keys (`model1.common.checkpoint`), `ModelConfig`, and `DataManifest` backward-compatible where possible; note breaking changes in `docs/rfcs/`.
+3. **Zero large binary blobs in Git:**
+   - Never commit weights (`.safetensors`, `.pt`, `.ckpt`), datasets (`.parquet`, `.npy`, `.tar`), or profiler traces. Commit code, YAML configs, RFCs, content-addressed manifests, and lightweight architecture documentation diagrams (`architecture.png`).
+4. **One architecture diagram per architecture experiment:**
+   - Every architecture experiment under `experiments/<arch>/` must include **one** clean, paper-style bottom-to-top flowchart (`experiments/<arch>/architecture.png`), embedded at the top of its `README.md`. Keep it to a single PNG per architecture (do not commit intermediate HTML/SVG scratch generators).
+5. **Leave `evals/*` submodules untouched** unless the user explicitly asks to modify or bump an eval submodule.
+6. **Layer 0–2 contract changes:** Keep canonical checkpoint keys (`model1.common.checkpoint`), `ModelConfig`, and `DataManifest` backward-compatible where possible; note breaking changes in `docs/rfcs/`.
 
 ## Verification Before Finishing
 
