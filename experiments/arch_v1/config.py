@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from model1.common.backend import Backend, Framework
 from model1.common.config import BaseConfig
 from model1.distributed.mesh import MeshSpec
+from model1.runtime.offload import OffloadPolicy
 
 
 @dataclass(frozen=True)
@@ -129,6 +130,7 @@ class ArchV1Config(BaseConfig):
     shared_intermediate_dim: int = 256
     use_shared_expert: bool = True
     moe_dispatch: str = "ragged_dot"  # "ragged_dot" | "dense_einsum"
+    offload: OffloadPolicy = field(default_factory=OffloadPolicy)
     router_temp_cap: float = 4.0
     router_bias_update_rate: float = 1e-3
     router_bias_clamp: float = 4.0

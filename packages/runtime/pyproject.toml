@@ -13,6 +13,7 @@ dependencies = [
     "model1-distributed",
     "model1-models",
     "model1-data",
+    "numpy>=2.0.0",
 ]
 
 [tool.hatch.build.targets.wheel]

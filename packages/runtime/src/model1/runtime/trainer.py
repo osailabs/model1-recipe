@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from model1.common.backend import Backend, Framework
 from model1.common.config import BaseConfig
 from model1.distributed.mesh import MeshSpec
+from model1.runtime.offload import OffloadPolicy
 from model1.runtime.precision import PrecisionPolicy
 
 
@@ -51,6 +52,7 @@ class TrainLoopConfig(BaseConfig):
     hf_publish_repo: str | None = None  # e.g. "OSAILABS/model1-nano"
     mesh: MeshSpec = field(default_factory=MeshSpec)
     precision: PrecisionPolicy = field(default_factory=PrecisionPolicy)
+    offload: OffloadPolicy = field(default_factory=OffloadPolicy)
     optimizer: OptimizerConfig = field(default_factory=OptimizerConfig)
     schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
 

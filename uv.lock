@@ -2057,6 +2057,8 @@ dependencies = [
     { name = "model1-distributed" },
     { name = "model1-kernels" },
     { name = "model1-models" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
 
 [package.metadata]
@@ -2066,6 +2068,7 @@ requires-dist = [
     { name = "model1-distributed", editable = "packages/distributed" },
     { name = "model1-kernels", editable = "packages/kernels" },
     { name = "model1-models", editable = "packages/models" },
+    { name = "numpy", specifier = ">=2.0.0" },
 ]
 
 [[package]]

@@ -14,9 +14,11 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from experiments.arch_v1.config import ArchV1Config
 from experiments.arch_v1.primitives import apply_gated_activation
+from model1.runtime.offload import ExpertOffloadStore
 
 Array = jax.Array
 
@@ -195,3 +197,139 @@ def update_router_bias_aux_free(
     )
     updated = router_bias.astype(jnp.float32) + delta
     return jnp.clip(updated, -float(cfg.router_bias_clamp), float(cfg.router_bias_clamp))
+
+
+def _single_expert_forward(
+    x_e: Array,
+    w_gate_up_e: Array,
+    w_down_e: Array,
+    out_alpha: Array,
+    mlp_mode: str,
+) -> Array:
+    """Compute one routed expert `[M, n_rings * d_ring] -> [M, n_rings * d_ring]`."""
+    orig_dtype = x_e.dtype
+    n_rings, d_ring, two_d_exp = w_gate_up_e.shape
+    d_exp = two_d_exp // 2
+    d_model = n_rings * d_ring
+    gu = x_e @ w_gate_up_e.astype(orig_dtype).reshape(d_model, two_d_exp)
+    gate, up = jnp.split(gu, 2, axis=-1)
+    mid = apply_gated_activation(gate, up, mlp_mode)
+    w_d_eff = (w_down_e.astype(orig_dtype) * out_alpha[None, :, None]).reshape(d_exp, d_model)
+    return mid @ w_d_eff
+
+
+def apply_offloaded_sparse_moe(
+    x: Array,
+    trunk_moe_params: dict[str, Any],
+    expert_store: ExpertOffloadStore,
+    cfg: ArchV1Config,
+) -> tuple[Array, Array]:
+    """Run Sparse MoE streaming active experts on-demand through `ExpertOffloadStore`.
+
+    Produces numerically identical outputs to `apply_sparse_moe` while keeping only
+    `expert_store.device_cache_slots` experts resident on device at any instant.
+    """
+    b_size, t_len, d_model = x.shape
+    orig_dtype = x.dtype
+    n_tok = b_size * t_len
+    n_rings, d_ring, _ = trunk_moe_params["router_w"].shape
+
+    x_flat = x.reshape(n_tok, d_model)
+    _, topk_idx, topk_w, expert_load = compute_router_scores(x_flat, trunk_moe_params, cfg)
+
+    in_alpha = trunk_moe_params["in_alpha"].astype(orig_dtype)
+    out_alpha = trunk_moe_params["out_alpha"].astype(orig_dtype)
+    x_gated = (x_flat.reshape(n_tok, n_rings, d_ring) * in_alpha[None, :, None]).reshape(
+        n_tok, d_model
+    )
+
+    # Compute device-resident shared expert immediately (overlaps with PCIe prefetch on GPU)
+    out = jnp.zeros((b_size, t_len, d_model), dtype=orig_dtype)
+    if cfg.use_shared_expert and "shared_gate_up" in trunk_moe_params:
+        xr = x_gated.reshape(b_size, t_len, n_rings, d_ring)
+        s_gu = jnp.einsum("btcd,cdo->bto", xr, trunk_moe_params["shared_gate_up"].astype(orig_dtype))
+        s_gate, s_up = jnp.split(s_gu, 2, axis=-1)
+        s_mid = apply_gated_activation(s_gate, s_up, cfg.mlp_mode)
+        s_out_r = jnp.einsum("bti,icd->btcd", s_mid, trunk_moe_params["shared_down"].astype(orig_dtype))
+        s_out_r = s_out_r * out_alpha[None, None, :, None]
+        out = out + s_out_r.reshape(b_size, t_len, d_model) * trunk_moe_params["shared_alpha"].astype(
+            orig_dtype
+        )
+
+    # Group tokens by expert ID and stream only active experts through the bounded LRU cache
+    idx_np = np.asarray(topk_idx)
+    routed_flat = jnp.zeros((n_tok, d_model), dtype=orig_dtype)
+    for eid in np.unique(idx_np):
+        tok_pos, slot_pos = np.where(idx_np == eid)
+        tok_j = jnp.asarray(tok_pos, dtype=jnp.int32)
+        slot_j = jnp.asarray(slot_pos, dtype=jnp.int32)
+        exp_w = expert_store.fetch(int(eid))
+        y_e = _single_expert_forward(
+            x_gated[tok_j],
+            exp_w["w_gate_up"],
+            exp_w["w_down"],
+            out_alpha,
+            cfg.mlp_mode,
+        )
+        w_e = topk_w[tok_j, slot_j][:, None]
+        routed_flat = routed_flat.at[tok_j].add(y_e * w_e)
+
+    return out + routed_flat.reshape(b_size, t_len, d_model), expert_load
+
+
+def offloaded_sparse_moe_fwd_and_bwd(
+    x: Array,
+    grad_out: Array,
+    trunk_moe_params: dict[str, Any],
+    expert_store: ExpertOffloadStore,
+    cfg: ArchV1Config,
+) -> tuple[Array, Array, dict[int, dict[str, np.ndarray]]]:
+    """Streaming forward + backward over host-offloaded experts with per-expert D2H grad offload.
+
+    Returns `(out, dx_routed, host_expert_grads)` where `host_expert_grads` maps each active
+    `expert_id -> {"w_gate_up": np.ndarray, "w_down": np.ndarray}` in host RAM.
+    """
+    b_size, t_len, d_model = x.shape
+    orig_dtype = x.dtype
+    n_tok = b_size * t_len
+    n_rings, d_ring, _ = trunk_moe_params["router_w"].shape
+
+    x_flat = x.reshape(n_tok, d_model)
+    dy_flat = grad_out.reshape(n_tok, d_model)
+    _, topk_idx, topk_w, _ = compute_router_scores(x_flat, trunk_moe_params, cfg)
+
+    in_alpha = trunk_moe_params["in_alpha"].astype(orig_dtype)
+    out_alpha = trunk_moe_params["out_alpha"].astype(orig_dtype)
+    x_gated = (x_flat.reshape(n_tok, n_rings, d_ring) * in_alpha[None, :, None]).reshape(
+        n_tok, d_model
+    )
+
+    idx_np = np.asarray(topk_idx)
+    routed_flat = jnp.zeros((n_tok, d_model), dtype=orig_dtype)
+    dx_gated_flat = jnp.zeros((n_tok, d_model), dtype=orig_dtype)
+    host_grads: dict[int, dict[str, np.ndarray]] = {}
+
+    for eid in np.unique(idx_np):
+        tok_pos, slot_pos = np.where(idx_np == eid)
+        tok_j = jnp.asarray(tok_pos, dtype=jnp.int32)
+        slot_j = jnp.asarray(slot_pos, dtype=jnp.int32)
+        exp_w = expert_store.fetch(int(eid))
+        w_e = topk_w[tok_j, slot_j][:, None]
+
+        def _expert_fn(xe: Array, wgu: Array, wd: Array) -> Array:
+            return _single_expert_forward(xe, wgu, wd, out_alpha, cfg.mlp_mode)
+
+        y_e, vjp_fn = jax.vjp(_expert_fn, x_gated[tok_j], exp_w["w_gate_up"], exp_w["w_down"])
+        routed_flat = routed_flat.at[tok_j].add(y_e * w_e)
+
+        # Streaming backward: pull expert gradient immediately and offload D2H to host RAM
+        dx_e, dw_gu, dw_d = vjp_fn(dy_flat[tok_j] * w_e)
+        dx_gated_flat = dx_gated_flat.at[tok_j].add(dx_e)
+        host_grads[int(eid)] = expert_store.offload_gradients(
+            int(eid), {"w_gate_up": dw_gu, "w_down": dw_d}
+        )
+
+    dx_routed = (
+        dx_gated_flat.reshape(b_size, t_len, n_rings, d_ring) * in_alpha[None, None, :, None]
+    ).reshape(b_size, t_len, d_model)
+    return routed_flat.reshape(b_size, t_len, d_model), dx_routed, host_grads
