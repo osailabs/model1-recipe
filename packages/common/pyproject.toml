@@ -1,0 +1,15 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "model1-common"
+version = "0.1.0"
+description = "Layer 0 shared primitives for OSAI Labs model1: configs, backend detection, checkpoint & data manifests."
+requires-python = ">=3.11"
+dependencies = [
+    "pyyaml>=6.0.2",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/model1"]

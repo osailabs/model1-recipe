@@ -1,0 +1,18 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "model1-midtrain"
+version = "0.1.0"
+description = "Layer 3 midtraining stage: long-context/RoPE extension, annealing, and high-quality domain upsampling."
+requires-python = ">=3.11"
+dependencies = [
+    "model1-common",
+    "model1-models",
+    "model1-data",
+    "model1-runtime",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/model1"]

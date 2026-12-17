@@ -1,0 +1,20 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "model1-rl"
+version = "0.1.0"
+description = "Layer 3 RL research stage: GRPO/PPO/RLVR algorithms, async rollout orchestration, verifiers, and environments."
+requires-python = ">=3.11"
+dependencies = [
+    "model1-common",
+    "model1-models",
+    "model1-data",
+    "model1-runtime",
+    "model1-inference",
+    "model1-evals",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/model1"]

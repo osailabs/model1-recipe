@@ -1,0 +1,17 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "model1-inference"
+version = "0.1.0"
+description = "Layer 3 unified inference & RL rollout engine protocols (JAX/TPU, vLLM/SGLang PyTorch, TT-NN)."
+requires-python = ">=3.11"
+dependencies = [
+    "model1-common",
+    "model1-models",
+    "model1-torch-bridge",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/model1"]

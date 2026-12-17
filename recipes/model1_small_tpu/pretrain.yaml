@@ -1,0 +1,82 @@
+# Starter pretraining recipe tuned for a Google TPU slice (e.g. v5p-16 / v6e-8, JAX XLA:TPU).
+# MXU-aligned dimensions (multiples of 128) with FSDP + TP sharding mesh.
+
+model:
+  arch: decoder_transformer
+  vocab_size: 65536
+  d_model: 2048
+  n_layers: 24
+  n_heads: 16
+  n_kv_heads: 4
+  head_dim: 128
+  intermediate_size: 5632
+  max_seq_len: 4096
+  rope_theta: 500000.0
+  norm_eps: 1.0e-6
+  tie_word_embeddings: true
+  qk_norm: true
+
+data:
+  tokenizer_id: OSAILABS/model1-tokenizer-v0
+  seq_len: 4096
+  seed: 42
+  sources:
+    - name: web_core
+      manifest_uri: gs://osailabs-model1-data/pretrain-v0/web_core.manifest.yaml
+      weight: 0.65
+      split: train
+      pack_sequences: true
+    - name: code_curated
+      manifest_uri: gs://osailabs-model1-data/pretrain-v0/code.manifest.yaml
+      weight: 0.25
+      split: train
+      pack_sequences: true
+    - name: math_reasoning
+      manifest_uri: gs://osailabs-model1-data/pretrain-v0/math.manifest.yaml
+      weight: 0.10
+      split: train
+      pack_sequences: true
+
+train:
+  run_name: model1-1b-tpu-v0
+  framework: jax
+  backend: tpu
+  seed: 42
+  max_steps: 100000
+  global_batch_size: 256
+  micro_batch_size: 32
+  eval_every_steps: 1000
+  checkpoint_every_steps: 2500
+  log_every_steps: 10
+  checkpoint_dir: gs://osailabs-model1-checkpoints/model1_1b_tpu
+  hf_publish_repo: OSAILABS/model1-1b-base
+  mesh:
+    dp: 1
+    fsdp: 4
+    cp: 1
+    tp: 2
+    ep: 1
+    pp: 1
+  precision:
+    param_dtype: fp32
+    compute_dtype: bf16
+    grad_reduce_dtype: fp32
+    optimizer_state_dtype: fp32
+    block_scaling: false
+  optimizer:
+    name: adamw
+    learning_rate: 3.0e-4
+    weight_decay: 0.1
+    beta1: 0.9
+    beta2: 0.95
+    eps: 1.0e-8
+    grad_clip_norm: 1.0
+  schedule:
+    name: wsd
+    warmup_steps: 2000
+    decay_steps: 10000
+    min_lr_ratio: 0.1
+
+z_loss_weight: 1.0e-4
+moe_aux_loss_weight: 0.0
+document_causal_mask: true

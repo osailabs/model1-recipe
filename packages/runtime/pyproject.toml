@@ -1,0 +1,19 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "model1-runtime"
+version = "0.1.0"
+description = "Layer 2 shared JAX-first training runtime, optimizer & schedule specs, and precision policies."
+requires-python = ">=3.11"
+dependencies = [
+    "model1-common",
+    "model1-kernels",
+    "model1-distributed",
+    "model1-models",
+    "model1-data",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/model1"]

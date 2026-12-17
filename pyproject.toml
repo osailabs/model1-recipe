@@ -1,0 +1,120 @@
+[project]
+name = "model1-recipe"
+version = "0.1.0"
+description = "OSAI Labs Model 1 generation monorepo: data, kernels, models, pretrain, midtrain, posttrain, RL, inference, and evals."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "model1-common",
+    "model1-kernels",
+    "model1-distributed",
+    "model1-models",
+    "model1-data",
+    "model1-runtime",
+    "model1-torch-bridge",
+    "model1-inference",
+    "model1-evals",
+    "model1-pretrain",
+    "model1-midtrain",
+    "model1-posttrain",
+    "model1-rl",
+]
+
+[project.optional-dependencies]
+# Core JAX stacks (choose the one matching your accelerator)
+jax-cpu = [
+    "jax>=0.5.0",
+    "optax>=0.2.4",
+    "orbax-checkpoint>=0.11.0",
+    "safetensors>=0.5.0",
+]
+jax-cuda = [
+    "jax[cuda12]>=0.5.0",
+    "optax>=0.2.4",
+    "orbax-checkpoint>=0.11.0",
+    "safetensors>=0.5.0",
+]
+jax-tpu = [
+    "jax[tpu]>=0.5.0",
+    "optax>=0.2.4",
+    "orbax-checkpoint>=0.11.0",
+    "safetensors>=0.5.0",
+]
+# First-class PyTorch interop (checkpoint bridge, vLLM/SGLang rollouts, CUDA/Triton kernel dev)
+torch = [
+    "torch>=2.6.0",
+    "safetensors>=0.5.0",
+]
+# Tenstorrent (TT-XLA / TT-NN / TT-Metalium are typically installed via TT's SDK / wheel index;
+# see docs/hardware/tenstorrent.md for exact setup instructions.)
+tt = [
+    "jax>=0.5.0",
+    "safetensors>=0.5.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.9.0",
+    "mypy>=1.14.0",
+    "types-PyYAML>=6.0.12",
+]
+
+[tool.uv.workspace]
+members = [
+    "packages/*",
+    "stages/*",
+]
+
+[tool.uv.sources]
+model1-common = { workspace = true }
+model1-kernels = { workspace = true }
+model1-distributed = { workspace = true }
+model1-models = { workspace = true }
+model1-data = { workspace = true }
+model1-runtime = { workspace = true }
+model1-torch-bridge = { workspace = true }
+model1-inference = { workspace = true }
+model1-evals = { workspace = true }
+model1-pretrain = { workspace = true }
+model1-midtrain = { workspace = true }
+model1-posttrain = { workspace = true }
+model1-rl = { workspace = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra -q"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+exclude = ["evals"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["model1"]
+
+[tool.mypy]
+python_version = "3.11"
+warn_unused_ignores = true
+warn_redundant_casts = true
+disallow_untyped_defs = true
+namespace_packages = true
+explicit_package_bases = true
+mypy_path = [
+    "packages/common/src",
+    "packages/kernels/src",
+    "packages/distributed/src",
+    "packages/models/src",
+    "packages/data/src",
+    "packages/runtime/src",
+    "packages/torch_bridge/src",
+    "packages/inference/src",
+    "packages/evals/src",
+    "stages/pretrain/src",
+    "stages/midtrain/src",
+    "stages/posttrain/src",
+    "stages/rl/src",
+]

@@ -1,0 +1,77 @@
+# Starter pretraining recipe tuned for a single Tenstorrent Blackhole p150a (32 GB GDDR6).
+# All hidden/head/vocab dims are multiples of 64 (Tensix 32x32 tile friendly).
+
+model:
+  arch: decoder_transformer
+  vocab_size: 32768
+  d_model: 768
+  n_layers: 16
+  n_heads: 12
+  n_kv_heads: 4
+  head_dim: 64
+  intermediate_size: 2048
+  max_seq_len: 2048
+  rope_theta: 500000.0
+  norm_eps: 1.0e-6
+  tie_word_embeddings: true
+  qk_norm: true
+
+data:
+  tokenizer_id: OSAILABS/model1-tokenizer-v0
+  seq_len: 2048
+  seed: 42
+  sources:
+    - name: fineweb_edu
+      manifest_uri: hf://datasets/OSAILABS/model1-pretrain-v0/fineweb_edu.manifest.yaml
+      weight: 0.7
+      split: train
+      pack_sequences: true
+    - name: code_curated
+      manifest_uri: hf://datasets/OSAILABS/model1-pretrain-v0/code.manifest.yaml
+      weight: 0.3
+      split: train
+      pack_sequences: true
+
+train:
+  run_name: model1-nano-p150a-v0
+  framework: jax
+  backend: tt
+  seed: 42
+  max_steps: 20000
+  global_batch_size: 64
+  micro_batch_size: 4
+  eval_every_steps: 500
+  checkpoint_every_steps: 1000
+  log_every_steps: 10
+  checkpoint_dir: checkpoints/model1_nano_p150a
+  hf_publish_repo: OSAILABS/model1-nano-base
+  mesh:
+    dp: 1
+    fsdp: 1
+    cp: 1
+    tp: 1
+    ep: 1
+    pp: 1
+  precision:
+    param_dtype: fp32
+    compute_dtype: bf16
+    grad_reduce_dtype: fp32
+    optimizer_state_dtype: fp32
+    block_scaling: false
+  optimizer:
+    name: adamw
+    learning_rate: 6.0e-4
+    weight_decay: 0.1
+    beta1: 0.9
+    beta2: 0.95
+    eps: 1.0e-8
+    grad_clip_norm: 1.0
+  schedule:
+    name: wsd
+    warmup_steps: 500
+    decay_steps: 2000
+    min_lr_ratio: 0.1
+
+z_loss_weight: 1.0e-4
+moe_aux_loss_weight: 0.0
+document_causal_mask: true

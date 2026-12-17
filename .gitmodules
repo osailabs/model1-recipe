@@ -1,0 +1,9 @@
+[submodule "evals/pretrain-eval"]
+	path = evals/pretrain-eval
+	url = https://github.com/osailabs/pretrain-eval.git
+[submodule "evals/general-eval"]
+	path = evals/general-eval
+	url = https://github.com/osailabs/general-eval.git
+[submodule "evals/sft-eval"]
+	path = evals/sft-eval
+	url = https://github.com/osailabs/sft-eval.git

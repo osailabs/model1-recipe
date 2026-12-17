@@ -1,0 +1,16 @@
+# Request for Comments (RFCs)
+
+Use RFCs for decisions that affect multiple teams or **Layer 0–2 contracts**:
+- Canonical checkpoint format & parameter naming changes
+- Core model architecture choices (e.g., dense vs. MoE, attention variant, tokenizer)
+- JAX module library / sharding conventions (e.g., Flax NNX vs. Equinox vs. pure functional pytrees)
+- Cross-backend precision / quantization specs (FP8, NVFP4, BFP8_B)
+- Criteria for graduating from `model1-recipe` to `model2-recipe`
+
+## Process
+1. Copy [`0000-template.md`](0000-template.md) to `NNNN-short-title.md`.
+2. Open a PR for asynchronous feedback from affected owners.
+3. Once accepted, update the status header and link the implementing PRs.
+
+## Index
+- *(Add accepted and active RFCs here as they are created.)*
