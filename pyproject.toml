@@ -82,6 +82,7 @@ model1-rl = { workspace = true }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-ra -q"
 
 [tool.ruff]
