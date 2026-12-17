@@ -18,18 +18,26 @@ n_rings: 4
 tie_word_embeddings: true
 final_logit_softcap: 30.0
 
+# Looped Core Encoder: 2 Pre + 4 Core x 3 Loops + 2 Coda = 16 effective layers from 8 unique layers
 n_encoder_layers: 18
 encoder_global_every: 6
 encoder_sliding_window: 1024
 encoder_attn_res_blocks: 6
+n_encoder_preamble: 2
+n_encoder_core: 4
+n_encoder_coda: 2
+n_encoder_loops: 3
+trained_loop_passes: 3
+max_loop_adapters: 6
 use_value_residual: true
 
 memory_stride: 4
 cross_kv_k_eq_v: true
 
-n_decoder_layers: 8
+n_decoder_layers: 6
+n_decoder_loops: 2
 decoder_sliding_window: 512
-decoder_attn_res_blocks: 4
+decoder_attn_res_blocks: 3
 
 n_head_groups: 4
 n_heads_per_group: 4
@@ -49,7 +57,7 @@ use_shared_expert: true
 moe_dispatch: ragged_dot
 
 use_engram: true
-engram_sites: [2, 8]
+engram_sites: [0, 1]
 use_jepa: true
 jepa_target_mode: ema_encoder
 jepa_dim: 512

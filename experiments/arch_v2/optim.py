@@ -113,7 +113,16 @@ def _classify_param_path(path: tuple[Any, ...], leaf: Array) -> str:
         return "engram"
     if any(
         tok in joined
-        for tok in ("_gate", "plan_gate", "site_alpha", "v_res_lambda", "router_beta", "ada_")
+        for tok in (
+            "_gate",
+            "plan_gate",
+            "site_alpha",
+            "v_res_lambda",
+            "router_beta",
+            "ada_",
+            "_scales",
+            "step_bias",
+        )
     ):
         return "gate"
     if any(tok in joined for tok in ("vocab_tables", "lm_head_tables", "norm", "ln_", "null_", "mask_token", "query", "queries")):
@@ -151,6 +160,21 @@ def build_arch_v2_optimizer(cfg: ArchV2Config) -> optax.GradientTransformation:
     return optax.chain(optax.clip_by_global_norm(cfg.grad_clip_norm), tx)
 
 
+def _update_layer_list_biases(
+    layers: list[dict[str, Any]],
+    loads: list[Array],
+    cfg: ArchV2Config,
+) -> list[dict[str, Any]]:
+    out = []
+    for layer, load in zip(layers, loads, strict=True):
+        l_copy = dict(layer)
+        moe_copy = dict(layer["moe"])
+        moe_copy["router_bias"] = update_router_bias(moe_copy["router_bias"], load, cfg)
+        l_copy["moe"] = moe_copy
+        out.append(l_copy)
+    return out
+
+
 def apply_post_step_updates(
     params: dict[str, Any],
     enc_loads: list[Array],
@@ -158,25 +182,43 @@ def apply_post_step_updates(
     step: int,
     cfg: ArchV2Config,
 ) -> tuple[dict[str, Any], float]:
-    """Apply auxiliary-free MoE `router_bias` updates and cosine-scheduled JEPA EMA target update."""
+    """Apply auxiliary-free MoE `router_bias` updates (fixed or looped) and cosine-scheduled JEPA EMA update."""
     updated = dict(params)
-    enc_layers = []
-    for layer, load in zip(params["encoder_layers"], enc_loads, strict=True):
-        l_copy = dict(layer)
-        moe_copy = dict(layer["moe"])
-        moe_copy["router_bias"] = update_router_bias(moe_copy["router_bias"], load, cfg)
-        l_copy["moe"] = moe_copy
-        enc_layers.append(l_copy)
-    updated["encoder_layers"] = enc_layers
 
-    dec_layers = []
-    for layer, load in zip(params["decoder_layers"], dec_loads, strict=True):
-        l_copy = dict(layer)
-        moe_copy = dict(layer["moe"])
-        moe_copy["router_bias"] = update_router_bias(moe_copy["router_bias"], load, cfg)
-        l_copy["moe"] = moe_copy
-        dec_layers.append(l_copy)
-    updated["decoder_layers"] = dec_layers
+    if not cfg.is_encoder_looped:
+        updated["encoder_layers"] = _update_layer_list_biases(params["encoder_layers"], enc_loads, cfg)
+    else:
+        n_pre = len(params["encoder_preamble_layers"])
+        n_core = len(params["encoder_core_layers"])
+        n_coda = len(params["encoder_coda_layers"])
+        loops = cfg.n_encoder_loops
+
+        pre_loads = enc_loads[:n_pre]
+        core_flat = enc_loads[n_pre : n_pre + n_core * loops]
+        coda_loads = enc_loads[n_pre + n_core * loops : n_pre + n_core * loops + n_coda]
+
+        # Average expert loads across all R loop passes sharing each physical core layer
+        core_avg = [
+            sum(core_flat[r * n_core + j] for r in range(loops)) / float(loops)
+            for j in range(n_core)
+        ]
+        updated["encoder_preamble_layers"] = _update_layer_list_biases(
+            params["encoder_preamble_layers"], pre_loads, cfg
+        )
+        updated["encoder_core_layers"] = _update_layer_list_biases(
+            params["encoder_core_layers"], core_avg, cfg
+        )
+        updated["encoder_coda_layers"] = _update_layer_list_biases(
+            params["encoder_coda_layers"], coda_loads, cfg
+        )
+
+    n_dec = len(params["decoder_layers"])
+    dec_loops = max(1, len(dec_loads) // max(1, n_dec))
+    dec_avg = [
+        sum(dec_loads[r * n_dec + j] for r in range(dec_loops)) / float(dec_loops)
+        for j in range(n_dec)
+    ]
+    updated["decoder_layers"] = _update_layer_list_biases(params["decoder_layers"], dec_avg, cfg)
 
     tau = jepa_ema_schedule(step, cfg)
     if cfg.use_jepa:

@@ -23,12 +23,18 @@ n_encoder_layers: 4
 encoder_global_every: 2
 encoder_sliding_window: 16
 encoder_attn_res_blocks: 2
+n_encoder_preamble: 1
+n_encoder_core: 2
+n_encoder_coda: 1
+n_encoder_loops: 2
+trained_loop_passes: 2
 use_value_residual: true
 
 memory_stride: 1
 cross_kv_k_eq_v: true
 
 n_decoder_layers: 2
+n_decoder_loops: 1
 decoder_sliding_window: 12
 decoder_attn_res_blocks: 2
 
@@ -53,7 +59,7 @@ use_shared_expert: true
 moe_dispatch: ragged_dot
 
 use_engram: true
-engram_sites: [0, 2]
+engram_sites: [0, 1]
 engram_banks:
   - name: hot_bigram
     ngrams: [[0, 1]]

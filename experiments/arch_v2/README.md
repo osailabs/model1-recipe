@@ -6,9 +6,12 @@ Second architectural exploration for OSAI Labs `model1`, built **JAX-first** for
 
 ## Architectural Summary
 
-### 1. Strictly-Causal Encoder (`× L_enc`)
+### 1. Strictly-Causal Encoder with Looped Core Depth (`Pre → Core × R_enc → Coda`)
+- **Looped Core Depth ([`model.py`](model.py)):** Loops a shared core stack `R_enc` times (`n_encoder_core > 0`: `Preamble → Core × R_enc → Coda`) with per-pass Block AttnRes queries, contraction scales, and step bias — squeezing deeper multi-pass semantic reasoning out of fewer parameters and less VRAM.
+  - **Test-Time Depth Extrapolation Guard (`R > trained_loop_passes`):** Geometric contraction (`loop_extrap_decay`), RMS norm capping (`loop_extrap_norm_cap`), and `O(1)` history-slot replacement let you dial up extra loop passes at inference without divergence.
+  - **Zero-Shock Loop Unrolling (`unroll_encoder_loops`):** Clones each core pass and bakes its per-pass adapters into an explicit fixed-depth encoder (and EMA Target Encoder) with `< 1e-5` (float-exact) logit drift when graduating to larger compute budgets.
 - **Hybrid Local / Global Causal GQA ([`attention.py`](attention.py)):** Interleaves local sliding-window RoPE (`θ = 10k`, Layer-0 value residual) with global full-causal `p-RoPE` (`θ = 1M`, 25% rotary / 75% NoPE, QK-Norm + scale-free V-Norm, `K=V` sharing). Always strictly causal (`j <= i`), supporting streaming autoregressive pretraining and incremental KV caching with zero prefix recomputation.
-- **Block AttnRes + QuatGP Sparse MoE ([`primitives.py`](primitives.py), [`moe.py`](moe.py)):** Depth-wise softmax residuals over completed blocks, Hamilton quaternion-gated routed + shared experts, auxiliary-free `router_bias` load balancing, static-shape `ragged_dot` / `dense_einsum` dispatch, and host-RAM LRU expert offloading (`model1.runtime.offload`).
+- **Block AttnRes + QuatGP Sparse MoE ([`primitives.py`](primitives.py), [`moe.py`](moe.py)):** Depth-wise softmax residuals over completed blocks, Hamilton quaternion-gated routed + shared experts, auxiliary-free `router_bias` load balancing (averaged across loop passes per shared core layer), static-shape `ragged_dot` / `dense_einsum` dispatch, and host-RAM LRU expert offloading (`model1.runtime.offload`).
 - **Optional Separable Engram Memory ([`engram.py`](engram.py)):** Bit-identical `uint32` prime-hashed causal bigram/trigram lookup banks injected at early/mid encoder sites (hot-swappable, host-RAM offloadable, zero future leakage).
 
 ### 2. Shared Causal Cross-KV Memory Bottleneck (`memory_stride >= 1`)
@@ -16,8 +19,8 @@ Second architectural exploration for OSAI Labs `model1`, built **JAX-first** for
 - **Strided Causal Compression (`memory_stride = S`):** When `S = 1`, memory slots are token-aligned (`end_pos = 0..T-1`). When `S > 1` (e.g., `S = 4`), completed chunks `[m·S, (m+1)·S)` are causally pooled via learned attentive pooling with strict visibility boundary `end_pos[m] = (m+1)·S - 1 <= t`, shrinking cross-KV cache length by `S×`.
 - **Causal Null/Sink Memory Slot (`end_pos = -1`):** Always visible to every query `t >= 0`, guaranteeing zero NaNs even at early positions `t < S - 1` while acting as a clean cross-attention sink.
 
-### 3. Lightweight Causal Decoder (`× L_dec`)
-- **Fast Local Sliding-Window Self-Attention (`O(W)` KV Cache):** Handles local syntax, exact token copying, and intra-chunk coherence.
+### 3. Lightweight Causal Decoder (`× L_dec`, Optional Looped Passes `× R_dec`)
+- **Fast Local Sliding-Window Self-Attention (`O(W)` KV Cache):** Handles local syntax, exact token copying, and intra-chunk coherence. Supports optional looped decoder passes (`n_decoder_loops > 1`) with per-pass Block AttnRes adapters for deeper token deliberation.
 - **Strictly-Causal / Conditional Cross-Attention:** Uses the exact same weights for both:
   1. **Unified Causal LM Mode (`forward_arch_v2`):** Cross-attention mask `mem_end <= t` — every token in a packed sequence receives both next-token LM loss and JEPA loss with exact `0.0` future leakage.
   2. **Conditional Seq2Seq Mode (`forward_arch_v2_seq2seq`):** Encodes prompt once into Shared Cross-KV Memory, then stream-decodes target tokens with full prompt cross-attention and incremental local decoder KV cache.
@@ -34,8 +37,9 @@ Second architectural exploration for OSAI Labs `model1`, built **JAX-first** for
 ## Running Verification & Smoke Training
 
 ```bash
-# Run all 10 verification gates (V1-V10: causality, null-sink safety, seq2seq cache parity,
-# EMA stop-grad isolation, anti-collapse, span-masked JEPA, zero-drift plan bridge, smoke train)
+# Run all 12 verification gates (V1-V12: causality, null-sink safety, seq2seq cache parity,
+# EMA stop-grad isolation, anti-collapse, span-masked JEPA, zero-drift plan bridge,
+# looped core depth extrapolation, 0.0-drift loop unrolling, and joint smoke training)
 uv run pytest experiments/arch_v2/tests -v
 
 # Run a quick joint LM + JEPA smoke training loop on CPU

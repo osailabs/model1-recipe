@@ -86,11 +86,27 @@ class ArchV2Config(BaseConfig):
     rms_norm_eps: float = 1e-6
 
     # Causal Encoder depth & attention topology
+    #   Fixed-depth mode: n_encoder_core == 0 -> uses n_encoder_layers
+    #   Looped-core mode: n_encoder_core > 0  -> Preamble -> Core x n_encoder_loops -> Coda
     n_encoder_layers: int = 6
     encoder_global_every: int = 3  # e.g. 2:1 or 5:1 local:global; final encoder layer is always global
     encoder_sliding_window: int = 256
     encoder_attn_res_blocks: int = 3
+    encoder_layer_is_global: tuple[bool, ...] = ()
+    encoder_layer_block_ids: tuple[int, ...] = ()
     use_value_residual: bool = True
+
+    # Looped Core Depth (squeeze extra reasoning depth per parameter + test-time depth extrapolation)
+    n_encoder_preamble: int = 0
+    n_encoder_core: int = 0
+    n_encoder_coda: int = 0
+    n_encoder_loops: int = 1
+    max_loop_adapters: int = 4
+    trained_loop_passes: int = 1
+    loop_extrap_decay: float = 0.80
+    loop_extrap_norm_cap: float = 1.05
+    loop_extrap_replace_hist: bool = True
+    loop_extrap_skip_step_bias: bool = True
 
     # Causal Semantic Memory Bottleneck (Shared Encoder -> Decoder Cross-KV)
     #   memory_stride = 1: exact token-aligned shared cross-KV (projected once, shared across all decoder layers)
@@ -98,12 +114,13 @@ class ArchV2Config(BaseConfig):
     memory_stride: int = 1
     cross_kv_k_eq_v: bool = True
 
-    # Causal Decoder depth & attention topology
+    # Causal Decoder depth & attention topology (optional looped decoder core via n_decoder_loops > 1)
     #   Each decoder layer has:
     #     1. Fast Causal Local Sliding-Window Self-Attention (O(W) KV cache)
     #     2. Strictly-Causal Cross-Attention to Encoder Shared Cross-KV Memory
     #     3. QuatGP Sparse MoE + Shared Expert
     n_decoder_layers: int = 4
+    n_decoder_loops: int = 1
     decoder_sliding_window: int = 128
     decoder_attn_res_blocks: int = 2
 
@@ -192,6 +209,10 @@ class ArchV2Config(BaseConfig):
             raise ValueError("d_vocab and n_vocab_rings must be > 0")
         if self.n_encoder_layers < 1 or self.n_decoder_layers < 1:
             raise ValueError("n_encoder_layers and n_decoder_layers must be >= 1")
+        if self.n_encoder_core > 0 and self.n_encoder_loops < 1:
+            raise ValueError("n_encoder_loops must be >= 1 when n_encoder_core > 0")
+        if self.n_decoder_loops < 1:
+            raise ValueError("n_decoder_loops must be >= 1")
         if self.memory_stride < 1:
             raise ValueError("memory_stride must be >= 1")
         if self.n_heads_per_group % self.n_kv_heads_per_group != 0:
@@ -238,12 +259,43 @@ class ArchV2Config(BaseConfig):
     def num_global_kv_heads(self) -> int:
         return self.n_head_groups * self.global_kv_heads_per_group
 
+    @property
+    def is_encoder_looped(self) -> bool:
+        return self.n_encoder_core > 0
+
+    @property
+    def is_decoder_looped(self) -> bool:
+        return self.n_decoder_loops > 1
+
+    def effective_encoder_layers(self, n_loops: int | None = None) -> int:
+        if not self.is_encoder_looped:
+            return self.n_encoder_layers
+        r = self.n_encoder_loops if n_loops is None else int(n_loops)
+        return self.n_encoder_preamble + self.n_encoder_core * r + self.n_encoder_coda
+
+    def effective_decoder_layers(self, n_loops: int | None = None) -> int:
+        r = self.n_decoder_loops if n_loops is None else int(n_loops)
+        return self.n_decoder_layers * r
+
     def is_global_encoder_layer(self, layer_idx: int) -> bool:
+        if self.encoder_layer_is_global:
+            return bool(self.encoder_layer_is_global[layer_idx])
         if layer_idx == self.n_encoder_layers - 1:
             return True
         return (layer_idx + 1) % self.encoder_global_every == 0
 
+    def is_global_looped_encoder_layer(self, section: str, local_idx: int) -> bool:
+        if section == "preamble":
+            return False
+        if section == "core":
+            return local_idx == self.n_encoder_core - 1
+        if section == "coda":
+            return local_idx == self.n_encoder_coda - 1
+        raise ValueError(f"Unknown looped encoder section {section!r}")
+
     def encoder_block_ids(self) -> tuple[int, ...]:
+        if self.encoder_layer_block_ids:
+            return self.encoder_layer_block_ids
         n_blocks = max(1, min(self.encoder_attn_res_blocks, self.n_encoder_layers))
         return tuple((i * n_blocks) // self.n_encoder_layers for i in range(self.n_encoder_layers))
 
@@ -256,6 +308,9 @@ class ArchV2Config(BaseConfig):
         cls,
         *,
         memory_stride: int = 1,
+        looped_encoder: bool = False,
+        n_encoder_loops: int = 2,
+        n_decoder_loops: int = 1,
         use_engram: bool = True,
         use_jepa: bool = True,
         jepa_target_mode: str = "ema_encoder",
@@ -276,8 +331,14 @@ class ArchV2Config(BaseConfig):
             encoder_global_every=2,
             encoder_sliding_window=16,
             encoder_attn_res_blocks=2,
+            n_encoder_preamble=1 if looped_encoder else 0,
+            n_encoder_core=2 if looped_encoder else 0,
+            n_encoder_coda=1 if looped_encoder else 0,
+            n_encoder_loops=n_encoder_loops if looped_encoder else 1,
+            trained_loop_passes=n_encoder_loops if looped_encoder else 1,
             memory_stride=memory_stride,
             n_decoder_layers=2,
+            n_decoder_loops=n_decoder_loops,
             decoder_sliding_window=12,
             decoder_attn_res_blocks=2,
             n_head_groups=1,
@@ -291,7 +352,7 @@ class ArchV2Config(BaseConfig):
             moe_intermediate_dim=64,
             shared_intermediate_dim=64,
             use_engram=use_engram,
-            engram_sites=(0, 2),
+            engram_sites=(0, 1) if looped_encoder else (0, 2),
             engram_banks=banks if use_engram else (),
             use_jepa=use_jepa,
             jepa_target_mode=jepa_target_mode,

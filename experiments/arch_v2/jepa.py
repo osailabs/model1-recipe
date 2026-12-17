@@ -403,13 +403,8 @@ def ema_update_jepa(params: dict[str, Any], decay: float) -> dict[str, Any]:
         out["jepa"] = jp
 
     if "jepa_ema_encoder" in params:
-        online_branch = {
-            "vocab_tables": params["vocab_tables"],
-            "vocab_to_trunk": params["vocab_to_trunk"],
-            "encoder_layers": params["encoder_layers"],
-            "encoder_final_attn_res": params["encoder_final_attn_res"],
-            "encoder_final_norm": params["encoder_final_norm"],
-        }
+        ema_keys = tuple(params["jepa_ema_encoder"].keys())
+        online_branch = {k: params[k] for k in ema_keys}
         out["jepa_ema_encoder"] = jax.tree_util.tree_map(
             lambda ema_w, on_w: d * ema_w + (1.0 - d) * jax.lax.stop_gradient(on_w),
             params["jepa_ema_encoder"],

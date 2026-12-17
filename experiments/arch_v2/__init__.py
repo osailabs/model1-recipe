@@ -7,6 +7,7 @@ from experiments.arch_v2.model import (
     forward_arch_v2,
     forward_arch_v2_seq2seq,
     init_arch_v2_params,
+    unroll_encoder_loops,
 )
 
 __all__ = [
@@ -18,4 +19,5 @@ __all__ = [
     "forward_arch_v2",
     "forward_arch_v2_seq2seq",
     "init_arch_v2_params",
+    "unroll_encoder_loops",
 ]

@@ -22,6 +22,7 @@ from experiments.arch_v2.model import (
     forward_arch_v2_seq2seq,
     forward_arch_v2_train_loss,
     init_arch_v2_params,
+    unroll_encoder_loops,
 )
 from experiments.arch_v2.moe import apply_sparse_moe, init_moe_params, update_router_bias
 from experiments.arch_v2.train_smoke import run_smoke_train
@@ -248,3 +249,77 @@ def test_v10_yaml_configs_and_joint_lm_jepa_smoke_training() -> None:
     assert history[-1]["total_loss"] < history[0]["total_loss"]
     assert history[-1]["lm_loss"] < history[0]["lm_loss"]
     assert history[-1]["jepa_eff_rank"] > 4.0
+
+
+def test_v11_looped_encoder_causality_extrapolation_and_zero_drift_unroll() -> None:
+    """V11: Looped Encoder (Pre -> Core x R -> Coda) causality, R > R_train extrapolation guard, and 0.0-drift unroll."""
+    cfg = ArchV2Config.tiny(
+        memory_stride=2,
+        looped_encoder=True,
+        n_encoder_loops=2,
+        use_engram=True,
+        use_jepa=True,
+        use_latent_plan_bridge=True,
+    )
+    params = init_arch_v2_params(jax.random.PRNGKey(30), cfg)
+    # Give per-pass loop adapters distinct non-trivial scales & step_bias to prove exact baking on unroll!
+    params["encoder_loop_adapters"][0]["attn_scales"] = jnp.array([0.9, 1.1], dtype=jnp.float32)
+    params["encoder_loop_adapters"][1]["moe_scales"] = jnp.array([1.2, 0.8], dtype=jnp.float32)
+    params["encoder_loop_adapters"][1]["step_bias"] = jnp.full((cfg.n_rings, cfg.d_ring), 0.05, dtype=jnp.float32)
+    params["jepa"]["plan_gate"] = jnp.array(0.3, dtype=jnp.float32)
+
+    toks_a = jax.random.randint(jax.random.PRNGKey(31), (2, 16), 0, cfg.vocab_size, dtype=jnp.int32)
+    cut = 9
+    toks_b = toks_a.at[:, cut + 1 :].set((toks_a[:, cut + 1 :] + 19) % cfg.vocab_size)
+
+    # 1. Strict causality under Looped Encoder + Strided Cross-KV + Latent Plan Bridge
+    out_a = forward_arch_v2(params, toks_a, cfg)
+    out_b = forward_arch_v2(params, toks_b, cfg)
+    assert float(jnp.max(jnp.abs(out_a.logits[:, : cut + 1] - out_b.logits[:, : cut + 1]))) == 0.0
+
+    # 2. Test-time depth extrapolation (R = 6 > trained_loop_passes = 2) remains finite & bounded
+    out_extrap = forward_arch_v2(params, toks_a, cfg, n_encoder_loops=6)
+    assert bool(jnp.all(jnp.isfinite(out_extrap.logits)))
+    rms_base = float(jnp.sqrt(jnp.mean(out_a.encoder_hidden**2)))
+    rms_extrap = float(jnp.sqrt(jnp.mean(out_extrap.encoder_hidden**2)))
+    assert rms_extrap < 1.5 * rms_base
+
+    # 3. Zero-shock unroll_encoder_loops reproduces looped logits identically
+    unrolled_params, unrolled_cfg = unroll_encoder_loops(params, cfg)
+    assert not unrolled_cfg.is_encoder_looped
+    assert unrolled_cfg.n_encoder_layers == cfg.effective_encoder_layers()
+    assert "encoder_layers" in unrolled_params["jepa_ema_encoder"]
+    out_unrolled = forward_arch_v2(unrolled_params, toks_a, unrolled_cfg)
+    max_diff = float(jnp.max(jnp.abs(out_a.logits - out_unrolled.logits)))
+    assert max_diff < 1e-5, f"unroll_encoder_loops drifted by {max_diff}"
+
+
+def test_v12_looped_encoder_and_looped_decoder_joint_train() -> None:
+    """V12: Joint LM+JEPA training with Looped Encoder + Looped Decoder + EMA sync + exact 0.0 EMA grad."""
+    cfg = ArchV2Config.tiny(
+        memory_stride=2,
+        looped_encoder=True,
+        n_encoder_loops=2,
+        n_decoder_loops=2,
+        use_engram=True,
+        use_jepa=True,
+        jepa_target_mode="ema_encoder",
+        use_latent_plan_bridge=True,
+    )
+    params = init_arch_v2_params(jax.random.PRNGKey(40), cfg)
+    toks = jax.random.randint(jax.random.PRNGKey(41), (2, 16), 0, cfg.vocab_size, dtype=jnp.int32)
+
+    def _loss(p):
+        total, _, _, _ = forward_arch_v2_train_loss(p, toks, cfg, jax.random.PRNGKey(42))
+        return total
+
+    grads = jax.grad(_loss)(params)
+    ema_max = max(float(jnp.max(jnp.abs(g))) for g in jax.tree_util.tree_leaves(grads["jepa_ema_encoder"]))
+    assert ema_max == 0.0
+    assert float(jnp.linalg.norm(grads["encoder_core_layers"][0]["attn"]["w_q"])) > 0.0
+    assert float(jnp.linalg.norm(grads["decoder_loop_adapters"][0]["self_scales"])) > 0.0
+
+    history = run_smoke_train(cfg, steps=6, batch_size=2, seq_len=16, seed=43)
+    assert np.isfinite(history[-1]["total_loss"])
+    assert history[-1]["total_loss"] < history[0]["total_loss"]
+
