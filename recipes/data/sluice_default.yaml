@@ -1,0 +1,31 @@
+# Default sluice-box configuration for sifting & deduplicating raw pretraining corpora.
+dataset_name: raw_stem_corpus
+domain: science
+license: apache-2.0
+text_column: text
+doc_id_column: doc_id
+min_chars: 120
+max_chars: 200000
+chunk_chars: 4096
+eval_holdout_mod: 100  # Reserves 1% deterministically for eval before scoring/dedup
+
+dedup:
+  enable_exact: true
+  enable_near_dedup: true
+  shingle_words: 5
+  num_perm: 64
+  num_bands: 16
+  seed: 42
+
+tier_s_min_dv: 1.45
+tier_s_min_edu: 3.90
+tier_a_min_dv: 0.65
+tier_a_min_edu: 2.80
+max_p_trivia: 0.40
+exclude_regimes:
+  - Boilerplate
+  - Incompressible
+
+score_batch_size: 128
+max_rows_per_shard: 50000
+audit_sample_count: 5

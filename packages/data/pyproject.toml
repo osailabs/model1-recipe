@@ -5,11 +5,16 @@ build-backend = "hatchling.build"
 [project]
 name = "model1-data"
 version = "0.1.0"
-description = "Layer 2 tokenization, dataset packing, mixture weights, and streaming data specs."
+description = "Layer 2 data curation, logit distillation, corpus classification, sluice deduplication, curriculum mixing, and provenance."
 requires-python = ">=3.11"
 dependencies = [
     "model1-common",
+    "numpy>=2.0.0",
+    "pyarrow>=18.0.0",
 ]
+
+[project.scripts]
+model1-data = "model1.data.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/model1"]

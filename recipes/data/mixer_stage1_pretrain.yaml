@@ -1,0 +1,41 @@
+# Stage 1 pretraining curriculum mix (Tier S + Tier A across balanced STEM, code, reasoning & prose).
+stage_name: stage1_pretrain
+tokenizer_id: OSAILABS/model1-tokenizer-v0
+vocab_size: 65536
+eod_id: 65504
+token_dtype: uint16
+tier_s_only: false
+stitch_long: false
+target_total_tokens: 2684354560
+tokens_per_bin_shard: 67108864
+max_docs_per_parquet_shard: 50000
+emit_parquet: true
+emit_packed_bin: true
+seed: 42
+
+domains:
+  - name: code_systems
+    parquet_paths:
+      - curated/code/code_curated_0000.parquet
+    weight: 0.28
+    max_epochs: 2.0
+  - name: math_stem
+    parquet_paths:
+      - curated/math/math_curated_0000.parquet
+    weight: 0.24
+    max_epochs: 2.0
+  - name: science_papers
+    parquet_paths:
+      - curated/papers/papers_curated_0000.parquet
+    weight: 0.22
+    max_epochs: 1.5
+  - name: reasoning_chat
+    parquet_paths:
+      - curated/reasoning/reasoning_curated_0000.parquet
+    weight: 0.12
+    max_epochs: 2.0
+  - name: general_prose
+    parquet_paths:
+      - curated/prose/prose_curated_0000.parquet
+    weight: 0.14
+    max_epochs: 1.0

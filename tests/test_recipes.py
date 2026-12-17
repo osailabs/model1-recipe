@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from model1.common.backend import Backend, Framework, detect_available_backends
+from model1.data import SluiceConfig, StageMixConfig
 from model1.evals import EVAL_SUBMODULES, resolve_eval_submodule
 from model1.pretrain import PretrainConfig
 
@@ -61,3 +62,13 @@ def test_eval_submodules_present() -> None:
 def test_backend_detection_always_has_numpy_cpu() -> None:
     devices = detect_available_backends()
     assert any(d.backend == Backend.CPU and d.framework == Framework.NUMPY for d in devices)
+
+
+def test_official_data_recipes_parse_and_roundtrip() -> None:
+    sluice_cfg = SluiceConfig.from_yaml(RECIPES_DIR / "data" / "sluice_default.yaml")
+    assert SluiceConfig.from_yaml(sluice_cfg.to_yaml()) == sluice_cfg
+
+    for name in ("mixer_stage1_pretrain.yaml", "mixer_stage2_anneal.yaml"):
+        mix_cfg = StageMixConfig.from_yaml(RECIPES_DIR / "data" / name)
+        assert StageMixConfig.from_yaml(mix_cfg.to_yaml()) == mix_cfg
+        assert len(mix_cfg.domains) > 0

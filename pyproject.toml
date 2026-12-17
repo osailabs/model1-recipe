@@ -119,3 +119,7 @@ mypy_path = [
     "stages/posttrain/src",
     "stages/rl/src",
 ]
+
+[[tool.mypy.overrides]]
+module = ["pyarrow", "pyarrow.*", "jax", "jax.*", "optax", "optax.*"]
+ignore_missing_imports = true
