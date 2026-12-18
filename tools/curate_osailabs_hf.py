@@ -1,16 +1,17 @@
 """High-throughput GPU streaming Hugging Face curator & provenance publisher for OSAI Labs.
 
-Streams upstream Hugging Face dataset shards one file at a time (bounded RAM & SSD for Colab /
-RTX PRO 6000 Blackwell / GPU nodes), excludes deterministic eval holdout documents before scoring,
-deduplicates via BLAKE2b, scores with `OSAILABS/model1-quality-classifier-v1`, writes Zstd Parquet
-shards partitioned into `tier_s/` and `tier_a/`, verifies a tamper-evident hash-chained provenance
-ledger, generates HF Dataset Cards, and publishes to `https://huggingface.co/OSAILABS`.
+Streams upstream Hugging Face dataset shards with async prefetching and columnar Parquet reads
+(bounded RAM & SSD for Colab / RTX PRO 6000 Blackwell / GPU nodes), excludes deterministic eval
+holdout documents before scoring, deduplicates via BLAKE2b, scores with
+`OSAILABS/model1-quality-classifier-v1`, writes Zstd Parquet shards partitioned into `tier_s/` and
+`tier_a/`, verifies a tamper-evident hash-chained provenance ledger, generates HF Dataset Cards,
+and incrementally publishes each completed source to `https://huggingface.co/OSAILABS`.
 
 Usage:
     python tools/curate_osailabs_hf.py \\
         --recipe recipes/data/osailabs_nemotron_v1.yaml \\
         --work-dir /content/osai_curate \\
-        --publish
+        --gpu-bs 2048 --workers 24 --publish --clean-after-source
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import importlib.util
 import json
 import os
 import queue
+import shutil
 import threading
 import time
 from collections import defaultdict
@@ -34,13 +36,13 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from model1.common.manifest import DataManifest, ShardEntry
 from model1.data.hf_publish import (
     HFCurationRecipe,
     HFUpstreamSource,
-    build_domain_manifest,
     build_hf_dataset_card,
     extract_row_text_and_meta,
-    publish_curated_dataset_repo,
+    format_messages_plain,
 )
 from model1.data.provenance import (
     ArtifactRef,
@@ -81,17 +83,85 @@ def _is_eval_holdout(doc_id: str, holdout_mod: int) -> bool:
     return (int.from_bytes(digest, "little") % holdout_mod) == 0
 
 
-def _iter_local_file_rows(path: Path) -> Iterator[dict[str, Any]]:
+def _iter_fast_file_records(
+    path: Path, source: HFUpstreamSource, start_idx: int
+) -> Iterator[tuple[str, str, str]]:
+    """Fast columnar Parquet / streaming JSONL extractor yielding `(doc_id, text, license)`."""
     suf = path.suffix.lower()
+    idx = start_idx
     if suf == ".parquet":
         pf = pq.ParquetFile(path)
+        avail = set(pf.schema_arrow.names)
+        wanted = [
+            c
+            for c in (
+                source.doc_id_column,
+                "id",
+                "doc_id",
+                source.text_column,
+                source.messages_column,
+                source.license_column,
+                "problem",
+                "solution",
+                "expected_answer",
+                "question",
+                "answer",
+                "prompt",
+                "response",
+            )
+            if c in avail
+        ]
+        # Deduplicate preserving order
+        cols = list(dict.fromkeys(wanted)) or list(pf.schema_arrow.names)
+
+        has_direct_text = source.text_column in cols
+        has_direct_msgs = (not has_direct_text) and (source.messages_column in cols)
+        id_col = (
+            source.doc_id_column
+            if source.doc_id_column in cols
+            else ("id" if "id" in cols else ("doc_id" if "doc_id" in cols else None))
+        )
+        lic_col = source.license_column if source.license_column in cols else None
+
         for rg in range(pf.num_row_groups):
-            tbl = pf.read_row_group(rg)
-            names = tbl.schema.names
-            cols = {n: tbl.column(n).to_pylist() for n in names}
+            tbl = pf.read_row_group(rg, columns=cols)
             n_rows = tbl.num_rows
-            for i in range(n_rows):
-                yield {n: cols[n][i] for n in names}
+            if has_direct_text or has_direct_msgs:
+                ids_c = tbl.column(id_col).to_pylist() if id_col else [None] * n_rows
+                lics_c = tbl.column(lic_col).to_pylist() if lic_col else [None] * n_rows
+                body_c = (
+                    tbl.column(source.text_column).to_pylist()
+                    if has_direct_text
+                    else tbl.column(source.messages_column).to_pylist()
+                )
+                for raw_id, raw_body, raw_lic in zip(ids_c, body_c, lics_c, strict=True):
+                    doc_id = (
+                        str(raw_id).strip()
+                        if raw_id is not None and str(raw_id).strip()
+                        else f"{source.source_slug}:{idx}"
+                    )
+                    idx += 1
+                    if isinstance(raw_lic, list):
+                        lic = (
+                            ",".join(str(x).strip() for x in raw_lic if str(x).strip())
+                            or source.default_license
+                        )
+                    elif raw_lic is not None and str(raw_lic).strip():
+                        lic = str(raw_lic).strip()
+                    else:
+                        lic = source.default_license
+                    text = (
+                        str(raw_body).strip()
+                        if (has_direct_text and raw_body)
+                        else (format_messages_plain(raw_body) if raw_body else "")
+                    )
+                    yield doc_id, text, lic
+            else:
+                col_lists = {c: tbl.column(c).to_pylist() for c in cols}
+                for i in range(n_rows):
+                    row = {c: col_lists[c][i] for c in cols}
+                    yield extract_row_text_and_meta(row, source, idx)
+                    idx += 1
     elif suf in (".jsonl", ".ndjson"):
         with path.open("r", encoding="utf-8", errors="ignore") as f:
             for line in f:
@@ -103,7 +173,8 @@ def _iter_local_file_rows(path: Path) -> Iterator[dict[str, Any]]:
                 except json.JSONDecodeError:
                     continue
                 if isinstance(obj, dict):
-                    yield obj
+                    yield extract_row_text_and_meta(obj, source, idx)
+                    idx += 1
     else:
         raise ValueError(f"Unsupported upstream shard format: {path}")
 
@@ -149,7 +220,6 @@ def _tokenize_bucket_batch(
     n_short = 0
     for rec in records:
         text = rec[1]
-        # Plain text scoring without special-token shortcuts
         toks = enc.encode(text[:6500], disallowed_special=())
         tok_len = min(len(toks), 1024)
         if tok_len < 64:
@@ -207,8 +277,8 @@ def curate_upstream_source(
     gpu_bs: int,
     n_workers: int,
     max_shards_override: int | None,
-) -> tuple[dict[str, Any], list[ArtifactRef], list[ArtifactRef]]:
-    """Stream one upstream HF dataset source, curate on GPU, and write Zstd Parquet shards."""
+) -> tuple[dict[str, Any], list[ArtifactRef], list[ArtifactRef], list[ShardEntry]]:
+    """Stream one upstream HF source with async shard prefetch + columnar read + GPU scoring."""
     torch = importlib.import_module("torch")
     hf_hub = importlib.import_module("huggingface_hub")
     api = hf_hub.HfApi(token=token)
@@ -232,8 +302,12 @@ def curate_upstream_source(
         flush=True,
     )
 
-    tier_s_dir = repo_stage_dir / "data" / source.source_slug / "tier_s"
-    tier_a_dir = repo_stage_dir / "data" / source.source_slug / "tier_a"
+    source_data_dir = repo_stage_dir / "data" / source.source_slug
+    if source_data_dir.exists():
+        shutil.rmtree(source_data_dir)
+    tier_s_dir = source_data_dir / "tier_s"
+    tier_a_dir = source_data_dir / "tier_a"
+
     buf_s: dict[str, list[Any]] = {f.name: [] for f in CURATED_SCHEMA}
     buf_a: dict[str, list[Any]] = {f.name: [] for f in CURATED_SCHEMA}
     idx_s = 0
@@ -242,25 +316,25 @@ def curate_upstream_source(
     saved_a: list[Path] = []
     input_refs: list[ArtifactRef] = []
 
-    raw_q: queue.Queue[Any] = queue.Queue(maxsize=24)
-    tok_q: queue.Queue[Any] = queue.Queue(maxsize=24)
+    dl_q: queue.Queue[Any] = queue.Queue(maxsize=2)
+    raw_q: queue.Queue[Any] = queue.Queue(maxsize=48)
+    tok_q: queue.Queue[Any] = queue.Queue(maxsize=48)
     sentinel = object()
     counters: dict[str, int] = {
         "raw_rows": 0,
         "held_out_eval": 0,
         "skipped_len": 0,
         "deduped_exact": 0,
+        "shards_done": 0,
     }
     seen_hashes: set[bytes] = set()
-    reader_err: list[BaseException] = []
+    thread_errs: list[BaseException] = []
 
-    def _reader() -> None:
+    def _downloader() -> None:
         try:
-            batch: list[tuple[str, str, str]] = []
-            row_idx = 0
+            dl_dir = tmp_cache_dir / source.source_slug
+            dl_dir.mkdir(parents=True, exist_ok=True)
             for shard_rel in matched:
-                dl_dir = tmp_cache_dir / source.source_slug
-                dl_dir.mkdir(parents=True, exist_ok=True)
                 local_file = Path(
                     hf_hub.hf_hub_download(
                         repo_id=source.repo_id,
@@ -271,30 +345,44 @@ def curate_upstream_source(
                         token=token,
                     )
                 )
-                input_refs.append(
-                    ArtifactRef(
-                        name=f"{source.source_slug}/{Path(shard_rel).name}",
-                        uri=f"hf://datasets/{source.repo_id}@{pinned_rev}/{shard_rel}",
-                        sha256=sha256_file(local_file),
-                        format=local_file.suffix.lstrip(".") or "parquet",
-                        size_bytes=local_file.stat().st_size,
-                        license=source.default_license,
-                        split="raw",
-                    )
+                ref = ArtifactRef(
+                    name=f"{source.source_slug}/{Path(shard_rel).name}",
+                    uri=f"hf://datasets/{source.repo_id}@{pinned_rev}/{shard_rel}",
+                    sha256=sha256_file(local_file),
+                    format=local_file.suffix.lstrip(".") or "parquet",
+                    size_bytes=local_file.stat().st_size,
+                    license=source.default_license,
+                    split="raw",
                 )
+                dl_q.put((local_file, ref))
+        except BaseException as exc:  # pragma: no cover - runtime safety
+            thread_errs.append(exc)
+        finally:
+            dl_q.put(sentinel)
+
+    def _reader() -> None:
+        try:
+            batch: list[tuple[str, str, str]] = []
+            row_idx = 0
+            while True:
+                item = dl_q.get()
+                if item is sentinel:
+                    break
+                local_file, ref = item
+                input_refs.append(ref)
                 try:
-                    for row in _iter_local_file_rows(local_file):
+                    for doc_id, text, lic in _iter_fast_file_records(local_file, source, row_idx):
                         counters["raw_rows"] += 1
-                        doc_id, text, lic = extract_row_text_and_meta(row, source, row_idx)
                         row_idx += 1
                         if _is_eval_holdout(doc_id, source.eval_holdout_mod):
                             counters["held_out_eval"] += 1
                             continue
-                        if not (source.min_chars <= len(text) <= source.max_chars):
+                        tlen = len(text)
+                        if not (source.min_chars <= tlen <= source.max_chars):
                             counters["skipped_len"] += 1
                             continue
                         norm = (
-                            " ".join(text[:1800].split()) + f"|{len(text) // 250}"
+                            " ".join(text[:1800].split()) + f"|{tlen // 250}"
                         ).encode("utf-8", errors="ignore")
                         h = hashlib.blake2b(norm, digest_size=10).digest()
                         if h in seen_hashes:
@@ -302,17 +390,17 @@ def curate_upstream_source(
                             continue
                         seen_hashes.add(h)
                         batch.append((doc_id, text, lic))
-                        if len(batch) >= 1024:
+                        if len(batch) >= 2048:
                             raw_q.put(batch)
                             batch = []
+                    counters["shards_done"] += 1
                 finally:
-                    # Keep Colab / GPU node disk bounded by releasing each streamed upstream shard
                     if local_file.exists():
                         local_file.unlink(missing_ok=True)
             if batch:
                 raw_q.put(batch)
         except BaseException as exc:  # pragma: no cover - runtime safety
-            reader_err.append(exc)
+            thread_errs.append(exc)
         finally:
             for _ in range(n_workers):
                 raw_q.put(sentinel)
@@ -325,9 +413,11 @@ def curate_upstream_source(
                 return
             tok_q.put(_tokenize_bucket_batch(enc, classifier_mod.PAD_ID, job))
 
-    rt = threading.Thread(target=_reader, daemon=True)
+    dt_thread = threading.Thread(target=_downloader, daemon=True)
+    rt_thread = threading.Thread(target=_reader, daemon=True)
     workers = [threading.Thread(target=_worker, daemon=True) for _ in range(n_workers)]
-    rt.start()
+    dt_thread.start()
+    rt_thread.start()
     for w in workers:
         w.start()
 
@@ -461,11 +551,12 @@ def curate_upstream_source(
                             saved_a.append(sp)
 
         now = time.perf_counter()
-        if now - last_log >= 15.0:
+        if now - last_log >= 20.0:
             dt = now - t0
             print(
-                f"  [{source.source_slug:28s}] scored={docs_scored:8,d} dup={counters['deduped_exact']:6,d} | "
-                f"S={kept_s:7,d} ({tok_s / 1e6:5.1f}M) A={kept_a:7,d} ({tok_a / 1e6:5.1f}M) | "
+                f"  [{source.source_slug:28s}] sh={counters['shards_done']:3d}/{len(matched):3d} "
+                f"scored={docs_scored:9,d} dup={counters['deduped_exact']:6,d} | "
+                f"S={kept_s:7,d} ({tok_s / 1e6:6.1f}M) A={kept_a:7,d} ({tok_a / 1e6:6.1f}M) | "
                 f"{tok_scored / max(0.01, dt) / 1e6:5.2f}M tok/s | {dt / 60:.1f}m",
                 flush=True,
             )
@@ -478,26 +569,48 @@ def curate_upstream_source(
     if sp_a is not None:
         saved_a.append(sp_a)
 
-    rt.join()
+    dt_thread.join()
+    rt_thread.join()
     for w in workers:
         w.join()
-    if reader_err:
-        raise reader_err[0]
+    if thread_errs:
+        raise thread_errs[0]
+
+    # Clean temp download subdir
+    dl_dir = tmp_cache_dir / source.source_slug
+    if dl_dir.exists():
+        shutil.rmtree(dl_dir, ignore_errors=True)
 
     output_refs: list[ArtifactRef] = []
+    manifest_entries: list[ShardEntry] = []
     for sp in (*saved_s, *saved_a):
         pf = pq.ParquetFile(sp)
+        n_rows = int(pf.metadata.num_rows)
+        col = pf.read(columns=["tok_len"]).column("tok_len")
+        n_tok = int(sum(int(x) for x in col.to_pylist() if x is not None))
+        digest = sha256_file(sp)
+        sz = sp.stat().st_size
         rel = sp.relative_to(repo_stage_dir).as_posix()
         output_refs.append(
             ArtifactRef(
                 name=rel,
                 uri=f"hf://datasets/{source.target_repo}/{rel}",
-                sha256=sha256_file(sp),
+                sha256=digest,
                 format="parquet",
-                num_records=int(pf.metadata.num_rows),
-                size_bytes=sp.stat().st_size,
+                num_records=n_rows,
+                num_tokens=n_tok,
+                size_bytes=sz,
                 license=source.default_license,
                 split="train",
+            )
+        )
+        manifest_entries.append(
+            ShardEntry(
+                uri=rel,
+                sha256=digest,
+                num_tokens=n_tok,
+                num_documents=n_rows,
+                size_bytes=sz,
             )
         )
 
@@ -544,7 +657,48 @@ def curate_upstream_source(
         f"Edu: {report['mean_edu_all']:.2f}->{report['mean_edu_kept']:.2f}",
         flush=True,
     )
-    return report, input_refs, output_refs
+    return report, input_refs, output_refs, manifest_entries
+
+
+def _sync_existing_provenance(
+    *,
+    api: Any,
+    target_repo: str,
+    prov_dir: Path,
+    token: str | None,
+) -> tuple[ProvenanceLedger | None, list[dict[str, Any]], list[ShardEntry]]:
+    """Pull any existing `provenance/` metadata from an already-published HF repo for incremental merges."""
+    hf_hub = importlib.import_module("huggingface_hub")
+    ledger: ProvenanceLedger | None = None
+    existing_reports: list[dict[str, Any]] = []
+    existing_shards: list[ShardEntry] = []
+
+    try:
+        files = set(api.list_repo_files(target_repo, repo_type="dataset"))
+    except Exception:
+        return None, [], []
+
+    for fname in ("provenance/ledger.json", "provenance/curation_report.json", "provenance/manifest.json"):
+        if fname not in files:
+            continue
+        p = Path(
+            hf_hub.hf_hub_download(
+                repo_id=target_repo,
+                filename=fname,
+                repo_type="dataset",
+                local_dir=str(prov_dir.parent),
+                token=token,
+            )
+        )
+        if fname.endswith("ledger.json"):
+            ledger = ProvenanceLedger.load(p)
+        elif fname.endswith("curation_report.json"):
+            data = json.loads(p.read_text(encoding="utf-8"))
+            existing_reports = list(data.get("sources", []))
+        elif fname.endswith("manifest.json"):
+            m = DataManifest.from_dict(json.loads(p.read_text(encoding="utf-8")))
+            existing_shards = list(m.shards)
+    return ledger, existing_reports, existing_shards
 
 
 def run_recipe(
@@ -555,11 +709,14 @@ def run_recipe(
     gpu_bs: int,
     n_workers: int,
     publish: bool,
+    clean_after_source: bool,
     only_repos: set[str] | None,
     only_sources: set[str] | None,
     max_shards_override: int | None,
     token: str | None,
 ) -> dict[str, Any]:
+    hf_hub = importlib.import_module("huggingface_hub")
+    api = hf_hub.HfApi(token=token)
     recipe = HFCurationRecipe.from_yaml(recipe_path)
     selected_sources = [
         s
@@ -600,19 +757,30 @@ def run_recipe(
         prov_dir = repo_stage_dir / "provenance"
         prov_dir.mkdir(parents=True, exist_ok=True)
         ledger_path = prov_dir / "ledger.json"
-        ledger = (
-            ProvenanceLedger.load(ledger_path)
-            if ledger_path.exists()
-            else ProvenanceLedger(ledger_name=f"{target_repo}-ledger", hf_org=recipe.hf_org)
-        )
 
-        source_reports: list[dict[str, Any]] = []
-        record_ids: list[str] = []
-        licenses: list[str] = []
+        remote_ledger, remote_reports, remote_shards = (
+            _sync_existing_provenance(api=api, target_repo=target_repo, prov_dir=prov_dir, token=token)
+            if publish
+            else (None, [], [])
+        )
+        ledger = (
+            remote_ledger
+            if remote_ledger is not None
+            else (
+                ProvenanceLedger.load(ledger_path)
+                if ledger_path.exists()
+                else ProvenanceLedger(ledger_name=f"{target_repo}-ledger", hf_org=recipe.hf_org)
+            )
+        )
+        reports_by_slug: dict[str, dict[str, Any]] = {
+            str(r["source_slug"]): r for r in remote_reports
+        }
+        shards_by_uri: dict[str, ShardEntry] = {s.uri: s for s in remote_shards}
         domain = sources[0].domain
+        published_sha = None
 
         for src in sources:
-            rep, in_refs, out_refs = curate_upstream_source(
+            rep, in_refs, out_refs, new_entries = curate_upstream_source(
                 source=src,
                 recipe=recipe,
                 classifier_mod=classifier_mod,
@@ -627,8 +795,12 @@ def run_recipe(
                 n_workers=n_workers,
                 max_shards_override=max_shards_override,
             )
-            source_reports.append(rep)
-            licenses.extend(x.strip() for x in str(rep["license"]).split(",") if x.strip())
+            reports_by_slug[src.source_slug] = rep
+            # Replace any prior shard entries for this source_slug cleanly
+            prefix = f"data/{src.source_slug}/"
+            shards_by_uri = {u: s for u, s in shards_by_uri.items() if not u.startswith(prefix)}
+            for entry in new_entries:
+                shards_by_uri[entry.uri] = entry
 
             rec = make_provenance_record(
                 stage=ProvenanceStage.SLUICE_CURATE,
@@ -641,66 +813,92 @@ def run_recipe(
                 notes=f"Curated {src.repo_id}@{rep['upstream_revision'][:12]} into {target_repo}",
             )
             ledger = ledger.append(rec)
-            record_ids.append(rec.record_id)
+            errors = ledger.verify()
+            if errors:
+                raise RuntimeError(f"Provenance verification failed for {target_repo}: {errors}")
+            ledger.save(ledger_path)
 
-        errors = ledger.verify()
-        if errors:
-            raise RuntimeError(f"Provenance ledger failed verification for {target_repo}: {errors}")
-        ledger.save(ledger_path)
-
-        manifest = build_domain_manifest(
-            dataset_name=target_repo,
-            version=recipe.recipe_name,
-            repo_root=repo_stage_dir,
-        )
-        (prov_dir / "manifest.json").write_text(
-            json.dumps(manifest.to_dict(), indent=2), encoding="utf-8"
-        )
-        (prov_dir / "curation_report.json").write_text(
-            json.dumps(
-                {
-                    "repo_id": target_repo,
-                    "domain": domain,
-                    "recipe": recipe.recipe_name,
-                    "classifier": classifier_prov,
-                    "ledger_record_ids": record_ids,
-                    "sources": source_reports,
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        card = build_hf_dataset_card(
-            repo_id=target_repo,
-            domain=domain,
-            recipe_name=recipe.recipe_name,
-            classifier_provenance=classifier_prov,
-            source_reports=source_reports,
-            licenses=licenses,
-            ledger_record_ids=record_ids,
-        )
-        (repo_stage_dir / "README.md").write_text(card, encoding="utf-8")
-
-        published_sha = None
-        if publish:
-            print(f"\n>>> Publishing verified dataset repo to https://huggingface.co/datasets/{target_repo} ...", flush=True)
-            published_sha = publish_curated_dataset_repo(
-                local_repo_dir=repo_stage_dir,
-                repo_id=target_repo,
-                private=recipe.private_repos,
-                commit_message=f"Curate & publish {target_repo} via {recipe.recipe_name}",
-                token=token,
+            all_reports = list(reports_by_slug.values())
+            all_record_ids = [r.record_id for r in ledger.records]
+            all_licenses = [
+                x.strip()
+                for r in all_reports
+                for x in str(r.get("license", "")).split(",")
+                if x.strip()
+            ]
+            manifest = DataManifest(
+                name=target_repo,
+                version=recipe.recipe_name,
+                tokenizer_id="Qwen/Qwen4-35B-A3B",
+                format="parquet",
+                shards=tuple(shards_by_uri[k] for k in sorted(shards_by_uri)),
             )
-            print(f"    PUBLISHED {target_repo} @ {published_sha}", flush=True)
+            (prov_dir / "manifest.json").write_text(
+                json.dumps(manifest.to_dict(), indent=2), encoding="utf-8"
+            )
+            (prov_dir / "curation_report.json").write_text(
+                json.dumps(
+                    {
+                        "repo_id": target_repo,
+                        "domain": domain,
+                        "recipe": recipe.recipe_name,
+                        "classifier": classifier_prov,
+                        "ledger_record_ids": all_record_ids,
+                        "sources": all_reports,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            card = build_hf_dataset_card(
+                repo_id=target_repo,
+                domain=domain,
+                recipe_name=recipe.recipe_name,
+                classifier_provenance=classifier_prov,
+                source_reports=all_reports,
+                licenses=all_licenses,
+                ledger_record_ids=all_record_ids,
+            )
+            (repo_stage_dir / "README.md").write_text(card, encoding="utf-8")
+
+            if publish:
+                print(
+                    f"\n>>> Publishing [{src.source_slug}] + updated provenance to "
+                    f"https://huggingface.co/datasets/{target_repo} ...",
+                    flush=True,
+                )
+                api.create_repo(
+                    repo_id=target_repo,
+                    repo_type="dataset",
+                    private=recipe.private_repos,
+                    exist_ok=True,
+                )
+                api.upload_folder(
+                    folder_path=str(repo_stage_dir),
+                    repo_id=target_repo,
+                    repo_type="dataset",
+                    commit_message=f"Add curated {src.source_slug} shards + verified provenance ({recipe.recipe_name})",
+                    ignore_patterns=["_tmp/*", "*.tmp"],
+                )
+                info = api.dataset_info(target_repo)
+                published_sha = str(info.sha or "main")
+                print(f"    PUBLISHED {target_repo} [{src.source_slug}] @ {published_sha}", flush=True)
+
+                if clean_after_source:
+                    src_dir = repo_stage_dir / "data" / src.source_slug
+                    if src_dir.exists():
+                        shutil.rmtree(src_dir, ignore_errors=True)
+                    print(f"    Cleaned local staged Parquet for {src.source_slug}", flush=True)
 
         summary["repos"][target_repo] = {
             "domain": domain,
             "published_sha": published_sha,
-            "sources": source_reports,
-            "manifest_shards": len(manifest.shards),
-            "ledger_records": record_ids,
+            "sources": list(reports_by_slug.values()),
+            "manifest_shards": len(shards_by_uri),
+            "ledger_records": [r.record_id for r in ledger.records],
         }
 
+    work_dir.mkdir(parents=True, exist_ok=True)
     (work_dir / "run_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary
 
@@ -710,12 +908,17 @@ def main() -> None:
     parser.add_argument("--recipe", type=Path, default=Path("recipes/data/osailabs_nemotron_v1.yaml"))
     parser.add_argument("--work-dir", type=Path, default=Path("/content/osai_curate"))
     parser.add_argument("--device", type=str, default="cuda")
-    parser.add_argument("--gpu-bs", type=int, default=512, help="Batch size (512-1024 recommended on Blackwell)")
-    parser.add_argument("--workers", type=int, default=8, help="Parallel tiktoken worker threads")
+    parser.add_argument("--gpu-bs", type=int, default=2048, help="Batch size (1024-2048 recommended on Blackwell)")
+    parser.add_argument("--workers", type=int, default=24, help="Parallel tiktoken worker threads")
     parser.add_argument("--only-repo", action="append", default=None, help="Filter to specific target repo(s)")
     parser.add_argument("--only-source", action="append", default=None, help="Filter to specific source slug(s)")
     parser.add_argument("--max-shards", type=int, default=None, help="Optional per-source shard cap for pilot runs")
     parser.add_argument("--publish", action="store_true", help="Upload curated Parquet + provenance to HF org")
+    parser.add_argument(
+        "--clean-after-source",
+        action="store_true",
+        help="Delete local staged Parquet after each source publishes (keeps Colab disk bounded)",
+    )
     args = parser.parse_args()
 
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
@@ -726,6 +929,7 @@ def main() -> None:
         gpu_bs=args.gpu_bs,
         n_workers=args.workers,
         publish=args.publish,
+        clean_after_source=args.clean_after_source,
         only_repos=set(args.only_repo) if args.only_repo else None,
         only_sources=set(args.only_source) if args.only_source else None,
         max_shards_override=args.max_shards,
