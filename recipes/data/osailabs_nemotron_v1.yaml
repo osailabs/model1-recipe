@@ -1,0 +1,103 @@
+# OSAI Labs Model 1 — Wave 1 Public Curated Datasets (NVIDIA Nemotron Ungated Pretraining)
+# Streams directly on RTX PRO 6000 Blackwell (or any CUDA GPU), deduplicates, holds out 1%
+# deterministically for eval, classifies with OSAILABS/model1-quality-classifier-v1, builds
+# a tamper-evident cryptographic provenance ledger, and publishes to https://huggingface.co/OSAILABS.
+recipe_name: osailabs-nemotron-v1
+hf_org: OSAILABS
+classifier_repo_id: OSAILABS/model1-quality-classifier-v1
+classifier_revision: b9c962ab908082aa404f492c7386c231d82dda49
+private_repos: false
+rows_per_output_shard: 32768
+
+sources:
+  # --- Domain: Math (OSAILABS/model1-pretrain-math) ---
+  - source_slug: nemotron_math_textbooks
+    repo_id: nvidia/Nemotron-Pretraining-Specialized-v1
+    target_repo: OSAILABS/model1-pretrain-math
+    domain: math
+    file_patterns:
+      - "Nemotron-Pretraining-Math-Textbooks/*.parquet"
+    default_license: cc-by-4.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.60
+    tier_a_min_edu: 2.85
+
+  - source_slug: nemotron_infinibyte_reasoning
+    repo_id: nvidia/Nemotron-Pretraining-Specialized-v1
+    target_repo: OSAILABS/model1-pretrain-math
+    domain: math
+    file_patterns:
+      - "Nemotron-Pretraining-InfiniByte-Reasoning/*.parquet"
+    default_license: cc-by-4.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.60
+    tier_a_min_edu: 2.85
+
+  - source_slug: nemotron_math_v2
+    repo_id: nvidia/Nemotron-Math-v2
+    target_repo: OSAILABS/model1-pretrain-math
+    domain: math
+    file_patterns:
+      - "data/*.parquet"
+    default_license: cc-by-4.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.60
+    tier_a_min_edu: 2.85
+
+  # --- Domain: Code (OSAILABS/model1-pretrain-code) ---
+  - source_slug: nemotron_scientific_coding
+    repo_id: nvidia/Nemotron-Pretraining-Specialized-v1
+    target_repo: OSAILABS/model1-pretrain-code
+    domain: code
+    file_patterns:
+      - "Nemotron-Pretraining-Scientific-Coding/*.parquet"
+    default_license: cc-by-sa-4.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.60
+    tier_a_min_edu: 2.85
+
+  # --- Domain: Science (OSAILABS/model1-pretrain-science) ---
+  - source_slug: nemotron_science_v1
+    repo_id: nvidia/Nemotron-Science-v1
+    target_repo: OSAILABS/model1-pretrain-science
+    domain: science
+    file_patterns:
+      - "data/*.jsonl"
+    default_license: cc-by-4.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.50
+    tier_a_min_edu: 2.75
+
+  - source_slug: nemotron_stem_sft
+    repo_id: nvidia/Nemotron-Pretraining-Specialized-v1
+    target_repo: OSAILABS/model1-pretrain-science
+    domain: science
+    file_patterns:
+      - "Nemotron-Pretraining-STEM-SFT/*.parquet"
+    default_license: cc-by-4.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.60
+    tier_a_min_edu: 2.85
+
+  - source_slug: nemotron_rqa
+    repo_id: nvidia/Nemotron-Pretraining-Specialized-v1
+    target_repo: OSAILABS/model1-pretrain-science
+    domain: science
+    file_patterns:
+      - "Nemotron-Pretraining-RQA/*.parquet"
+    default_license: cc-by-4.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.50
+    tier_a_min_edu: 2.80
+
+  # --- Domain: Web / Encyclopedic (OSAILABS/model1-pretrain-web) ---
+  - source_slug: nemotron_wiki_rewrite
+    repo_id: nvidia/Nemotron-Pretraining-Specialized-v1
+    target_repo: OSAILABS/model1-pretrain-web
+    domain: web
+    file_patterns:
+      - "Nemotron-Pretraining-Wiki-Rewrite/*.parquet"
+    default_license: cc-by-sa-4.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.50
+    tier_a_min_edu: 2.80
