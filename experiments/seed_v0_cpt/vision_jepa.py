@@ -30,7 +30,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from experiments.seed_v0_cpt.jepa import IsotropicGaussianReg
-from experiments.seed_v0_cpt.kernels import fast_sdpa
+from experiments.seed_v0_cpt.kernels import (
+    fast_sdpa,
+    ring_rmsnorm,
+    rope_qk_interleaved,
+    swiglu_packed,
+)
 
 # Bound cleanly to unused reserved slots in the 64K BPE tokenizer (no vocab resize required!)
 VISION_START_ID = 65526
@@ -80,33 +85,23 @@ class _RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        xf = x.float()
-        return (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps) * self.weight.float()).to(
-            x.dtype
-        )
+        return ring_rmsnorm(x, self.weight.unsqueeze(0), self.eps)
 
 
-def _apply_2d_axial_rope(
-    x: torch.Tensor,
+def _build_2d_axial_cos_sin(
     row_pos: torch.Tensor,
     col_pos: torch.Tensor,
+    d_h: int,
     theta: float = 10000.0,
-) -> torch.Tensor:
-    """Apply 2D axial rotary embeddings (`x: [B, H, N, D_h]`, `row_pos/col_pos: [N]`)."""
-    d_h = x.shape[-1]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Precompute fused 2D axial `(cos, sin)` tables `[N, d_h // 2]` once per patch grid."""
     half = d_h // 2
     assert half % 2 == 0, f"2D axial RoPE requires head_dim divisible by 4, got {d_h}"
-    inv_f = 1.0 / (theta ** (torch.arange(0, half, 2, device=x.device, dtype=torch.float32) / half))
-
-    def _rot(part: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
-        ang = torch.outer(pos.float(), inv_f)
-        c = torch.cos(ang).to(part.dtype).view(1, 1, -1, half // 2)
-        s = torch.sin(ang).to(part.dtype).view(1, 1, -1, half // 2)
-        p1, p2 = part[..., ::2], part[..., 1::2]
-        return torch.stack((p1 * c - p2 * s, p1 * s + p2 * c), dim=-1).flatten(-2)
-
-    xr, xc = x[..., :half], x[..., half:]
-    return torch.cat([_rot(xr, row_pos), _rot(xc, col_pos)], dim=-1)
+    inv_f = 1.0 / (theta ** (torch.arange(0, half, 2, device=row_pos.device, dtype=torch.float32) / half))
+    ang_r = torch.outer(row_pos.float(), inv_f)
+    ang_c = torch.outer(col_pos.float(), inv_f)
+    ang = torch.cat([ang_r, ang_c], dim=-1)
+    return torch.cos(ang).contiguous(), torch.sin(ang).contiguous()
 
 
 class _ViTBlock(nn.Module):
@@ -123,23 +118,19 @@ class _ViTBlock(nn.Module):
         self.w_down = nn.Linear(d_ff, d_vis, bias=False)
 
     def forward(
-        self, x: torch.Tensor, row_pos: torch.Tensor, col_pos: torch.Tensor
+        self, x: torch.Tensor, cos_2d: torch.Tensor, sin_2d: torch.Tensor
     ) -> torch.Tensor:
         b, n, d = x.shape
         h = self.ln1(x)
         q, k, v = self.wqkv(h).chunk(3, dim=-1)
-        q = _apply_2d_axial_rope(
-            q.view(b, n, self.n_heads, self.d_head).transpose(1, 2), row_pos, col_pos
-        )
-        k = _apply_2d_axial_rope(
-            k.view(b, n, self.n_heads, self.d_head).transpose(1, 2), row_pos, col_pos
-        )
+        q_v = q.view(b, n, self.n_heads, self.d_head).transpose(1, 2)
+        k_v = k.view(b, n, self.n_heads, self.d_head).transpose(1, 2)
+        q, k = rope_qk_interleaved(q_v, k_v, cos_2d, sin_2d)
         v = v.view(b, n, self.n_heads, self.d_head).transpose(1, 2)
         attn_out = fast_sdpa(q, k, v, is_causal=False).transpose(1, 2).reshape(b, n, d)
         x = x + self.wo(attn_out)
 
-        u, v_g = self.w_gu(self.ln2(x)).chunk(2, dim=-1)
-        x = x + self.w_down(F.silu(u) * v_g)
+        x = x + self.w_down(swiglu_packed(self.w_gu(self.ln2(x))))
         return x
 
 
@@ -197,8 +188,10 @@ class NativePatchViT(nn.Module):
             x = x.index_select(1, keep_indices)
             rp = rp.index_select(0, keep_indices)
             cp = cp.index_select(0, keep_indices)
+        d_head = self.cfg.d_vis // self.cfg.n_vis_heads
+        cos_2d, sin_2d = _build_2d_axial_cos_sin(rp, cp, d_head)
         for blk in self.blocks:
-            x = blk(x, rp, cp)
+            x = blk(x, cos_2d, sin_2d)
         return self.final_norm(x)
 
     def merge_spatial(self, patch_feats: torch.Tensor, gh: int, gw: int) -> torch.Tensor:
@@ -490,7 +483,20 @@ class VisionJepaBridge(nn.Module):
         b = z_vis_merged.shape[0]
         return self.v2t_predictor(self.v2t_query.expand(b, 1, -1), z_vis_merged).squeeze(1)
 
-    def compute_image_jepa_loss(self, images: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
+    @torch.no_grad()
+    def encode_target_latents(self, images: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Single EMA target ViT pass returning `(z_tgt_all [B, N_p, d_jepa], z_vis_tgt [B, N_m, d_jepa])`."""
+        t_patches, t_rp, t_cp, gh, gw = self.target_vision_encoder.patchify(images)
+        t_all = self.target_vision_encoder.encode_patches(t_patches, t_rp, t_cp)
+        t_merged = self.target_vision_encoder.merge_spatial(t_all, gh, gw)
+        return self.vis_target_proj(t_all), self.vis_target_proj(t_merged)
+
+    def compute_image_jepa_loss(
+        self,
+        images: torch.Tensor,
+        *,
+        cached_z_tgt_all: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
         """Self-supervised Image-Space I-JEPA on unlabeled images (masked spatial latent prediction)."""
         patches, rp, cp, gh, gw = self.vision_encoder.patchify(images)
         n_patches = gh * gw
@@ -503,9 +509,12 @@ class VisionJepaBridge(nn.Module):
         z_ctx = self.vis_state_proj(ctx_feats)
 
         with torch.no_grad():
-            t_patches, t_rp, t_cp, _, _ = self.target_vision_encoder.patchify(images)
-            t_all = self.target_vision_encoder.encode_patches(t_patches, t_rp, t_cp)
-            z_tgt_all = self.vis_target_proj(t_all)
+            if cached_z_tgt_all is not None:
+                z_tgt_all = cached_z_tgt_all
+            else:
+                t_patches, t_rp, t_cp, _, _ = self.target_vision_encoder.patchify(images)
+                t_all = self.target_vision_encoder.encode_patches(t_patches, t_rp, t_cp)
+                z_tgt_all = self.vis_target_proj(t_all)
             z_tgt = z_tgt_all.index_select(1, tgt_idx)
 
         pos_q = self.row_pos_emb(rp.index_select(0, tgt_idx).clamp_max(self.cfg.max_grid_size - 1)) + (
@@ -532,22 +541,29 @@ class VisionJepaBridge(nn.Module):
         z_text_target: torch.Tensor,
         *,
         text_mask: torch.Tensor | None = None,
+        cached_z_vis: torch.Tensor | None = None,
+        cached_pred_t: torch.Tensor | None = None,
+        cached_z_vis_tgt: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Bidirectional Vision <-> Text JEPA alignment in shared `d_jepa` manifold.
 
-        Args:
-            images: `[B, 3, H, W]`
-            z_text_online: `[B, T, d_jepa]` from `jepa_head.state_proj(h_text)`
-            z_text_target: `[B, T, d_jepa]` stop-grad EMA text latents
-            text_mask: optional `[B, T]` bool mask selecting valid text positions
+        Accepts optional cached `(z_vis, pred_t, z_vis_tgt)` from `encode_for_trunk` and
+        `encode_target_latents` to eliminate redundant online & EMA ViT passes per step
+        (exact mathematical and gradient equivalence at 2x lower vision compute).
         """
         b = images.shape[0]
-        _, merged, _, _ = self.vision_encoder(images)
-        z_vis = self.vis_state_proj(merged)  # [B, N_m, d_jepa]
+        if cached_z_vis is not None:
+            z_vis = cached_z_vis
+        else:
+            _, merged, _, _ = self.vision_encoder(images)
+            z_vis = self.vis_state_proj(merged)  # [B, N_m, d_jepa]
 
         with torch.no_grad():
-            _, t_merged, _, _ = self.target_vision_encoder(images)
-            z_vis_tgt = self.vis_target_proj(t_merged)  # [B, N_m, d_jepa]
+            if cached_z_vis_tgt is not None:
+                z_vis_tgt = cached_z_vis_tgt
+            else:
+                _, t_merged, _, _ = self.target_vision_encoder(images)
+                z_vis_tgt = self.vis_target_proj(t_merged)  # [B, N_m, d_jepa]
             z_vis_pool_tgt = z_vis_tgt.mean(dim=1, keepdim=True)  # [B, 1, d_jepa]
             if text_mask is not None:
                 w_m = text_mask.float().unsqueeze(-1)
@@ -557,8 +573,11 @@ class VisionJepaBridge(nn.Module):
             else:
                 z_txt_pool_tgt = z_text_target.detach().float().mean(dim=1, keepdim=True)
 
-        # 1. Image -> Text JEPA prediction
-        pred_t = self.v2t_predictor(self.v2t_query.expand(b, 1, -1), z_vis)
+        # 1. Image -> Text JEPA prediction (reuse pred_t if already computed in encode_for_trunk)
+        if cached_pred_t is not None:
+            pred_t = cached_pred_t.unsqueeze(1) if cached_pred_t.ndim == 2 else cached_pred_t
+        else:
+            pred_t = self.v2t_predictor(self.v2t_query.expand(b, 1, -1), z_vis)
         loss_v2t = F.smooth_l1_loss(
             F.layer_norm(pred_t.float(), (self.cfg.d_jepa,)),
             F.layer_norm(z_txt_pool_tgt.float(), (self.cfg.d_jepa,)),

@@ -383,6 +383,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--eval-every", type=int, default=500)
     p.add_argument("--hf-push-every", type=int, default=2000, help="Push private checkpoint every N steps (0=end only)")
     p.add_argument("--no-hf-push", action="store_true", help="Disable private HF checkpoint upload")
+    p.add_argument(
+        "--fp8-lm-head",
+        action="store_true",
+        help="Use Blackwell sm_120 FP8 Cut Cross-Entropy for LM head (~5x vs chunked CE, 0.99999 grad cos)",
+    )
     p.add_argument("--eval-only", action="store_true", help="Only evaluate seed checkpoint on HF val splits")
     p.add_argument("--tok-threads", type=int, default=16)
     p.add_argument("--seed", type=int, default=42)
@@ -605,7 +610,9 @@ def main() -> int:
                 xb, yb = loader.next_batch(device)
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                     h_vocab, trunk_partial = model.run_trunk(xb, n_loops=cur_r)
-                    ce_loss = chunked_linear_ce(h_vocab, model._lm_head_weight(), yb)
+                    ce_loss = chunked_linear_ce(
+                        h_vocab, model._lm_head_weight(), yb, use_fp8=args.fp8_lm_head
+                    )
                     total_loss = ce_loss
                     if jepa_head is not None:
                         j_loss, _ = jepa_head.compute_jepa_losses(model, xb, yb, trunk_partial)

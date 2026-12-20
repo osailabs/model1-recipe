@@ -553,9 +553,16 @@ def evaluate_vision_jepa(
                 if jepa_head.target_proj is not None
                 else z_txt
             )
-            _, s_img = vbridge.compute_image_jepa_loss(b["images"])
+            z_tgt_all, z_vis_tgt = vbridge.encode_target_latents(b["images"])
+            _, s_img = vbridge.compute_image_jepa_loss(b["images"], cached_z_tgt_all=z_tgt_all)
             _, s_xm = vbridge.compute_cross_modal_jepa_loss(
-                b["images"], z_txt, z_txt_tgt, text_mask=b["txt_mask"]
+                b["images"],
+                z_txt,
+                z_txt_tgt,
+                text_mask=b["txt_mask"],
+                cached_z_vis=z_vis,
+                cached_pred_t=pred_t,
+                cached_z_vis_tgt=z_vis_tgt,
             )
 
             # Image -> Text retrieval R@1 and R@5 using cross-attended JEPA predictor `pred_t`
@@ -721,6 +728,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--eval-every", type=int, default=500)
     p.add_argument("--hf-push-every", type=int, default=1000)
     p.add_argument("--no-hf-push", action="store_true")
+    p.add_argument(
+        "--fp8-lm-head",
+        action="store_true",
+        help="Use Blackwell sm_120 FP8 Cut Cross-Entropy for LM head (~5x vs chunked CE, 0.99999 grad cos)",
+    )
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args()
 
@@ -886,6 +898,7 @@ def main() -> int:
         ],
         betas=(0.9, 0.95),
         weight_decay=0.01,
+        fused=(device.type == "cuda"),
     )
 
     pools = discover_vision_pools(DEFAULT_VISION_SOURCES)
@@ -1020,14 +1033,23 @@ def main() -> int:
                             else z_txt_on.detach()
                         )
 
-                # 2. Image-Space I-JEPA + Bidirectional Cross-Modal Vision <-> Text JEPA
-                loss_img, s_img = vbridge.compute_image_jepa_loss(b["images"])
+                # 2. Single-pass Online & EMA ViT encoding shared across I-JEPA, Cross-Modal JEPA & VLM CE
+                vis_embeds, z_vis_m, pred_t_m = vbridge.encode_for_trunk(b["images"])
+                z_tgt_all, z_vis_tgt = vbridge.encode_target_latents(b["images"])
+                loss_img, s_img = vbridge.compute_image_jepa_loss(
+                    b["images"], cached_z_tgt_all=z_tgt_all
+                )
                 loss_xm, s_xm = vbridge.compute_cross_modal_jepa_loss(
-                    b["images"], z_txt_on, z_txt_tgt, text_mask=b["txt_mask"]
+                    b["images"],
+                    z_txt_on,
+                    z_txt_tgt,
+                    text_mask=b["txt_mask"],
+                    cached_z_vis=z_vis_m,
+                    cached_pred_t=pred_t_m,
+                    cached_z_vis_tgt=z_vis_tgt,
                 )
 
                 # 3. Multimodal Caption/QA CE + Scale-Invariant JEPA Isometry (prevents soft-prompt collapse!)
-                vis_embeds, z_vis_m, pred_t_m = vbridge.encode_for_trunk(b["images"])
                 loss_cvar = connector_variance_loss(vis_embeds, target_std=0.25)
                 loss_iso, post_off_cos = connector_isometry_loss(vis_embeds, z_vis_m, pred_t_m)
                 h_vocab, _ = model.run_trunk(
@@ -1037,7 +1059,11 @@ def main() -> int:
                     visual_mask=b["vis_mask"],
                 )
                 loss_ce = chunked_linear_ce(
-                    h_vocab, model._lm_head_weight(), b["mm_targets"], ignore_index=-100
+                    h_vocab,
+                    model._lm_head_weight(),
+                    b["mm_targets"],
+                    ignore_index=-100,
+                    use_fp8=args.fp8_lm_head,
                 )
 
                 total_loss = (
