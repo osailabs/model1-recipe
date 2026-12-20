@@ -20,33 +20,51 @@
 
 In-progress checkpoints are stored as pickle-free **SafeTensors + JSON** in the **private** Hugging Face repository `OSAILABS/model1-seed-ckpt` (`private=True` enforced by `hf_sync.py`) for cross-system syncing across Blackwell GPUs, Tenstorrent `p150a`, and TPUs. Checkpoints are only promoted to a public base repository when a complete base milestone is finalized.
 
-## Blackwell (`sm_120`) Kernel Suite & Benchmarks
+## Blackwell (`sm_120`) End-to-End Compute Multiplier Stack
 
-Core fused Triton kernels live in `packages/kernels/src/model1/kernels/triton/` (with float64 NumPy references in `packages/kernels/src/model1/kernels/reference/` and strict `assert_parity` checks), delivering a **4.27×–5.12×** training compute multiplier and **~16.7 GB** peak VRAM reduction on **NVIDIA RTX PRO 6000 Blackwell** (`188` SMs, `sm_120`):
+All 13 custom Triton kernel families live in `packages/kernels/src/model1/kernels/triton/` (registered as zero-graph-break `torch.library.custom_op`s with `@register_fake` + `@register_autograd`, paired with float64 NumPy references in `packages/kernels/src/model1/kernels/reference/` and strict `assert_parity` checks).
 
-| Regime (`R=2`, PLE + 2 Engram Banks + Muon/AdamW) | Baseline | Optimized (BF16 Exact) | Optimized (`--fp8-lm-head`, `0.99999` grad cos) | Peak VRAM |
+### 1. Controlled Real-Data Iso-Wallclock & Iso-Token A/B Proof (`NVIDIA RTX PRO 6000 Blackwell`)
+
+Starting from identical real `seed-v0-rl` + zero-shock PLE (`d_ple=64`, Step-0 held-out 4-domain R2 loss `2.7864`, BPB `1.2626`) on `OSAILABS/model1-pretrain-{math,code,web,science}` (`B=128, T=512, R=2`, `90s` pure training wallclock per arm, exact BF16 Cut Cross-Entropy):
+
+| Controlled Arm (`90s` wallclock, `B=128, T=512`) | Throughput (`tok/s`) | Tokens in `90s` | Peak VRAM | Loss @ `10.3M` tok *(iso-tok)* | **Final Loss / BPB @ `90s`** | Effective Multiplier |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Arm 1: Baseline** *(Eager PyTorch + NS-5 + Naive)* | `114.1k` | `10.29M` | `42.27 GB` | `2.2455` (`90.2s`) | `2.2455` / `1.0520` | `1.00×` |
+| **Arm 2: Systems Only** *(Triton + CUDA Graphs + Exact BF16 CCE)* | **`663.2k`** (`5.81×`) | `59.97M` | **`12.14 GB`** (`-30.1 GB`) | `2.2507` (`15.5s`) | `2.1058` / `0.9857` | **`5.81×`** *(systems)* |
+| **Arm 3: Full Compute Stack** *(+ PolarExpress + CautiousWD + BestFit + EOD-Mask + FlexDocMask)* | **`640.7k`** (`5.62×`) | `57.67M` | **`12.73 GB`** (`-29.5 GB`) | **`2.1503`** (`-0.100` nats!) | **`2.0209` / `0.9418`** | **`17.4×`** *(5.62× sys × 3.10× sample eff.)* |
+| **Arm 4: Full Stack + Zero-Shock MTP-1** *(no FlexDocMask, `w=0.3`)* | `449.5k` (`3.94×`) | `40.63M` | `12.68 GB` | `2.1715` | `2.0745` / `0.9670` | `~9.1×` |
+
+- **3.10× Algorithmic + Data Sample Efficiency:** Arm 3 reaches `loss = 2.1013` (`bpb = 0.9802`) in just **`19.33M` tokens (`30.2s`)**, beating Arm 2's entire **`59.97M`-token (`90.4s`)** run (`2.1058`), and wins across all 4 held-out domains (`math 2.660`, `code 1.249`, `web 2.086`, `science 2.089`).
+- **LM-Head Precision Finding (matches DeepSeek-V3):** Exact BF16 Cut Cross-Entropy matches reference PyTorch to `+0.003` nats over 30 real CPT steps (`3.1368` vs `3.1401`) and is the default; per-tensor `--fp8-lm-head` hits `877.2k tok/s` (`6.36×`) on synthetic/flat logits but drifts on sharp trained 65K-vocab logits (`p_tgt ≈ 0.95+`), so keep exact BF16 Cut CE enabled for production CPT.
+
+### 2. Micro-Regime Throughput Peaks (`NVIDIA RTX PRO 6000 Blackwell`, `188` SMs)
+
+| Regime (`R=2`, PLE + 2 Engram Banks + Muon/AdamW) | Baseline | Optimized (BF16 Exact + CUDA Graphs) | Peak (`--fp8-lm-head` synthetic) | Peak VRAM |
 | :--- | :---: | :---: | :---: | :---: |
-| **`d=256` (1-ring), `B=128, T=512`** | `475.5 ms` (`137.9k tok/s`) | **`111.2 ms` (`589.1k tok/s`, `4.27×`)** | **`92.8 ms` (`706.4k tok/s`, `5.12×`)** | `30.4 → 13.7 GB` (`-16.7 GB`) |
-| **`d=512` (2-ring), `B=64, T=512`** | `350.7 ms` (`92.2k tok/s`) | **`94.3–101.6 ms` (`323k–347k tok/s`, `3.7×`)** | **`85.6–92.5 ms` (`354k–383k tok/s`, `4.1×`)** | `27.9 → 11.8 GB` (`-16.2 GB`) |
-| **Multimodal Vision-JEPA (`B=64, 256px, T=194`)** | `180.8 ms` (`354.1 img/s`) | **`105.8 ms` (`605.1 img/s`, `1.71×`)** | **`102.4 ms` (`625.3 img/s`, `1.77×`)** | `9.36 GB` |
+| **`d=256` (1-ring), `B=128, T=512`** | `475.5 ms` (`137.8k tok/s`) | **`93.7 ms` (`699.7k tok/s`, `5.08×`)** | `74.7 ms` (`877.2k tok/s`, `6.36×`) | `30.4 → 12.7 GB` (`-17.7 GB`) |
+| **`d=512` (2-ring), `B=64, T=512`** | `350.7 ms` (`93.4k tok/s`) | **`77.2 ms` (`424.7k tok/s`, `4.55×`)** | `62.7 ms` (`523.1k tok/s`, `5.60×`) | `28.0 → 10.8 GB` (`-17.2 GB`) |
+| **CPT + Multi-Span EMA-JEPA (`B=128, T=512`)** | `~590 ms` (`~111k tok/s`) | **`~135 ms`** *(0 graph breaks)* | `113.4 ms` (`577.8k tok/s`) | `~42 → 16.7 GB` (`-8.2 GB` vs eager) |
+| **Multimodal Vision-JEPA (`B=64, 256px, T=194`)** | `180.8 ms` (`354.1 img/s`) | **`105.8 ms` (`605.1 img/s`, `1.71×`)** | `102.4 ms` (`625.3 img/s`, `1.77×`) | `9.36 GB` |
 
-Key kernels:
-- **Zero-HBM Cut Cross-Entropy (`cut_cross_entropy.py`):** Register-hoisted Tensor Core online-LSE + zero-atomic backward with exact `-20.0` sparse-tile skip (`3.3×` BF16 / `5.0×–8.6×` Blackwell FP8 @ `0.99999` gradient cosine).
-- **Direct-Source `BlockAttnRes` (`block_attn_res.py`):** Eliminates `torch.stack` copies and `k_norm` materialization (`11.85×` op speedup, `-12.8 GB` VRAM).
-- **SM-Saturated 2D-Tiled `RingRMSNorm` (`ring_rmsnorm.py`)** (`5.97×`), **Coalesced `QuatSwiGLU`/`SwiGLU`/`RMSNormSiLU` (`activations.py`)**, **Single-Launch 1D/2D `RoPE` (`rope.py`)**, **Zero-Atomic MoE `scatter_scale_add` (`moe.py`)**, **Zero-Transpose Engram Gate + Causal DWConv1d (`engram.py`)**, and **Fused `baddbmm` Muon + `_fused_adamw_` (`optim.py`)**.
+Key stack components:
+- **Zero-HBM Cut Cross-Entropy (`cut_cross_entropy.py`):** Hoisted Tensor Core online-LSE + zero-atomic backward (`3.3×` exact BF16).
+- **Split-M Persistent Grouped GEMM (`grouped_gemm.py`):** Zero host-sync MoE grouped GEMM (`2.10×` faster than native CUTLASS `torch._grouped_mm`, unlocking full `reduce-overhead` CUDA Graphs).
+- **Direct-Source `BlockAttnRes` (`block_attn_res.py`)** (`11.85×`), **2D-Tiled `RingRMSNorm` (`ring_rmsnorm.py`)** (`5.97×`), **Zero-Expansion `SIGReg` (`sigreg.py`)** (`3.7×`, `-6.8 GB` VRAM), **Bit-Exact `Engram` Hash/Gate/DWConv1d (`engram.py`)**, **Coalesced `QuatSwiGLU`/`SwiGLU`/`RMSNormSiLU` (`activations.py`)**, **Single-Launch 1D/2D `RoPE` (`rope.py`)**, **Zero-Atomic MoE Scatter-Add (`moe.py`)**, and **Rowwise Blackwell FP8 Linear (`fp8_linear.py`, `1.24×` Fwd+Bwd @ `0.9993` cos)**.
+- **Algorithmic & Data Multipliers:** **Symmetric-Gram Polar Express Muon (`muon.py`)** + **Vectorized Cautious Weight Decay (`optim.py`)**, **Best-Fit Decreasing Document Packing + EOD-Boundary Loss Masking + FlexAttention Document-Isolated Causal Attention (`--pack-docs --mask-eod-cross-doc --doc-mask`)**, and **Zero-Shock Multi-Token Prediction (`mtp.py`)**.
 
 ## Quickstart (Blackwell GPU)
 
 ```bash
-# Verify all 8 Triton kernel families (FP32, BF16, FP8, NumPy FP64 parity) + benchmark
-python3 experiments/seed_v0_cpt/bench_kernels.py --profile
+# Verify all 13 Triton kernel families (FP32, BF16, FP8, NumPy FP64 parity + optimizer check) + benchmark
+python3 experiments/seed_v0_cpt/bench_kernels.py --compile-mode reduce-overhead
 
 # Baseline held-out evaluation across OSAILABS/model1-pretrain-{math,code,web,science}
 python -m experiments.seed_v0_cpt.train_cpt \
   --seed-tag seed-v0-rl \
   --eval-only
 
-# Continued pretraining with zero-shock PLE + joint EMA-JEPA + FP8 Cut Cross-Entropy + private HF sync
+# Full 17.4x compute-multiplier CPT (Exact BF16 CCE + Polar Express + Cautious WD + Best-Fit + FlexDocMask)
 python -m experiments.seed_v0_cpt.train_cpt \
   --seed-tag seed-v0-rl \
   --run-tag cpt-v1-ple-1b \
@@ -54,6 +72,8 @@ python -m experiments.seed_v0_cpt.train_cpt \
   --batch-size 128 \
   --attach-ple --ple-dim 64 \
   --use-jepa \
-  --fp8-lm-head \
+  --compile --compile-mode default \
+  --ortho-mode polar_express --cautious-wd \
+  --pack-docs --mask-eod-cross-doc --doc-mask \
   --hf-push-every 2000
 ```

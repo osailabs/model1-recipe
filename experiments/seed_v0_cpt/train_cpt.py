@@ -40,8 +40,13 @@ from experiments.seed_v0_cpt.hf_sync import (
     upload_checkpoint_tag,
 )
 from experiments.seed_v0_cpt.jepa import MultiSpanJepaConfig, MultiSpanJepaHead
-from experiments.seed_v0_cpt.kernels import chunked_linear_ce
+from experiments.seed_v0_cpt.kernels import build_doc_block_mask, chunked_linear_ce
 from experiments.seed_v0_cpt.model import SeedV0Model
+from experiments.seed_v0_cpt.mtp import (
+    MTPConfig,
+    MultiTokenPredictionHead,
+    build_best_fit_packed_sequences,
+)
 from experiments.seed_v0_cpt.optim import BatchedMuonAdamW
 from experiments.seed_v0_cpt.ple import PerLayerEmbeddingBank, PLEConfig
 from experiments.seed_v0_cpt.tokenizer import Model1Tokenizer64K
@@ -137,6 +142,8 @@ class StreamingHFMixLoader:
         seed: int = 42,
         tok_threads: int = 16,
         prefetch_batches: int = 8,
+        pack_docs: bool = False,
+        mask_eod_cross_doc: bool = False,
         cache_dir: str | Path = "/content/osai_cpt/hf_cache",
     ) -> None:
         self.pools = pools
@@ -145,6 +152,8 @@ class StreamingHFMixLoader:
         self.batch_size = int(batch_size)
         self.seed = int(seed)
         self.tok_threads = int(tok_threads)
+        self.pack_docs = bool(pack_docs)
+        self.mask_eod_cross_doc = bool(mask_eod_cross_doc)
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._queue: queue.Queue[tuple[np.ndarray, np.ndarray]] = queue.Queue(
@@ -173,6 +182,20 @@ class StreamingHFMixLoader:
             chunk_len = self.seq_len + 1
             need_per_batch = self.batch_size * chunk_len
             buf: list[int] = []
+            pack_pool: list[list[int]] = []
+            ready_seqs: list[list[int]] = []
+
+            def _emit_batch(arr: np.ndarray) -> None:
+                xb = arr[:, :-1].copy()
+                yb = arr[:, 1:].copy()
+                if self.mask_eod_cross_doc:
+                    yb[xb == eod] = -100
+                while not self._stop.is_set():
+                    try:
+                        self._queue.put((xb, yb), timeout=0.5)
+                        break
+                    except queue.Full:
+                        continue
 
             while not self._stop.is_set():
                 pool = rng.choices(self.pools, weights=weights, k=1)[0]
@@ -197,26 +220,36 @@ class StreamingHFMixLoader:
                         return
                     sub = texts[i : i + 2048]
                     encoded = self.tokenizer.encode_ordinary_batch(sub, num_threads=self.tok_threads)
-                    for ids in encoded:
-                        if not ids:
-                            continue
-                        buf.extend(ids)
-                        buf.append(eod)
-                        self._domain_tokens[pool.name] += len(ids) + 1
-
-                    while len(buf) >= need_per_batch and not self._stop.is_set():
-                        arr = np.asarray(buf[:need_per_batch], dtype=np.int64).reshape(
-                            self.batch_size, chunk_len
-                        )
-                        del buf[:need_per_batch]
-                        xb = arr[:, :-1].copy()
-                        yb = arr[:, 1:].copy()
-                        while not self._stop.is_set():
-                            try:
-                                self._queue.put((xb, yb), timeout=0.5)
-                                break
-                            except queue.Full:
+                    if self.pack_docs:
+                        for ids in encoded:
+                            if not ids:
                                 continue
+                            pack_pool.append(ids)
+                            self._domain_tokens[pool.name] += len(ids) + 1
+                        if len(pack_pool) >= 256:
+                            packed, pack_pool = build_best_fit_packed_sequences(
+                                pack_pool, seq_len=self.seq_len, eod_id=eod
+                            )
+                            rng.shuffle(packed)
+                            ready_seqs.extend(packed)
+                        while len(ready_seqs) >= self.batch_size and not self._stop.is_set():
+                            arr = np.asarray(ready_seqs[: self.batch_size], dtype=np.int64)
+                            del ready_seqs[: self.batch_size]
+                            _emit_batch(arr)
+                    else:
+                        for ids in encoded:
+                            if not ids:
+                                continue
+                            buf.extend(ids)
+                            buf.append(eod)
+                            self._domain_tokens[pool.name] += len(ids) + 1
+
+                        while len(buf) >= need_per_batch and not self._stop.is_set():
+                            arr = np.asarray(buf[:need_per_batch], dtype=np.int64).reshape(
+                                self.batch_size, chunk_len
+                            )
+                            del buf[:need_per_batch]
+                            _emit_batch(arr)
         except BaseException as exc:
             self._err = exc
 
@@ -388,6 +421,24 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--attach-ple", action="store_true", help="Attach zero-shock Per-Layer Embeddings (PLE)")
     p.add_argument("--ple-dim", type=int, default=64, help="Per-layer embedding width (d_ple)")
     p.add_argument("--ple-dropout", type=float, default=0.10, help="Training PLE dropout probability")
+    p.add_argument(
+        "--mtp-depth",
+        type=int,
+        default=0,
+        help="Attach zero-shock DeepSeek-V3 Multi-Token Prediction head of depth K (0 disables)",
+    )
+    p.add_argument("--mtp-weight", type=float, default=0.3, help="Weight on auxiliary MTP loss")
+    p.add_argument("--pack-docs", action="store_true", help="Use Best-Fit Decreasing document bin packing")
+    p.add_argument(
+        "--mask-eod-cross-doc",
+        action="store_true",
+        help="Mask CE loss at EOD tokens so unrelated cross-doc first tokens are ignored",
+    )
+    p.add_argument(
+        "--doc-mask",
+        action="store_true",
+        help="Enable document-isolated causal FlexAttention across EOD boundaries",
+    )
     p.add_argument("--attach-vision-jepa", action="store_true", help="Attach/load Vision Tower + Vision-Text JEPA bridge")
     p.add_argument("--loop-choices", type=str, default="2,3,4")
     p.add_argument("--loop-probs", type=str, default="0.5,0.35,0.15")
@@ -403,7 +454,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--fp8-lm-head",
         action="store_true",
-        help="Use Blackwell sm_120 FP8 Cut Cross-Entropy for LM head (~5x vs chunked CE, 0.99999 grad cos)",
+        help="Experimental: per-tensor Blackwell FP8 Cut CE (keep disabled / exact BF16 Cut CE for sharp pretrained logits)",
     )
     p.add_argument(
         "--compile",
@@ -501,6 +552,32 @@ def main() -> int:
             fused=(device.type == "cuda"),
         )
 
+    mtp_head: MultiTokenPredictionHead | None = None
+    mtp_opt: torch.optim.Optimizer | None = None
+    if args.mtp_depth > 0:
+        if (ckpt_dir / "mtp.safetensors").exists():
+            mtp_head = MultiTokenPredictionHead.load_safetensors(ckpt_dir, device=device)
+            print(f"Loaded MTP head: depth={mtp_head.cfg.depth}, params={sum(p.numel() for p in mtp_head.parameters()):,}")
+        else:
+            mtp_cfg = MTPConfig(
+                depth=args.mtp_depth,
+                n_rings=model.cfg.n_rings,
+                d_ring=model.cfg.d_ring,
+                weight=args.mtp_weight,
+            )
+            mtp_head = MultiTokenPredictionHead(mtp_cfg).to(device)
+            print(
+                f"Attached zero-shock MTP head: depth={mtp_cfg.depth}, weight={mtp_cfg.weight}, "
+                f"params={sum(p.numel() for p in mtp_head.parameters()):,}"
+            )
+        mtp_opt = torch.optim.AdamW(
+            [p for p in mtp_head.parameters() if p.requires_grad],
+            lr=args.lr_adamw,
+            betas=(0.9, 0.95),
+            weight_decay=args.weight_decay,
+            fused=(device.type == "cuda"),
+        )
+
     vision_bridge: VisionJepaBridge | None = None
     if args.attach_vision_jepa:
         if (ckpt_dir / "vision_jepa.safetensors").exists():
@@ -556,6 +633,8 @@ def main() -> int:
         batch_size=args.batch_size,
         seed=args.seed,
         tok_threads=args.tok_threads,
+        pack_docs=args.pack_docs,
+        mask_eod_cross_doc=args.mask_eod_cross_doc,
         cache_dir=args.work_dir / "hf_cache",
     )
     optimizer = BatchedMuonAdamW(
@@ -591,6 +670,8 @@ def main() -> int:
         )
         if jepa_head is not None:
             jepa_head.save_safetensors(ckpt_out)
+        if mtp_head is not None:
+            mtp_head.save_safetensors(ckpt_out)
         if vision_bridge is not None:
             vision_bridge.save_safetensors(ckpt_out)
         if not args.no_hf_push:
@@ -614,17 +695,32 @@ def main() -> int:
     model.train()
     if jepa_head is not None:
         jepa_head.train()
+    if mtp_head is not None:
+        mtp_head.train()
 
     use_bf16 = device.type == "cuda"
+    eod_id = tokenizer.eod_id
 
     def _run_train_microbatch(
-        xb: torch.Tensor, yb: torch.Tensor, cur_r: int
+        xb: torch.Tensor, yb: torch.Tensor, cur_r: int, bmask: Any = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-            h_vocab, trunk_partial = model.run_trunk(xb, n_loops=cur_r)
+            h_vocab, trunk_partial = model.run_trunk(xb, n_loops=cur_r, block_mask=bmask)
             ce_loss = chunked_linear_ce(
                 h_vocab, model._lm_head_weight(), yb, use_fp8=args.fp8_lm_head
             )
+            total_l = ce_loss
+            aux_l = torch.zeros((), device=xb.device, dtype=torch.float32)
+            if mtp_head is not None:
+                mtp_l = mtp_head.compute_loss(
+                    model,
+                    trunk_partial,
+                    yb,
+                    eod_id=eod_id,
+                    use_fp8_lm_head=args.fp8_lm_head,
+                )
+                total_l = total_l + mtp_l
+                aux_l = aux_l + mtp_l.detach().float()
             if jepa_head is not None:
                 j_loss, _ = jepa_head.compute_jepa_losses(
                     model,
@@ -634,9 +730,9 @@ def main() -> int:
                     use_fp8_lm_head=args.fp8_lm_head,
                     return_stats=False,
                 )
-                return ce_loss + j_loss, ce_loss.detach().float(), j_loss.detach().float()
-            zero_j = torch.zeros((), device=xb.device, dtype=torch.float32)
-            return ce_loss, ce_loss.detach().float(), zero_j
+                total_l = total_l + j_loss
+                aux_l = aux_l + j_loss.detach().float()
+            return total_l, ce_loss.detach().float(), aux_l
 
     train_microbatch_fn: Any = (
         torch.compile(_run_train_microbatch, mode=args.compile_mode)
@@ -657,10 +753,15 @@ def main() -> int:
             if jepa_opt is not None:
                 for pg in jepa_opt.param_groups:
                     pg["lr"] = args.lr_jepa * lr_scale
+            if mtp_opt is not None:
+                for pg in mtp_opt.param_groups:
+                    pg["lr"] = args.lr_adamw * lr_scale
 
             optimizer.zero_grad(set_to_none=True)
             if jepa_opt is not None:
                 jepa_opt.zero_grad(set_to_none=True)
+            if mtp_opt is not None:
+                mtp_opt.zero_grad(set_to_none=True)
 
             cur_r = sample_loop_count(rng, loop_choices, loop_probs)
             need_log = (step_i % args.log_every == 0) or (step_i == 1)
@@ -669,9 +770,10 @@ def main() -> int:
 
             for _ in range(args.grad_accum):
                 xb, yb = loader.next_batch(device)
-                total_loss, ce_val, j_val = train_microbatch_fn(xb, yb, cur_r)
+                bmask = build_doc_block_mask(xb, eod_id) if args.doc_mask else None
+                total_loss, ce_val, j_val = train_microbatch_fn(xb, yb, cur_r, bmask)
                 step_ce_t = step_ce_t + ce_val / float(args.grad_accum)
-                if jepa_head is not None:
+                if jepa_head is not None or mtp_head is not None:
                     step_jepa_t = step_jepa_t + j_val / float(args.grad_accum)
                 (total_loss / args.grad_accum).backward()
                 new_tokens += int(yb.numel())
@@ -684,6 +786,9 @@ def main() -> int:
                 nn.utils.clip_grad_norm_(jepa_head.parameters(), args.grad_clip)
                 jepa_opt.step()
                 jepa_head.ema_update_()
+            if mtp_head is not None and mtp_opt is not None:
+                nn.utils.clip_grad_norm_(mtp_head.parameters(), args.grad_clip)
+                mtp_opt.step()
 
             if need_log:
                 step_ce = float(step_ce_t.item())

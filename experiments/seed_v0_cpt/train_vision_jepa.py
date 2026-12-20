@@ -734,7 +734,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--fp8-lm-head",
         action="store_true",
-        help="Use Blackwell sm_120 FP8 Cut Cross-Entropy for LM head (~5x vs chunked CE, 0.99999 grad cos)",
+        help="Experimental: per-tensor Blackwell FP8 Cut CE (keep disabled / exact BF16 Cut CE for sharp pretrained logits)",
     )
     p.add_argument(
         "--compile",

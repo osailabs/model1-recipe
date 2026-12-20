@@ -7,6 +7,8 @@ float32-accumulated PyTorch fallbacks) plus `chunked_linear_ce`, `fast_sdpa`, an
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 import torch.nn.functional as F
 
@@ -47,6 +49,7 @@ __all__ = [
     "HAS_TRITON",
     "block_attn_res",
     "block_attn_res_ref",
+    "build_doc_block_mask",
     "causal_dwconv1d_silu_add",
     "causal_dwconv1d_silu_add_ref",
     "chunked_linear_ce",
@@ -80,11 +83,41 @@ __all__ = [
 ]
 
 
+def build_doc_block_mask(idx: torch.Tensor, eod_id: int) -> Any:
+    """Build document-isolated causal FlexAttention BlockMask from EOD token positions."""
+    from torch.nn.attention.flex_attention import create_block_mask
+
+    b_sz, t_len = idx.shape
+    eod_prev = F.pad((idx[:, :-1] == int(eod_id)).to(torch.int32), (1, 0), value=0)
+    doc_ids = eod_prev.cumsum(dim=1)
+
+    def _doc_causal_mask(b: Any, _h: Any, q_idx: Any, kv_idx: Any) -> Any:
+        return (q_idx >= kv_idx) & (doc_ids[b, q_idx] == doc_ids[b, kv_idx])
+
+    return create_block_mask(
+        _doc_causal_mask,
+        B=b_sz,
+        H=None,
+        Q_LEN=t_len,
+        KV_LEN=t_len,
+        device=idx.device,
+        _compile=idx.is_cuda,
+    )
+
+
 def fast_sdpa(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, is_causal: bool = True
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    is_causal: bool = True,
+    block_mask: Any = None,
 ) -> torch.Tensor:
-    """Scaled dot-product attention with native GQA and Flash/cuDNN backend preference."""
+    """Scaled dot-product attention with native GQA, Flash/cuDNN SDPA, and optional FlexAttention."""
     use_gqa = q.size(1) != k.size(1)
+    if block_mask is not None:
+        from torch.nn.attention.flex_attention import flex_attention
+
+        return flex_attention(q, k, v, block_mask=block_mask, enable_gqa=use_gqa)
     return F.scaled_dot_product_attention(q, k, v, is_causal=is_causal, enable_gqa=use_gqa)
 
 

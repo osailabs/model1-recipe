@@ -270,6 +270,8 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
                         cpu_items.append(p)
 
                 for ps_b, gs_b, ms_b, vs_b, steps_b in cuda_buckets.values():
+                    # torch._fused_adamw_ expects 1-indexed state_steps (0 -> 1 - beta^0 == 0 -> NaN!)
+                    torch._foreach_add_(steps_b, 1.0)
                     fused_wd = 0.0 if (self.cautious_wd and wd != 0.0) else wd
                     torch._fused_adamw_(
                         ps_b,

@@ -325,7 +325,10 @@ class _RingGQAGroup(nn.Module):
         return torch.stack((x1 * c - x2 * s, x1 * s + x2 * c), dim=-1).flatten(-2)
 
     def forward(
-        self, x: torch.Tensor, v0: torch.Tensor | None = None
+        self,
+        x: torch.Tensor,
+        v0: torch.Tensor | None = None,
+        block_mask: Any = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         b_size, t_len, _ = x.shape
         if self.n_rings == 1:
@@ -350,7 +353,11 @@ class _RingGQAGroup(nn.Module):
             lam = torch.sigmoid(self.v_res_logit).to(v.dtype)
             v = (1.0 - lam) * v + lam * v0.to(v.dtype)
 
-        y = fast_sdpa(q, k, v, is_causal=True).transpose(1, 2).reshape(b_size, t_len, self.d_attn)
+        y = (
+            fast_sdpa(q, k, v, is_causal=True, block_mask=block_mask)
+            .transpose(1, 2)
+            .reshape(b_size, t_len, self.d_attn)
+        )
         if self.n_rings == 1:
             out = F.linear(y, self.wo_rings[0].weight)
         else:
@@ -443,17 +450,20 @@ class RingGQA(nn.Module):
         register_new_params_in_optimizer(optimizer, added)
 
     def forward(
-        self, x: torch.Tensor, v0_list: list[torch.Tensor] | None = None
+        self,
+        x: torch.Tensor,
+        v0_list: list[torch.Tensor] | None = None,
+        block_mask: Any = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         if len(self.head_groups) == 1:
             v0 = None if (v0_list is None or len(v0_list) == 0) else v0_list[0]
-            out, v_raw = self.head_groups[0](x, v0=v0)
+            out, v_raw = self.head_groups[0](x, v0=v0, block_mask=block_mask)
             return out * self.group_alphas[0].to(out.dtype), [v_raw]
         total: torch.Tensor | None = None
         v_raws: list[torch.Tensor] = []
         for gi, (grp, ga) in enumerate(zip(self.head_groups, self.group_alphas, strict=False)):
             v0 = None if (v0_list is None or gi >= len(v0_list)) else v0_list[gi]
-            yg, vr = grp(x, v0=v0)
+            yg, vr = grp(x, v0=v0, block_mask=block_mask)
             v_raws.append(vr)
             yg = yg * ga.to(yg.dtype)
             total = yg if total is None else (total + yg)
@@ -897,6 +907,7 @@ class SeedV0Layer(nn.Module):
         attn_scale_ov: torch.Tensor | None = None,
         moe_scale_ov: torch.Tensor | None = None,
         accum_moe_counts: bool = False,
+        block_mask: Any = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         if len(self.pre_add_rings) > 0:
             bias = (
@@ -910,7 +921,7 @@ class SeedV0Layer(nn.Module):
         q_m = self.moe_res_q if moe_res_q_ov is None else moe_res_q_ov
 
         h_in = q_a([*block_hist, partial])
-        attn_y, v_raws = self.attn(self.ln1(h_in), v0_list=v0_list)
+        attn_y, v_raws = self.attn(self.ln1(h_in), v0_list=v0_list, block_mask=block_mask)
         a_mult = self.alpha_attn.to(partial.dtype)
         if attn_scale_ov is not None:
             a_mult = a_mult * attn_scale_ov.to(partial.dtype)
@@ -1359,6 +1370,7 @@ class SeedV0Model(nn.Module):
         visual_embeds: torch.Tensor | None = None,
         visual_mask: torch.Tensor | None = None,
         enable_ple: bool = True,
+        block_mask: Any = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run full trunk returning `(h_vocab [B, T, d_vocab], trunk_partial [B, T, d_model])`.
 
@@ -1403,7 +1415,7 @@ class SeedV0Model(nn.Module):
             n_pre = len(self.block_layers[0])
             n_core = len(self.block_layers[1])
             for pi, ly in enumerate(self.block_layers[0]):
-                partial, v_raws = ly(partial, block_hist, v0_list=v0_list)
+                partial, v_raws = ly(partial, block_hist, v0_list=v0_list, block_mask=block_mask)
                 if self.cfg.use_value_residual and v0_list is None:
                     v0_list = v_raws
                 if ple_all is not None and self.ple_bank is not None:
@@ -1440,6 +1452,7 @@ class SeedV0Model(nn.Module):
                         attn_scale_ov=a_sc,
                         moe_scale_ov=m_sc,
                         accum_moe_counts=(r > 0),
+                        block_mask=block_mask,
                     )
                     if self.cfg.use_value_residual and v0_list is None:
                         v0_list = v_raws
@@ -1467,7 +1480,7 @@ class SeedV0Model(nn.Module):
                     partial = self._apply_engram_site(1, partial, bank_embs, bank_gates, visual_mask)
 
             for ci, ly in enumerate(self.block_layers[2]):
-                partial, _ = ly(partial, block_hist, v0_list=v0_list)
+                partial, _ = ly(partial, block_hist, v0_list=v0_list, block_mask=block_mask)
                 if ple_all is not None and self.ple_bank is not None:
                     partial = self.ple_bank.apply_layer(
                         n_pre + n_core + ci,
@@ -1482,7 +1495,7 @@ class SeedV0Model(nn.Module):
             phys_idx = 0
             for bi, blk in enumerate(self.block_layers):
                 for ly in blk:
-                    partial, v_raws = ly(partial, block_hist, v0_list=v0_list)
+                    partial, v_raws = ly(partial, block_hist, v0_list=v0_list, block_mask=block_mask)
                     if self.cfg.use_value_residual and v0_list is None:
                         v0_list = v_raws
                     if ple_all is not None and self.ple_bank is not None:
@@ -1517,6 +1530,7 @@ class SeedV0Model(nn.Module):
         enable_ple: bool = True,
         ignore_index: int = -100,
         use_fp8_lm_head: bool = False,
+        block_mask: Any = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         h_vocab, _ = self.run_trunk(
             idx,
@@ -1526,6 +1540,7 @@ class SeedV0Model(nn.Module):
             visual_embeds=visual_embeds,
             visual_mask=visual_mask,
             enable_ple=enable_ple,
+            block_mask=block_mask,
         )
         w_lm = self._lm_head_weight()
         if targets is not None and not return_logits:

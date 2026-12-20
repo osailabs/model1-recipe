@@ -345,6 +345,31 @@ def verify_all_kernel_parity(device: torch.device) -> None:
         f"PolarExpress cos={cos_pe:.5f})."
     )
 
+    # 12. Regression check: BatchedMuonAdamW (Polar Express + Cautious WD + _fused_adamw_) stays finite & decreases loss
+    from experiments.seed_v0_cpt.model import SeedV0Config, SeedV0Model
+    from experiments.seed_v0_cpt.optim import BatchedMuonAdamW
+
+    tiny_cfg = SeedV0Config(
+        vocab_size=1024, d_vocab=64, n_vocab_rings=1, n_rings=1, d_ring=64,
+        n_heads=2, n_kv_heads=1, k_hub=1, d_hub=64, n_experts=4, active_k=1, d_exp=64,
+        max_seq_len=64, n_preamble=1, n_core=1, n_coda=1, n_loops=2, max_loop_adapters=2,
+    )
+    tm = SeedV0Model(tiny_cfg).to(device)
+    topt = BatchedMuonAdamW(tm, lr_muon=1e-3, lr_adamw=1e-3, ortho_mode="polar_express", cautious_wd=True)
+    tx = torch.randint(0, 1024, (8, 32), device=device)
+    ty = torch.randint(0, 1024, (8, 32), device=device)
+    tlosses: list[float] = []
+    for _ in range(3):
+        topt.zero_grad(set_to_none=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            _, tl = tm(tx, targets=ty, return_logits=False, n_loops=2)
+        assert tl is not None and torch.isfinite(tl)
+        tl.backward()
+        topt.step()
+        assert all(torch.isfinite(p).all() for p in tm.parameters()), "Non-finite parameter after BatchedMuonAdamW.step()"
+        tlosses.append(float(tl.item()))
+    assert tlosses[-1] < tlosses[0], f"Expected optimizer step to reduce loss, got {tlosses}"
+
 
 def benchmark_all(
     device: torch.device,

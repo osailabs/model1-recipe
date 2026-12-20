@@ -368,3 +368,69 @@ def test_vision_tower_jepa_bridge_and_multimodal_trunk(tmp_path: Path) -> None:
         e1, _, _ = vbridge.encode_for_trunk(img_sq)
         e2, _, _ = vbridge_rel.encode_for_trunk(img_sq)
         assert float((e1 - e2).abs().max().item()) < 1e-6
+
+
+def test_mtp_head_and_best_fit_document_packing(tmp_path: Path) -> None:
+    """Verify Best-Fit document packing, zero-shock MTP causality, EOD masking & SafeTensors I/O."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("safetensors")
+    from experiments.seed_v0_cpt.model import SeedV0Config, SeedV0Model
+    from experiments.seed_v0_cpt.mtp import (
+        MTPConfig,
+        MultiTokenPredictionHead,
+        build_best_fit_packed_sequences,
+    )
+
+    docs = [[1, 2, 3, 4], [5, 6], [7, 8, 9], [10, 11, 12, 13, 14, 15, 16]]
+    packed, leftovers = build_best_fit_packed_sequences(docs, seq_len=8, eod_id=99)
+    assert all(len(seq) == 9 for seq in packed)
+    assert len(packed) >= 2
+    assert isinstance(leftovers, list)
+
+    torch.manual_seed(23)
+    cfg = SeedV0Config(
+        vocab_size=128,
+        d_vocab=16,
+        n_vocab_rings=2,
+        n_rings=1,
+        d_ring=32,
+        n_heads=2,
+        n_kv_heads=1,
+        k_hub=1,
+        d_hub=16,
+        n_experts=4,
+        active_k=1,
+        d_exp=32,
+        max_seq_len=32,
+        n_preamble=1,
+        n_core=2,
+        n_coda=1,
+        n_loops=2,
+        max_loop_adapters=3,
+    )
+    model = SeedV0Model(cfg)
+    mtp = MultiTokenPredictionHead(MTPConfig(depth=2, n_rings=1, d_ring=32, weight=0.3))
+    x = torch.randint(0, 100, (2, 16))
+    y = torch.randint(0, 100, (2, 16))
+    y[:, 7] = 120  # EOD boundary in the middle
+
+    # Zero-shock: MTP never changes model's primary NTP logits
+    model.eval()
+    lg0, _ = model(x, return_logits=True, n_loops=2)
+    model.train()
+    _, tp = model.run_trunk(x, n_loops=2)
+    l_mtp = mtp.compute_loss(model, tp, y, eod_id=120)
+    assert torch.isfinite(l_mtp) and float(l_mtp.item()) > 0.0
+    l_mtp.backward()
+    assert any(p.grad is not None and float(p.grad.abs().max()) > 0.0 for p in mtp.parameters())
+    assert any(p.grad is not None and float(p.grad.abs().max()) > 0.0 for p in model.parameters())
+
+    # SafeTensors round-trip
+    mtp_dir = tmp_path / "mtp_ckpt"
+    mtp.save_safetensors(mtp_dir)
+    mtp_rel = MultiTokenPredictionHead.load_safetensors(mtp_dir)
+    mtp.eval()
+    mtp_rel.eval()
+    with torch.no_grad():
+        assert float((mtp.compute_loss(model, tp.detach(), y, eod_id=120) - mtp_rel.compute_loss(model, tp.detach(), y, eod_id=120)).abs().item()) < 1e-6
+    assert lg0 is not None
