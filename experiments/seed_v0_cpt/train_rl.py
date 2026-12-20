@@ -268,69 +268,16 @@ def _build_rl_optimizer(
     lr_adam: float,
     weight_decay: float = 0.02,
 ) -> BatchedMuonAdamW:
-    muon_ps: list[torch.nn.Parameter] = []
-    adam_ps: list[torch.nn.Parameter] = []
-    nodecay_ps: list[torch.nn.Parameter] = []
-    table_ps: list[torch.nn.Parameter] = []
-
-    for name, p in model.named_parameters():
-        if not p.requires_grad:
-            continue
-        if ("engram_banks" in name or "ple_bank" in name) and "table.weight" in name:
-            table_ps.append(p)
-        elif p.ndim == 2 and not any(
-            k in name for k in ("tok_emb", "lm_head", "router_rings", "engram", "ple_bank")
-        ):
-            muon_ps.append(p)
-        elif p.ndim >= 2:
-            adam_ps.append(p)
-        else:
-            nodecay_ps.append(p)
-
-    groups: list[dict[str, Any]] = []
-    if muon_ps:
-        groups.append(
-            {
-                "params": muon_ps,
-                "kind": "muon_2d",
-                "tag": "muon",
-                "lr": lr_muon,
-                "weight_decay": weight_decay,
-                "cautious_wd": True,
-                "ortho_mode": "polar_express",
-            }
-        )
-    if adam_ps:
-        groups.append(
-            {
-                "params": adam_ps,
-                "kind": "adamw",
-                "tag": "adamw",
-                "lr": lr_adam,
-                "weight_decay": weight_decay,
-            }
-        )
-    if table_ps:
-        groups.append(
-            {
-                "params": table_ps,
-                "kind": "adamw",
-                "tag": "engram_table",
-                "lr": lr_adam * 1.5,
-                "weight_decay": 0.0,
-            }
-        )
-    if nodecay_ps:
-        groups.append(
-            {
-                "params": nodecay_ps,
-                "kind": "adamw",
-                "tag": "nodecay",
-                "lr": lr_adam,
-                "weight_decay": 0.0,
-            }
-        )
-    return BatchedMuonAdamW(groups, lr=lr_adam)
+    return BatchedMuonAdamW(
+        model,
+        lr_muon=lr_muon,
+        lr_adamw=lr_adam,
+        weight_decay=weight_decay,
+        gate_mult=2.0,
+        engram_lr_mult=1.5,
+        ortho_mode="polar_express",
+        cautious_wd=True,
+    )
 
 
 def _set_lr_scale(opt: BatchedMuonAdamW, base_lrs: list[float], scale: float) -> None:
