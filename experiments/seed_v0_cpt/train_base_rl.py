@@ -31,6 +31,7 @@ import json
 import math
 import operator
 import random
+import shutil
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -1624,6 +1625,7 @@ def run_base_grpo_round(
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Base-completion Difficulty-RP RLVR for Model 1")
     p.add_argument("--seed-tag", type=str, default="seed-v0-base")
+    p.add_argument("--tag-prefix", type=str, default="seed-v0-base-rl")
     p.add_argument("--hf-repo", type=str, default=DEFAULT_PRIVATE_CKPT_REPO)
     p.add_argument("--out-dir", type=str, default="/content/osai_base_rl")
     p.add_argument("--r1-steps", type=int, default=200)
@@ -1651,11 +1653,24 @@ def _save_push(
     extra: dict[str, Any],
     repo_id: str,
     push_hf: bool,
+    aux_src_dir: Path | None = None,
 ) -> None:
     dst = out_root / tag
     model.save_safetensors_dir(
         dst, tag=tag, stage=stage, tokens_seen=tokens_seen, step=step, notes=notes, extra=extra
     )
+    if aux_src_dir is not None:
+        for fname in (
+            "jepa_head.safetensors",
+            "jepa_head_config.json",
+            "vision_jepa.safetensors",
+            "vision_jepa_config.json",
+            "mtp.safetensors",
+            "mtp_config.json",
+        ):
+            src_f = aux_src_dir / fname
+            if src_f.exists():
+                shutil.copy2(src_f, dst / fname)
     if push_hf:
         oid = upload_checkpoint_tag(
             dst, tag=tag, repo_id=repo_id, commit_message=f"Push private RLVR {tag}: {notes}"
@@ -1738,7 +1753,7 @@ def main() -> None:
     _save_push(
         model,
         out_root,
-        "seed-v0-base-rl-r1-math",
+        f"{args.tag_prefix}-r1-math",
         "base_rlvr_r1_math",
         args.r1_steps,
         base_tokens,
@@ -1746,6 +1761,7 @@ def main() -> None:
         history["rounds"]["r1_math"],
         args.hf_repo,
         args.push_hf,
+        aux_src_dir=ckpt_dir,
     )
 
     # Round 2: Multi-Domain Targeted RLVR across ALL 8 Verifiable Domains (Difficulty-RP)
@@ -1798,7 +1814,7 @@ def main() -> None:
     _save_push(
         model,
         out_root,
-        "seed-v0-base-rl-r2-multi",
+        f"{args.tag_prefix}-r2-multi",
         "base_rlvr_r2_multi",
         args.r2_steps,
         base_tokens,
@@ -1806,6 +1822,7 @@ def main() -> None:
         history["rounds"]["r2_multi"],
         args.hf_repo,
         args.push_hf,
+        aux_src_dir=ckpt_dir,
     )
 
     # Round 3: Hard-Frontier + Deep Recursive Loop (R=3) RLVR + R=1..4 Loop Sweep Audit
@@ -1854,7 +1871,7 @@ def main() -> None:
     _save_push(
         model,
         out_root,
-        "seed-v0-base-rl-r3-deep",
+        f"{args.tag_prefix}-r3-deep",
         "base_rlvr_r3_deep",
         args.r3_steps,
         base_tokens,
@@ -1862,6 +1879,7 @@ def main() -> None:
         history["rounds"]["r3_deep"],
         args.hf_repo,
         args.push_hf,
+        aux_src_dir=ckpt_dir,
     )
 
     hist_path = out_root / "base_rl_history.json"
