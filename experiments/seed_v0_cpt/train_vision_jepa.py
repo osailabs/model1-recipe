@@ -687,6 +687,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional local checkpoint dir to warm-start Vision Tower + JEPA predictors (fresh trunk_connector)",
     )
+    p.add_argument(
+        "--init-vision-tag",
+        type=str,
+        default=None,
+        help="Optional private HF checkpoint tag in --hf-ckpt-repo to warm-start Vision Tower + JEPA predictors",
+    )
     p.add_argument("--attach-ple", action="store_true")
     p.add_argument("--ple-dim", type=int, default=64)
     p.add_argument(
@@ -752,16 +758,25 @@ def main() -> int:
             MultiSpanJepaConfig(d_model=model.d_model, d_vocab=model.d_vocab)
         ).to(device)
 
-    if args.init_vision_from is not None and (args.init_vision_from / "vision_jepa.safetensors").exists():
+    init_vis_dir = args.init_vision_from
+    if init_vis_dir is None and args.init_vision_tag:
+        cand = args.local_ckpt_root / "checkpoints" / args.init_vision_tag
+        if not (cand / "vision_jepa.safetensors").exists():
+            cand, _ = download_seed_bundle(
+                repo_id=args.hf_ckpt_repo, tag=args.init_vision_tag, local_dir=args.local_ckpt_root
+            )
+        init_vis_dir = cand
+
+    if init_vis_dir is not None and (init_vis_dir / "vision_jepa.safetensors").exists():
         vcfg = VisionJepaConfig(
             d_jepa=jepa_head.cfg.d_jepa,
             n_rings=model.cfg.n_rings,
             d_ring=model.cfg.d_ring,
         )
         vbridge = VisionJepaBridge(vcfg).to(device)
-        n_loaded, n_fresh = vbridge.load_pretrained_vision_only_(args.init_vision_from)
+        n_loaded, n_fresh = vbridge.load_pretrained_vision_only_(init_vis_dir)
         print(
-            f"Warm-started Vision+JEPA from {args.init_vision_from} "
+            f"Warm-started Vision+JEPA from {init_vis_dir} "
             f"(loaded={n_loaded} tensors, fresh connector={n_fresh} tensors)"
         )
     elif (ckpt_dir / "vision_jepa.safetensors").exists():
