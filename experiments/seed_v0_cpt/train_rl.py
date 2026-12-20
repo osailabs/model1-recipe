@@ -1041,6 +1041,12 @@ def main() -> None:
             ("arc_train", 0.15),
             ("logic_hard", 0.15),
         ]
+        # Warm-start loop adapter 2 from trained adapter 1 and register 3 trained passes
+        # so rollout eval mode and GRPO train mode use identical R=3 loop routing from Step 1.
+        if model.is_looped and len(model.loop_adapters) >= 3 and model.trained_loop_passes < 3:
+            with torch.no_grad():
+                model.loop_adapters[2].load_state_dict(model.loop_adapters[1].state_dict())
+            model._max_trained_loops = 3
         model.cfg.n_loops = 3
         r3_stats = run_grpo_round(
             model,
