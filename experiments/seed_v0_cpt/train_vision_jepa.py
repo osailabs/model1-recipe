@@ -81,9 +81,10 @@ class VisionSourceSpec:
     repo_id: str
     subdir_prefix: str | None
     weight: float
-    schema_kind: str  # "llava_recap" | "finevision"
+    schema_kind: str  # "llava_recap" | "finevision" | "imagenet_vl" | "class_label"
     min_corr_rating: int = 4
     min_vis_dep: int = 3
+    label_prefix: str = "Label"
 
 
 DEFAULT_VISION_SOURCES: tuple[VisionSourceSpec, ...] = (
@@ -132,6 +133,67 @@ DEFAULT_VISION_SOURCES: tuple[VisionSourceSpec, ...] = (
     ),
 )
 
+LABELLED_VISION_SOURCES: tuple[VisionSourceSpec, ...] = (
+    VisionSourceSpec(
+        name="imagenet_vl",
+        repo_id="visual-layer/imagenet-1k-vl-enriched",
+        subdir_prefix="data/",
+        weight=0.35,
+        schema_kind="imagenet_vl",
+        label_prefix="Label",
+    ),
+    VisionSourceSpec(
+        name="sun397",
+        repo_id="tanganke/sun397",
+        subdir_prefix="data/",
+        weight=0.10,
+        schema_kind="class_label",
+        label_prefix="Scene",
+    ),
+    VisionSourceSpec(
+        name="food101",
+        repo_id="ethz/food101",
+        subdir_prefix="data/",
+        weight=0.10,
+        schema_kind="class_label",
+        label_prefix="Food",
+    ),
+    VisionSourceSpec(
+        name="fv_densefusion",
+        repo_id="HuggingFaceM4/FineVision",
+        subdir_prefix="densefusion_1m/",
+        weight=0.15,
+        schema_kind="finevision",
+        min_corr_rating=4,
+        min_vis_dep=3,
+    ),
+    VisionSourceSpec(
+        name="fv_sharegpt4o",
+        repo_id="HuggingFaceM4/FineVision",
+        subdir_prefix="sharegpt4o/",
+        weight=0.10,
+        schema_kind="finevision",
+        min_corr_rating=4,
+        min_vis_dep=3,
+    ),
+    VisionSourceSpec(
+        name="fv_cosyn_chart",
+        repo_id="HuggingFaceM4/FineVision",
+        subdir_prefix="CoSyn_400k_chart/",
+        weight=0.10,
+        schema_kind="finevision",
+        min_corr_rating=4,
+        min_vis_dep=3,
+    ),
+    VisionSourceSpec(
+        name="llava_recap_558k",
+        repo_id="lmms-lab/LLaVA-ReCap-558K",
+        subdir_prefix="data/",
+        weight=0.10,
+        schema_kind="llava_recap",
+    ),
+)
+
 
 @dataclass(frozen=True)
 class VisionShardPool:
@@ -160,17 +222,170 @@ def discover_vision_pools(sources: tuple[VisionSourceSpec, ...]) -> list[VisionS
             files = [f for f in files if f.startswith(spec.subdir_prefix)]
         if len(files) < 2:
             continue
-        # Deterministically reserve final shard per source strictly for held-out evaluation
-        pools.append(
-            VisionShardPool(
-                spec=spec,
-                train_shards=files[:-1],
-                eval_shards=[files[-1]],
+
+        # Prefer official train vs validation/test splits when present; else hold out final shard
+        train_files = [f for f in files if "/train" in f or f.startswith("train")]
+        eval_files = [
+            f
+            for f in files
+            if "/val" in f or "/test" in f or f.startswith("val") or f.startswith("test")
+        ]
+        if train_files and eval_files:
+            pools.append(
+                VisionShardPool(
+                    spec=spec,
+                    train_shards=train_files,
+                    eval_shards=[eval_files[0]],
+                )
             )
-        )
+        else:
+            pools.append(
+                VisionShardPool(
+                    spec=spec,
+                    train_shards=files[:-1],
+                    eval_shards=[files[-1]],
+                )
+            )
     if not pools:
         raise RuntimeError("No multimodal Parquet shards found across configured HF vision repos.")
     return pools
+
+
+def _extract_class_names(pf: Any) -> list[str]:
+    """Read Hugging Face ClassLabel names from Parquet Arrow schema metadata."""
+    meta = pf.schema_arrow.metadata or {}
+    raw = meta.get(b"huggingface")
+    if not raw:
+        return []
+    try:
+        hf_meta = json.loads(raw.decode("utf-8", errors="ignore"))
+        feats = hf_meta.get("info", {}).get("features", {})
+        lbl = feats.get("label", {})
+        names = lbl.get("names", [])
+        return [str(x) for x in names] if isinstance(names, list) else []
+    except Exception:
+        return []
+
+
+def _format_class_label(raw_name: str, *, primary_only: bool = True) -> str:
+    txt = raw_name.split(",")[0] if primary_only else raw_name
+    return txt.replace("_", " ").replace("/", " ").strip()
+
+
+def _parse_vision_row(
+    row: dict[str, Any], spec: VisionSourceSpec, class_names: list[str]
+) -> tuple[bytes, str, str] | None:
+    """Parse one Parquet row into `(image_bytes, prompt_text, target_text)` or None."""
+    if spec.schema_kind == "imagenet_vl":
+        img_obj = row.get("image")
+        img_bytes = img_obj.get("bytes") if isinstance(img_obj, dict) else None
+        if not img_bytes:
+            return None
+        lbl_val = row.get("label")
+        if lbl_val is None:
+            return None
+        if isinstance(lbl_val, int) and 0 <= lbl_val < len(class_names):
+            cls_name = _format_class_label(class_names[lbl_val], primary_only=True)
+        else:
+            cls_name = _format_class_label(str(lbl_val), primary_only=True)
+        if not cls_name:
+            return None
+
+        cap = str(row.get("caption_enriched") or "").strip().replace("\n", " ")
+        objs: list[str] = []
+        raw_bboxes = row.get("label_bbox_enriched")
+        if isinstance(raw_bboxes, list):
+            seen: set[str] = {cls_name.lower()}
+            for item in raw_bboxes:
+                if not isinstance(item, dict):
+                    continue
+                conf = float(item.get("confidence", 0.0) or 0.0)
+                olbl = str(item.get("label", "")).strip()
+                if conf >= 0.45 and olbl and olbl.lower() not in seen:
+                    seen.add(olbl.lower())
+                    objs.append(olbl)
+                    if len(objs) >= 4:
+                        break
+        parts = [f"{spec.label_prefix}: {cls_name}."]
+        if objs:
+            parts.append(f"Objects: {', '.join(objs)}.")
+        if cap:
+            parts.append(cap)
+        return (img_bytes, "", " ".join(parts))
+
+    if spec.schema_kind == "class_label":
+        img_obj = row.get("image")
+        img_bytes = img_obj.get("bytes") if isinstance(img_obj, dict) else None
+        if not img_bytes:
+            return None
+        lbl_val = row.get("label")
+        if lbl_val is None:
+            return None
+        if isinstance(lbl_val, int) and 0 <= lbl_val < len(class_names):
+            cls_name = _format_class_label(class_names[lbl_val], primary_only=True)
+        else:
+            cls_name = _format_class_label(str(lbl_val), primary_only=True)
+        if not cls_name:
+            return None
+        return (img_bytes, "", f"{spec.label_prefix}: {cls_name}.")
+
+    if spec.schema_kind == "llava_recap":
+        img_obj = row.get("image")
+        img_bytes = img_obj.get("bytes") if isinstance(img_obj, dict) else None
+        convs = row.get("conversations") or []
+        if not img_bytes or not convs:
+            return None
+        target = ""
+        for turn in convs:
+            frm = str(turn.get("from", "")).lower()
+            val = str(turn.get("value", "")).replace("<image>", "").strip()
+            if frm in ("gpt", "assistant") and val:
+                target = val
+                break
+        if len(target) >= 12:
+            return (img_bytes, "", target)
+        return None
+
+    # Default: FineVision schema
+    ic_min = row.get("image_correspondence_min")
+    vd_min = row.get("visual_dependency_min")
+    if ic_min is not None and int(ic_min) < spec.min_corr_rating:
+        return None
+    if vd_min is not None and int(vd_min) < spec.min_vis_dep:
+        return None
+    imgs = row.get("images") or []
+    texts = row.get("texts") or []
+    if not imgs or not texts:
+        return None
+    img_obj = imgs[0]
+    img_bytes = img_obj.get("bytes") if isinstance(img_obj, dict) else None
+    if not img_bytes:
+        return None
+    turn = texts[0]
+    prompt = str(turn.get("user", "")).replace("<image>", "").strip()
+    target = str(turn.get("assistant", "")).strip()
+    low_p = prompt.lower()
+    if (not prompt) or (
+        len(prompt) < 80
+        and any(k in low_p for k in ("describe", "caption", "what do you see", "detail"))
+        and "?" not in prompt
+    ):
+        prompt = ""
+    if len(target) >= 8:
+        return (img_bytes, prompt, target)
+    return None
+
+
+def _parquet_read_columns(cols: set[str], spec: VisionSourceSpec) -> list[str]:
+    if spec.schema_kind == "imagenet_vl":
+        want = ["image", "label", "caption_enriched", "label_bbox_enriched"]
+    elif spec.schema_kind == "class_label":
+        want = ["image", "label"]
+    elif spec.schema_kind == "llava_recap":
+        want = ["image", "conversations"]
+    else:
+        want = ["images", "texts", "image_correspondence_min", "visual_dependency_min"]
+    return [c for c in want if c in cols]
 
 
 def _extract_image_text_pairs(
@@ -181,64 +396,16 @@ def _extract_image_text_pairs(
 
     pf = pq.ParquetFile(local_path)
     cols = set(pf.schema_arrow.names)
+    class_names = _extract_class_names(pf)
+    read_cols = _parquet_read_columns(cols, spec)
     pairs: list[tuple[bytes, str, str]] = []
-
-    if spec.schema_kind == "llava_recap":
-        read_cols = [c for c in ("image", "conversations") if c in cols]
-        for batch in pf.iter_batches(batch_size=1024, columns=read_cols):
-            for row in batch.to_pylist():
-                img_obj = row.get("image")
-                img_bytes = img_obj.get("bytes") if isinstance(img_obj, dict) else None
-                convs = row.get("conversations") or []
-                if not img_bytes or not convs:
-                    continue
-                prompt = ""
-                target = ""
-                for turn in convs:
-                    frm = str(turn.get("from", "")).lower()
-                    val = str(turn.get("value", "")).replace("<image>", "").strip()
-                    if frm in ("gpt", "assistant") and val:
-                        target = val
-                        break
-                # LLaVA-ReCap-558K is pure captioning: train directly as [VIS] -> Caption
-                if len(target) >= 12:
-                    pairs.append((img_bytes, prompt, target))
-                    if max_rows is not None and len(pairs) >= max_rows:
-                        return pairs
-    else:
-        want = ["images", "texts", "image_correspondence_min", "visual_dependency_min"]
-        read_cols = [c for c in want if c in cols]
-        for batch in pf.iter_batches(batch_size=1024, columns=read_cols):
-            for row in batch.to_pylist():
-                ic_min = row.get("image_correspondence_min")
-                vd_min = row.get("visual_dependency_min")
-                if ic_min is not None and int(ic_min) < spec.min_corr_rating:
-                    continue
-                if vd_min is not None and int(vd_min) < spec.min_vis_dep:
-                    continue
-                imgs = row.get("images") or []
-                texts = row.get("texts") or []
-                if not imgs or not texts:
-                    continue
-                img_obj = imgs[0]
-                img_bytes = img_obj.get("bytes") if isinstance(img_obj, dict) else None
-                if not img_bytes:
-                    continue
-                turn = texts[0]
-                prompt = str(turn.get("user", "")).replace("<image>", "").strip()
-                target = str(turn.get("assistant", "")).strip()
-                # Treat generic captioning prompts as pure image->caption continuation for base pretraining
-                low_p = prompt.lower()
-                if (not prompt) or (
-                    len(prompt) < 80
-                    and any(k in low_p for k in ("describe", "caption", "what do you see", "detail"))
-                    and "?" not in prompt
-                ):
-                    prompt = ""
-                if len(target) >= 8:
-                    pairs.append((img_bytes, prompt, target))
-                    if max_rows is not None and len(pairs) >= max_rows:
-                        return pairs
+    for batch in pf.iter_batches(batch_size=512, columns=read_cols):
+        for row in batch.to_pylist():
+            parsed = _parse_vision_row(row, spec, class_names)
+            if parsed is not None:
+                pairs.append(parsed)
+                if max_rows is not None and len(pairs) >= max_rows:
+                    return pairs
     return pairs
 
 
@@ -358,72 +525,134 @@ class StreamingHFVisionLoader:
         self._thread.start()
 
     def _worker(self) -> None:
+        import pyarrow.parquet as pq  # type: ignore[import-not-found]
         from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
 
         try:
             rng = random.Random(self.seed)
             weights = [p.spec.weight for p in self.pools]
-            cursors: dict[str, int] = {p.spec.name: 0 for p in self.pools}
-            shuffled: dict[str, list[str]] = {}
-            for p in self.pools:
-                s = list(p.train_shards)
-                rng.shuffle(s)
-                shuffled[p.spec.name] = s
+            w_sum = sum(weights)
+            norm_weights = [w / w_sum for w in weights]
 
-            buf: list[tuple[np.ndarray, str, str]] = []
-            with ThreadPoolExecutor(max_workers=self.decode_workers) as ex:
-                while not self._stop.is_set():
-                    pool = rng.choices(self.pools, weights=weights, k=1)[0]
-                    idx = cursors[pool.spec.name]
-                    if idx >= len(shuffled[pool.spec.name]):
-                        rng.shuffle(shuffled[pool.spec.name])
-                        idx = 0
-                    shard = shuffled[pool.spec.name][idx]
-                    cursors[pool.spec.name] = idx + 1
+            # Deterministic exact per-batch quotas matching source weights (eliminates shard starvation!)
+            raw_counts = [w * self.batch_size for w in norm_weights]
+            base_counts = [math.floor(c) for c in raw_counts]
+            rem_slots = self.batch_size - sum(base_counts)
+            fracs = sorted(
+                range(len(self.pools)), key=lambda i: raw_counts[i] - base_counts[i], reverse=True
+            )
+            for idx in fracs[:rem_slots]:
+                base_counts[idx] += 1
 
-                    lp = hf_hub_download(
-                        repo_id=pool.spec.repo_id,
-                        repo_type="dataset",
-                        filename=shard,
-                        cache_dir=str(self.cache_dir),
-                    )
-                    pairs = _extract_image_text_pairs(lp, pool.spec)
-                    # Evict cached train shard immediately after reading to keep SSD usage minimal
+            cache_root = self.cache_dir.resolve()
+
+            class _VisionSourceCursor:
+                def __init__(self, pool: VisionShardPool) -> None:
+                    self.pool = pool
+                    self.shards = list(pool.train_shards)
+                    rng.shuffle(self.shards)
+                    self.shard_idx = 0
+                    self._cur_lp: str | None = None
+                    self._batch_iter: Any = None
+                    self._class_names: list[str] = []
+                    self._buf: list[tuple[bytes, str, str]] = []
+
+                def _evict_current(self) -> None:
+                    if not self._cur_lp:
+                        return
                     try:
-                        real_p = Path(lp).resolve()
-                        Path(lp).unlink(missing_ok=True)
-                        if real_p.exists() and str(real_p).startswith(str(self.cache_dir.resolve())):
+                        p_obj = Path(self._cur_lp)
+                        real_p = p_obj.resolve()
+                        p_obj.unlink(missing_ok=True)
+                        if real_p.exists() and str(real_p).startswith(str(cache_root)):
                             real_p.unlink(missing_ok=True)
                     except OSError:
                         pass
-                    rng.shuffle(pairs)
+                    self._cur_lp = None
 
-                    for i in range(0, len(pairs), 256):
+                def _open_next(self) -> None:
+                    self._evict_current()
+                    if self.shard_idx >= len(self.shards):
+                        rng.shuffle(self.shards)
+                        self.shard_idx = 0
+                    shard = self.shards[self.shard_idx]
+                    self.shard_idx += 1
+                    lp = hf_hub_download(
+                        repo_id=self.pool.spec.repo_id,
+                        repo_type="dataset",
+                        filename=shard,
+                        cache_dir=str(cache_root),
+                    )
+                    self._cur_lp = lp
+                    pf = pq.ParquetFile(lp)
+                    self._class_names = _extract_class_names(pf)
+                    read_cols = _parquet_read_columns(set(pf.schema_arrow.names), self.pool.spec)
+                    self._batch_iter = pf.iter_batches(batch_size=256, columns=read_cols)
+
+                def take_pairs(self, n_need: int, stop_ev: threading.Event) -> list[tuple[bytes, str, str]]:
+                    while len(self._buf) < n_need and not stop_ev.is_set():
+                        if self._batch_iter is None:
+                            self._open_next()
+                        try:
+                            batch = next(self._batch_iter)
+                        except StopIteration:
+                            self._batch_iter = None
+                            continue
+                        parsed_chunk: list[tuple[bytes, str, str]] = []
+                        for row in batch.to_pylist():
+                            item = _parse_vision_row(row, self.pool.spec, self._class_names)
+                            if item is not None:
+                                parsed_chunk.append(item)
+                        if parsed_chunk:
+                            rng.shuffle(parsed_chunk)
+                            self._buf.extend(parsed_chunk)
+                    out = self._buf[:n_need]
+                    del self._buf[:n_need]
+                    return out
+
+            cursors = [_VisionSourceCursor(p) for p in self.pools]
+            decoded_pools: list[list[tuple[np.ndarray, str, str]]] = [[] for _ in self.pools]
+
+            with ThreadPoolExecutor(max_workers=self.decode_workers) as ex:
+                while not self._stop.is_set():
+                    batch_items: list[tuple[np.ndarray, str, str]] = []
+                    for si, (pool, cnt) in enumerate(zip(self.pools, base_counts, strict=True)):
+                        if cnt <= 0:
+                            continue
+                        dpool = decoded_pools[si]
+                        while len(dpool) < cnt and not self._stop.is_set():
+                            pull = max(cnt * 2, 64)
+                            raw_chunk = cursors[si].take_pairs(pull, self._stop)
+                            if not raw_chunk:
+                                break
+                            imgs = list(
+                                ex.map(lambda r: _decode_image_bytes(r[0], self.image_size), raw_chunk)
+                            )
+                            for arr, (_, prm, tgt) in zip(imgs, raw_chunk, strict=True):
+                                if arr is not None:
+                                    dpool.append((arr, prm, tgt))
                         if self._stop.is_set():
                             return
-                        chunk = pairs[i : i + 256]
-                        imgs = list(ex.map(lambda row: _decode_image_bytes(row[0], self.image_size), chunk))
-                        for arr, (_, prm, tgt) in zip(imgs, chunk, strict=True):
-                            if arr is None:
-                                continue
-                            buf.append((arr, prm, tgt))
-                            self._src_counts[pool.spec.name] += 1
+                        take = dpool[:cnt]
+                        del dpool[:cnt]
+                        batch_items.extend(take)
+                        self._src_counts[pool.spec.name] += len(take)
 
-                        while len(buf) >= self.batch_size and not self._stop.is_set():
-                            batch_items = buf[: self.batch_size]
-                            del buf[: self.batch_size]
-                            packed = _pack_multimodal_batch(
-                                batch_items,
-                                self.tokenizer,
-                                n_vis_tokens=self.n_vis_tokens,
-                                max_text_len=self.max_text_len,
-                            )
-                            while not self._stop.is_set():
-                                try:
-                                    self._queue.put(packed, timeout=0.5)
-                                    break
-                                except queue.Full:
-                                    continue
+                    if len(batch_items) < self.batch_size:
+                        continue
+                    rng.shuffle(batch_items)
+                    packed = _pack_multimodal_batch(
+                        batch_items[: self.batch_size],
+                        self.tokenizer,
+                        n_vis_tokens=self.n_vis_tokens,
+                        max_text_len=self.max_text_len,
+                    )
+                    while not self._stop.is_set():
+                        try:
+                            self._queue.put(packed, timeout=0.5)
+                            break
+                        except queue.Full:
+                            continue
         except BaseException as exc:
             self._err = exc
 
@@ -453,16 +682,16 @@ def build_vision_eval_batches(
     image_size: int = 256,
     n_vis_tokens: int = 64,
     max_text_len: int = 128,
-    eval_size: int = 128,
+    eval_size: int = 192,
     batch_size: int = 64,
     cache_dir: str | Path = "/content/osai_cpt/hf_vision_cache",
-) -> tuple[list[dict[str, np.ndarray]], list[tuple[str, str]]]:
-    """Build deterministic held-out image-text eval batches + reference caption previews."""
+) -> tuple[list[dict[str, np.ndarray]], list[tuple[str, str]], list[dict[str, np.ndarray]]]:
+    """Build deterministic held-out mixed & pure-label eval batches + diverse caption previews."""
     from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
 
-    items: list[tuple[np.ndarray, str, str]] = []
-    previews: list[tuple[str, str]] = []
-    per_pool = max(16, eval_size // max(1, len(pools)))
+    by_pool: list[list[tuple[np.ndarray, str, str, str]]] = []
+    label_items: list[tuple[np.ndarray, str, str]] = []
+    per_pool = max(24, (eval_size + len(pools) - 1) // max(1, len(pools)))
 
     for pool in pools:
         lp = hf_hub_download(
@@ -471,17 +700,30 @@ def build_vision_eval_batches(
             filename=pool.eval_shards[0],
             cache_dir=str(cache_dir),
         )
-        pairs = _extract_image_text_pairs(lp, pool.spec, max_rows=per_pool * 2)
-        got = 0
+        pairs = _extract_image_text_pairs(lp, pool.spec, max_rows=per_pool * 3)
+        pool_rows: list[tuple[np.ndarray, str, str, str]] = []
         for img_b, prm, tgt in pairs:
             arr = _decode_image_bytes(img_b, image_size)
             if arr is None:
                 continue
-            items.append((arr, prm, tgt))
-            previews.append((pool.spec.name, tgt[:160]))
-            got += 1
-            if got >= per_pool:
+            pool_rows.append((arr, prm, tgt, pool.spec.name))
+            if pool.spec.schema_kind in ("imagenet_vl", "class_label") and len(pool_rows) <= 32:
+                label_items.append((arr, prm, tgt))
+            if len(pool_rows) >= per_pool:
                 break
+        if pool_rows:
+            by_pool.append(pool_rows)
+
+    # Interleave sources round-robin so every eval batch & sample[0..3] covers all sources
+    items: list[tuple[np.ndarray, str, str]] = []
+    previews: list[tuple[str, str]] = []
+    max_len = max((len(r) for r in by_pool), default=0)
+    for idx in range(max_len):
+        for rlist in by_pool:
+            if idx < len(rlist):
+                arr, prm, tgt, sname = rlist[idx]
+                items.append((arr, prm, tgt))
+                previews.append((sname, tgt[:160]))
 
     batches: list[dict[str, np.ndarray]] = []
     for i in range(0, len(items) - batch_size + 1, batch_size):
@@ -493,7 +735,20 @@ def build_vision_eval_batches(
                 max_text_len=max_text_len,
             )
         )
-    return batches, previews
+
+    label_batches: list[dict[str, np.ndarray]] = []
+    if len(label_items) >= batch_size:
+        label_rng = random.Random(123)
+        label_rng.shuffle(label_items)
+        label_batches.append(
+            _pack_multimodal_batch(
+                label_items[:batch_size],
+                tokenizer,
+                n_vis_tokens=n_vis_tokens,
+                max_text_len=max_text_len,
+            )
+        )
+    return batches, previews, label_batches
 
 
 @torch.no_grad()
@@ -748,6 +1003,13 @@ def parse_args() -> argparse.Namespace:
         default="default",
         help="torch.compile Inductor mode when --compile is enabled",
     )
+    p.add_argument(
+        "--vision-mix",
+        type=str,
+        choices=["labelled", "legacy"],
+        default="labelled",
+        help="Image-text data mix: 'labelled' (ImageNet-1K VL + SUN397 + Food101 + FineVision + LLaVA-ReCap) or 'legacy'",
+    )
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args()
 
@@ -873,6 +1135,8 @@ def main() -> int:
             model,
             lr_muon=args.lr_muon,
             lr_adamw=args.lr_adamw,
+            gate_mult=2.0,
+            engram_lr_mult=2.0,
             ortho_mode=args.ortho_mode,
             cautious_wd=args.cautious_wd,
         )
@@ -923,24 +1187,43 @@ def main() -> int:
         fused=(device.type == "cuda"),
     )
 
-    pools = discover_vision_pools(DEFAULT_VISION_SOURCES)
+    sources = LABELLED_VISION_SOURCES if args.vision_mix == "labelled" else DEFAULT_VISION_SOURCES
+    pools = discover_vision_pools(sources)
+    print(f"Vision mix [{args.vision_mix}] ({len(pools)} balanced per-batch sources):")
     for pool in pools:
         print(
             f"  Vision [{pool.spec.name:18s}] w={pool.spec.weight:.2f} | "
             f"train={len(pool.train_shards):3d} | eval={len(pool.eval_shards)} | {pool.spec.repo_id}"
         )
 
-    eval_batches, eval_previews = build_vision_eval_batches(
+    eval_batches, eval_previews, label_eval_batches = build_vision_eval_batches(
         pools,
         tokenizer,
         image_size=args.image_size,
         n_vis_tokens=n_vis_tokens,
         max_text_len=args.max_text_len,
-        eval_size=max(128, args.batch_size * 2),
-        batch_size=args.batch_size,
+        eval_size=192,
+        batch_size=64,
         cache_dir=args.work_dir / "hf_vision_cache",
     )
-    base_metrics = evaluate_vision_jepa(model, jepa_head, vbridge, eval_batches, device=device, n_loops=2)
+
+    def run_full_eval() -> dict[str, float]:
+        ev = evaluate_vision_jepa(model, jepa_head, vbridge, eval_batches, device=device, n_loops=2)
+        if label_eval_batches:
+            lev = evaluate_vision_jepa(
+                model, jepa_head, vbridge, label_eval_batches, device=device, n_loops=2
+            )
+            ev["label_ce_real"] = lev["vlm_ce_real"]
+            ev["label_gap"] = lev["grounding_gap"]
+            ev["label_r1_pct"] = lev["ret_r1_pct"]
+            ev["label_r5_pct"] = lev["ret_r5_pct"]
+        if text_eval_data:
+            t_ev = evaluate_domains(model, text_eval_data, device=device, n_loops=2)
+            ev["text_mean_loss"] = t_ev.get("mean", {}).get("loss", 0.0)
+            ev["text_mean_bpb"] = t_ev.get("mean", {}).get("bpb", 0.0)
+        return ev
+
+    base_metrics = run_full_eval()
     print(f"  [Baseline Eval] {json.dumps(base_metrics)}", flush=True)
 
     loader = StreamingHFVisionLoader(
@@ -960,6 +1243,11 @@ def main() -> int:
     log_path = run_dir / "vision_metrics.jsonl"
 
     def save_and_push(step_i: int, n_imgs: int, metrics: dict[str, float]) -> None:
+        if not math.isfinite(float(metrics.get("vlm_ce_real", 0.0))):
+            raise RuntimeError(f"Refusing to push non-finite vision eval at step={step_i}: {metrics}")
+        for nm, p in list(model.named_parameters()) + list(vbridge.named_parameters()):
+            if not torch.isfinite(p).all():
+                raise RuntimeError(f"Refusing to push checkpoint with non-finite weight {nm!r}")
         ckpt_out = run_dir / "ckpt_latest"
         model.save_safetensors_dir(
             ckpt_out,
@@ -967,9 +1255,10 @@ def main() -> int:
             stage=f"vision_jepa_{args.stage}",
             tokens_seen=seed_tokens,
             step=seed_step + step_i,
-            notes=f"Vision-Text JEPA ({args.stage}) over {n_imgs:,} images from LLaVA-ReCap-558K + FineVision.",
+            notes=f"Vision-Text JEPA ({args.stage}, mix={args.vision_mix}) over {n_imgs:,} labelled images.",
             extra={
                 "parent_tag": args.seed_tag,
+                "vision_mix": args.vision_mix,
                 "vision_steps": step_i,
                 "images_seen": n_imgs,
                 "vision_eval": metrics,
@@ -979,13 +1268,18 @@ def main() -> int:
         jepa_head.save_safetensors(ckpt_out)
         vbridge.save_safetensors(ckpt_out)
         if not args.no_hf_push:
+            lbl_str = (
+                f" | lbl_gap={metrics['label_gap']:+.4f} lbl_R@1={metrics['label_r1_pct']}%"
+                if "label_gap" in metrics
+                else ""
+            )
             oid = upload_checkpoint_tag(
                 ckpt_out,
                 tag=args.run_tag,
                 repo_id=args.hf_ckpt_repo,
                 commit_message=(
-                    f"Private Vision-JEPA ({args.stage}) {args.run_tag}: {n_imgs:,} imgs | "
-                    f"R@1={metrics['ret_r1_pct']}% | gap={metrics['grounding_gap']:+.4f}"
+                    f"Private Vision-JEPA ({args.stage}, {args.vision_mix}) {args.run_tag}: {n_imgs:,} imgs | "
+                    f"R@1={metrics['ret_r1_pct']}% | gap={metrics['grounding_gap']:+.4f}{lbl_str}"
                 ),
             )
             print(f"  >>> Pushed private HF {args.hf_ckpt_repo}/checkpoints/{args.run_tag} @ {oid[:10]}", flush=True)
@@ -1204,17 +1498,15 @@ def main() -> int:
                 )
 
             if args.eval_every > 0 and (step_i % args.eval_every == 0 or step_i == args.steps):
-                last_eval = evaluate_vision_jepa(
-                    model, jepa_head, vbridge, eval_batches, device=device, n_loops=2
+                last_eval = run_full_eval()
+                print(
+                    f"  [EVAL step={step_i}] {json.dumps(last_eval)} | mix={loader.source_summary()}",
+                    flush=True,
                 )
-                if text_eval_data:
-                    t_ev = evaluate_domains(model, text_eval_data, device=device, n_loops=2)
-                    last_eval["text_mean_loss"] = t_ev.get("mean", {}).get("loss", 0.0)
-                    last_eval["text_mean_bpb"] = t_ev.get("mean", {}).get("bpb", 0.0)
-                print(f"  [EVAL step={step_i}] {json.dumps(last_eval)}", flush=True)
                 if eval_batches:
+                    n_prev = min(4, len(eval_previews))
                     gens = sample_caption_preview(
-                        model, vbridge, tokenizer, eval_batches[0], device=device, n_samples=2
+                        model, vbridge, tokenizer, eval_batches[0], device=device, n_samples=n_prev
                     )
                     for gi, gtxt in enumerate(gens):
                         ref_src, ref_txt = eval_previews[gi]
