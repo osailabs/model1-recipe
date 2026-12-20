@@ -296,23 +296,23 @@ def test_vision_tower_jepa_bridge_and_multimodal_trunk(tmp_path: Path) -> None:
     )
     vbridge = VisionJepaBridge(v_cfg)
 
-    # V1: Variable aspect ratios (32x32 -> 4 tokens, 32x48 -> 6 tokens)
+    # V1: Variable aspect ratios (32x32 -> 1 global + 4 patch = 5 tokens, 32x48 -> 1 + 6 = 7 tokens)
     img_sq = torch.randn(2, 3, 32, 32)
     img_rect = torch.randn(2, 3, 32, 48)
     vis_emb_sq, z_vis_sq, _ = vbridge.encode_for_trunk(img_sq)
     vis_emb_rect, _, _ = vbridge.encode_for_trunk(img_rect)
-    assert vis_emb_sq.shape == (2, 4, 32)
+    assert vis_emb_sq.shape == (2, 5, 32)
     assert z_vis_sq.shape == (2, 4, 24)
-    assert vis_emb_rect.shape == (2, 6, 32)
+    assert vis_emb_rect.shape == (2, 7, 32)
 
     # V2: Visual-slot PLE + Engram isolation (mutating dummy token IDs on visual slots -> exact 0.0 diff)
     model.eval()
     vbridge.eval()
-    seq_a = torch.randint(0, 128, (2, 14))
+    seq_a = torch.randint(0, 128, (2, 15))
     seq_b = seq_a.clone()
-    vis_mask = torch.zeros((2, 14), dtype=torch.bool)
-    vis_mask[:, 1:5] = True  # 4 visual patch tokens
-    seq_b[:, 1:5] = (seq_b[:, 1:5] + 7) % 128
+    vis_mask = torch.zeros((2, 15), dtype=torch.bool)
+    vis_mask[:, 1:6] = True  # 5 visual tokens (1 global JEPA + 4 merged patches)
+    seq_b[:, 1:6] = (seq_b[:, 1:6] + 7) % 128
 
     with torch.no_grad():
         lg_a, _ = model(seq_a, return_logits=True, visual_embeds=vis_emb_sq, visual_mask=vis_mask, n_loops=2)
@@ -325,8 +325,8 @@ def test_vision_tower_jepa_bridge_and_multimodal_trunk(tmp_path: Path) -> None:
     vbridge.train()
     jepa_head.train()
     vis_emb, _, _ = vbridge.encode_for_trunk(img_sq)
-    targets = torch.randint(0, 128, (2, 14))
-    targets[:, :5] = -100  # compute text CE only on post-vision text tokens
+    targets = torch.randint(0, 128, (2, 15))
+    targets[:, :6] = -100  # compute text CE only on post-vision text tokens
 
     h_vocab, trunk_partial = model.run_trunk(seq_a, visual_embeds=vis_emb, visual_mask=vis_mask, n_loops=2)
     loss_ce = torch.nn.functional.cross_entropy(

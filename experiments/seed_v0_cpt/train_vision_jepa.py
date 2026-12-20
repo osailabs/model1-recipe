@@ -65,6 +65,7 @@ from experiments.seed_v0_cpt.vision_jepa import (
     VISION_START_ID,
     VisionJepaBridge,
     VisionJepaConfig,
+    connector_variance_loss,
 )
 
 # ImageNet RGB normalization constants
@@ -671,13 +672,21 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--image-size", type=int, default=256)
     p.add_argument("--max-text-len", type=int, default=128)
     p.add_argument("--lr-vision", type=float, default=4e-4)
-    p.add_argument("--lr-muon", type=float, default=3e-4)
-    p.add_argument("--lr-adamw", type=float, default=1.5e-4)
+    p.add_argument("--lr-connector", type=float, default=1e-3)
+    p.add_argument("--lr-muon", type=float, default=1.2e-4)
+    p.add_argument("--lr-adamw", type=float, default=6e-5)
     p.add_argument("--warmup-steps", type=int, default=200)
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--w-vlm-ce", type=float, default=1.0)
     p.add_argument("--w-img-jepa", type=float, default=1.0)
     p.add_argument("--w-xm-jepa", type=float, default=1.0)
+    p.add_argument("--w-conn-var", type=float, default=0.5)
+    p.add_argument(
+        "--init-vision-from",
+        type=Path,
+        default=None,
+        help="Optional local checkpoint dir to warm-start Vision Tower + JEPA predictors (fresh trunk_connector)",
+    )
     p.add_argument("--attach-ple", action="store_true")
     p.add_argument("--ple-dim", type=int, default=64)
     p.add_argument(
@@ -743,7 +752,19 @@ def main() -> int:
             MultiSpanJepaConfig(d_model=model.d_model, d_vocab=model.d_vocab)
         ).to(device)
 
-    if (ckpt_dir / "vision_jepa.safetensors").exists():
+    if args.init_vision_from is not None and (args.init_vision_from / "vision_jepa.safetensors").exists():
+        vcfg = VisionJepaConfig(
+            d_jepa=jepa_head.cfg.d_jepa,
+            n_rings=model.cfg.n_rings,
+            d_ring=model.cfg.d_ring,
+        )
+        vbridge = VisionJepaBridge(vcfg).to(device)
+        n_loaded, n_fresh = vbridge.load_pretrained_vision_only_(args.init_vision_from)
+        print(
+            f"Warm-started Vision+JEPA from {args.init_vision_from} "
+            f"(loaded={n_loaded} tensors, fresh connector={n_fresh} tensors)"
+        )
+    elif (ckpt_dir / "vision_jepa.safetensors").exists():
         vbridge = VisionJepaBridge.load_safetensors(ckpt_dir, device=device)
         print(f"Resumed Vision-JEPA bridge from [{args.seed_tag}]")
     else:
@@ -758,9 +779,10 @@ def main() -> int:
             f"(trainable={sum(p.numel() for p in vbridge.parameters() if p.requires_grad):,})"
         )
 
-    n_vis_tokens = (args.image_size // (vbridge.cfg.patch_size * vbridge.cfg.merge_size)) ** 2
+    # 1 global cross-attended JEPA summary token + (H/32)*(W/32) spatial patch tokens
+    n_vis_tokens = 1 + (args.image_size // (vbridge.cfg.patch_size * vbridge.cfg.merge_size)) ** 2
     print(
-        f"Stage={args.stage} | image_size={args.image_size} -> {n_vis_tokens} visual tokens | "
+        f"Stage={args.stage} | image_size={args.image_size} -> {n_vis_tokens} visual tokens (1 global + {n_vis_tokens - 1} spatial) | "
         f"max_text_len={args.max_text_len}"
     )
 
@@ -817,8 +839,17 @@ def main() -> int:
         model.eval()
         jepa_head.eval()
 
-    vis_params = [p for p in vbridge.parameters() if p.requires_grad]
-    vis_opt = torch.optim.AdamW(vis_params, lr=args.lr_vision, betas=(0.9, 0.95), weight_decay=0.01)
+    conn_params = [p for n, p in vbridge.named_parameters() if p.requires_grad and n.startswith("trunk_connector.")]
+    enc_params = [p for n, p in vbridge.named_parameters() if p.requires_grad and not n.startswith("trunk_connector.")]
+    vis_params = enc_params + conn_params
+    vis_opt = torch.optim.AdamW(
+        [
+            {"params": enc_params, "lr": args.lr_vision, "base_lr": args.lr_vision},
+            {"params": conn_params, "lr": args.lr_connector, "base_lr": args.lr_connector},
+        ],
+        betas=(0.9, 0.95),
+        weight_decay=0.01,
+    )
 
     pools = discover_vision_pools(DEFAULT_VISION_SOURCES)
     for pool in pools:
@@ -909,11 +940,11 @@ def main() -> int:
 
             lr_s = cosine_warmup_scale(step_i - 1, args.steps, args.warmup_steps, min_ratio=0.1)
             for pg in vis_opt.param_groups:
-                pg["lr"] = args.lr_vision * lr_s
+                pg["lr"] = float(pg["base_lr"]) * lr_s
             if model_opt is not None:
-                # Warmup backbone LR smoothly over 150 steps after unfreezing
+                # Warmup backbone LR smoothly over 200 steps after unfreezing
                 unfreeze_s = (
-                    min(1.0, float(step_i - args.unfreeze_after) / 150.0)
+                    min(1.0, float(step_i - args.unfreeze_after) / 200.0)
                     if args.unfreeze_after > 0
                     else 1.0
                 )
@@ -958,8 +989,9 @@ def main() -> int:
                     b["images"], z_txt_on, z_txt_tgt, text_mask=b["txt_mask"]
                 )
 
-                # 3. Multimodal Caption/QA CE through VisualToTrunkConnector + SeedV0 trunk
+                # 3. Multimodal Caption/QA CE + Connector Variance Hinge (prevents mean-bias collapse!)
                 vis_embeds, _, _ = vbridge.encode_for_trunk(b["images"])
+                loss_cvar = connector_variance_loss(vis_embeds, target_std=0.25)
                 h_vocab, _ = model.run_trunk(
                     b["mm_ids"],
                     n_loops=2,
@@ -974,6 +1006,7 @@ def main() -> int:
                     float(args.w_vlm_ce) * loss_ce
                     + float(args.w_img_jepa) * loss_img
                     + float(args.w_xm_jepa) * loss_xm
+                    + float(args.w_conn_var) * loss_cvar
                 )
 
             total_loss.backward()
@@ -1019,6 +1052,7 @@ def main() -> int:
             if step_i % args.log_every == 0 or step_i == 1:
                 elapsed = max(1e-3, time.perf_counter() - t0)
                 ips = images_seen / elapsed
+                vis_bstd = float(vis_embeds.detach().float().std(dim=0).mean().item())
                 rec = {
                     "step": step_i,
                     "images_seen": images_seen,
@@ -1027,6 +1061,7 @@ def main() -> int:
                     "v2t_sl1": round(s_xm["v2t_sl1"], 4),
                     "t2v_sl1": round(s_xm["t2v_sl1"], 4),
                     "nce": round(s_xm["align_nce"], 4),
+                    "vis_bstd": round(vis_bstd, 4),
                     "imgs_per_s": round(ips, 1),
                 }
                 with log_path.open("a", encoding="utf-8") as lf:
@@ -1035,7 +1070,7 @@ def main() -> int:
                     f"  step={step_i:5d}/{args.steps} | imgs={images_seen:7,d} | "
                     f"ce={rec['vlm_ce']:.4f} | img_jepa={rec['img_sl1']:.4f} | "
                     f"v2t={rec['v2t_sl1']:.4f} | nce={rec['nce']:.3f} | "
-                    f"{ips:6.1f} img/s | {elapsed/60:.1f}m",
+                    f"bstd={rec['vis_bstd']:.3f} | {ips:6.1f} img/s | {elapsed/60:.1f}m",
                     flush=True,
                 )
 

@@ -259,24 +259,41 @@ class _CrossModalPredictor(nn.Module):
 
 
 class VisualToTrunkConnector(nn.Module):
-    """Ring-isolated connector projecting merged `[h_vis, z_vis]` into `SeedV0Model` trunk space."""
+    """Ring-isolated connector projecting `[h_vis, z_vis]` + global `pred_t` into `SeedV0Model` trunk.
+
+    Includes:
+      - Direct linear residual skip from `LayerNorm(z_vis)` so rich JEPA variance passes cleanly
+      - Per-ring parameter-free `LayerNorm` output scaled by `ring_alphas` (~0.30 matching `tok_emb` RMS)
+      - Prepended global JEPA summary token projected from cross-attended `pred_t` (token slot 0)
+    """
 
     def __init__(self, d_vis: int, d_jepa: int, n_rings: int, d_ring: int) -> None:
         super().__init__()
+        self.d_vis = d_vis
+        self.d_jepa = d_jepa
         self.d_in = d_vis + d_jepa
         self.n_rings = n_rings
         self.d_ring = d_ring
         self.in_norm = _RMSNorm(self.d_in)
+        self.z_norm = nn.LayerNorm(d_jepa)
+        self.pred_norm = nn.LayerNorm(d_jepa)
         self.proj_rings = nn.ModuleList()
+        self.z_skip_rings = nn.ModuleList()
+        self.global_rings = nn.ModuleList()
         self.ring_alphas = nn.ParameterList()
         for c in range(n_rings):
             l1 = nn.Linear(self.d_in, d_ring, bias=False)
             l2 = nn.Linear(d_ring, d_ring, bias=False)
+            z_sk = nn.Linear(d_jepa, d_ring, bias=False)
+            g_pr = nn.Linear(d_jepa, d_ring, bias=False)
             nn.init.normal_(l1.weight, std=0.02)
             nn.init.normal_(l2.weight, std=0.02)
-            proj = nn.Sequential(l1, nn.GELU(), l2)
-            self.proj_rings.append(proj)
-            self.ring_alphas.append(nn.Parameter(torch.full((1,), 0.25) if c == 0 else torch.zeros(1)))
+            nn.init.normal_(z_sk.weight, std=1.0 / math.sqrt(float(d_jepa)))
+            nn.init.normal_(g_pr.weight, std=1.0 / math.sqrt(float(d_jepa)))
+            self.proj_rings.append(nn.Sequential(l1, nn.GELU(), l2))
+            self.z_skip_rings.append(z_sk)
+            self.global_rings.append(g_pr)
+            self.ring_alphas.append(nn.Parameter(torch.full((1,), 0.30) if c == 0 else torch.zeros(1)))
 
     def grow_rings_(self, delta_c: int) -> list[tuple[nn.Parameter, str]]:
         dev = self.in_norm.weight.device
@@ -288,22 +305,49 @@ class VisualToTrunkConnector(nn.Module):
                 nn.GELU(),
                 nn.Linear(self.d_ring, self.d_ring, bias=False),
             ).to(device=dev, dtype=dt)
+            z_sk = nn.Linear(self.d_jepa, self.d_ring, bias=False).to(device=dev, dtype=dt)
+            g_pr = nn.Linear(self.d_jepa, self.d_ring, bias=False).to(device=dev, dtype=dt)
             a = nn.Parameter(torch.zeros(1, device=dev, dtype=torch.float32))
             self.proj_rings.append(proj)
+            self.z_skip_rings.append(z_sk)
+            self.global_rings.append(g_pr)
             self.ring_alphas.append(a)
-            for p in proj.parameters():
+            for p in (*proj.parameters(), z_sk.weight, g_pr.weight):
                 added.append((p, "adamw"))
             added.append((a, "gate"))
         self.n_rings += delta_c
         return added
 
-    def forward(self, h_vis_merged: torch.Tensor, z_vis_merged: torch.Tensor) -> torch.Tensor:
-        x = self.in_norm(torch.cat([h_vis_merged, z_vis_merged.to(h_vis_merged.dtype)], dim=-1))
-        parts = [
-            proj(x) * alpha.to(x.dtype)
-            for proj, alpha in zip(self.proj_rings, self.ring_alphas, strict=True)
-        ]
+    def forward(
+        self,
+        h_vis_merged: torch.Tensor,
+        z_vis_merged: torch.Tensor,
+        pred_t: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        z_in = self.z_norm(z_vis_merged.to(h_vis_merged.dtype))
+        x = self.in_norm(torch.cat([h_vis_merged, z_in], dim=-1))
+        parts: list[torch.Tensor] = []
+        for proj, z_sk, g_pr, alpha in zip(
+            self.proj_rings, self.z_skip_rings, self.global_rings, self.ring_alphas, strict=True
+        ):
+            patch_r = proj(x) + z_sk(z_in)
+            patch_r = F.layer_norm(patch_r.float(), (self.d_ring,)).to(x.dtype)
+            if pred_t is not None:
+                g_tok = g_pr(self.pred_norm(pred_t.to(x.dtype))).unsqueeze(1)
+                g_tok = F.layer_norm(g_tok.float(), (self.d_ring,)).to(x.dtype)
+                ring_seq = torch.cat([g_tok, patch_r], dim=1)
+            else:
+                ring_seq = patch_r
+            parts.append(ring_seq * alpha.to(x.dtype))
         return torch.cat(parts, dim=-1)
+
+
+def connector_variance_loss(trunk_embeds: torch.Tensor, target_std: float = 0.25) -> torch.Tensor:
+    """VICReg inter-image variance hinge preventing connector mean-bias collapse."""
+    if trunk_embeds.shape[0] < 2:
+        return trunk_embeds.new_zeros((), dtype=torch.float32)
+    b_std = torch.sqrt(trunk_embeds.float().var(dim=0, unbiased=False) + 1e-4)
+    return F.relu(float(target_std) - b_std).mean()
 
 
 class VisionJepaBridge(nn.Module):
@@ -372,12 +416,23 @@ class VisionJepaBridge(nn.Module):
     def encode_for_trunk(self, images: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Encode images for injection into `SeedV0Model.run_trunk(...)`.
 
-        Returns `(trunk_vis_embeds [B, N_m, d_model], z_vis_merged [B, N_m, d_jepa], patch_feats)`.
+        Returns `(trunk_vis_embeds [B, 1 + N_m, d_model], z_vis_merged [B, N_m, d_jepa], patch_feats)`
+        where visual token 0 is the cross-attended `pred_t` global JEPA semantic summary.
         """
         patch_feats, merged, _, _ = self.vision_encoder(images)
         z_vis_merged = self.vis_state_proj(merged)
-        trunk_embeds = self.trunk_connector(merged, z_vis_merged)
+        pred_t = self.predict_text_latent(z_vis_merged)
+        trunk_embeds = self.trunk_connector(merged, z_vis_merged, pred_t=pred_t)
         return trunk_embeds, z_vis_merged, patch_feats
+
+    def load_pretrained_vision_only_(self, ckpt_dir: str | Path) -> tuple[int, int]:
+        """Load trained ViT + JEPA weights while keeping a freshly initialized `trunk_connector`."""
+        from safetensors.torch import load_file  # type: ignore[import-not-found]
+
+        sd = load_file(str(Path(ckpt_dir) / "vision_jepa.safetensors"), device="cpu")
+        filtered = {k: v for k, v in sd.items() if not k.startswith("trunk_connector.")}
+        res = self.load_state_dict(filtered, strict=False)
+        return len(filtered), len(res.missing_keys)
 
     def predict_text_latent(self, z_vis_merged: torch.Tensor) -> torch.Tensor:
         """Cross-attend visual patch latents -> predicted semantic text latent `[B, d_jepa]`."""
