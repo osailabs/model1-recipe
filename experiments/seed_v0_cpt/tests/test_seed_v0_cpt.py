@@ -778,10 +778,43 @@ def test_pin4_and_spin4_zero_shock_wakeup_kv_growth_and_safetensors(tmp_path: Pa
     assert float((lg_act - lg_rel).abs().max().item()) < 1e-6
 
     assert model.grow_width_(1, optimizer=opt)
+    assert model.graft_experts_(optimizer=opt) == len(model.all_layers()) * cfg.n_experts
+    assert model.grow_heads_(1, optimizer=opt)
+    assert model.grow_hub_(1, optimizer=opt)
     with torch.no_grad():
         lg_grown, _ = model(x, return_logits=True, n_loops=2)
     assert lg_grown is not None
     assert float((lg_act - lg_grown).abs().max().item()) < 1e-5
+
+    # Verify SafeTensors save/reload + Step-1 wakeup + JEPA/Vision ring expansion on multi-axis grown model
+    from experiments.seed_v0_cpt.jepa import MultiSpanJepaConfig, MultiSpanJepaHead
+    from experiments.seed_v0_cpt.vision_jepa import VisionJepaBridge, VisionJepaConfig
+
+    grown_dir = tmp_path / "multi_grown_ckpt"
+    model.save_safetensors_dir(grown_dir, tag="grown", stage="test", tokens_seen=60, step=3)
+    rel_g, _ = SeedV0Model.load_safetensors_dir(grown_dir)
+    rel_g.eval()
+    assert rel_g.d_model == 2 * cfg.d_ring and rel_g.cfg.n_head_groups == 2 and rel_g.cfg.k_hub == 2
+    with torch.no_grad():
+        lg_rel_g, _ = rel_g(x, return_logits=True, n_loops=2)
+    assert lg_rel_g is not None
+    assert float((lg_grown - lg_rel_g).abs().max().item()) < 1e-6
+
+    jh = MultiSpanJepaHead(MultiSpanJepaConfig(d_model=cfg.d_ring, d_vocab=model.d_vocab, d_jepa=24, d_act=16, block_spans=((1, 3), (3, 5)), block_hidden=32, block_depth=1, predictor_depth=1, predictor_heads=2, actor_hidden=32, actor_depth=1, sigreg_num_proj=16))
+    assert jh.grow_d_model_(model.d_model)
+    model.train()
+    hv_g, tp_g = model.run_trunk(x, n_loops=2)
+    jl_g, _ = jh.compute_jepa_losses(model, x, y, tp_g)
+    assert torch.isfinite(jl_g)
+    (hv_g.square().mean() + jl_g).backward()
+    assert model.head_alphas[1].grad is not None and float(model.head_alphas[1].grad.abs().max()) > 0.0
+    assert model.all_layers()[0].attn.group_alphas[1].grad is not None and float(model.all_layers()[0].attn.group_alphas[1].grad.abs().max()) > 0.0
+
+    vb = VisionJepaBridge(VisionJepaConfig(patch_size=8, merge_size=2, d_vis=32, n_vis_layers=1, n_vis_heads=4, d_jepa=24, predictor_depth=1, predictor_heads=2, sigreg_num_proj=16, n_rings=1, d_ring=cfg.d_ring))
+    vb.grow_rings_(1)
+    assert vb.cfg.n_rings == 2
+    ve, _, _ = vb.encode_for_trunk(torch.randn(2, 3, 32, 32))
+    assert ve.shape == (2, 5, model.d_model)
 
 
 def test_jepa_active_inference_symmetry_teleportation_and_eigen_swa() -> None:

@@ -508,6 +508,29 @@ def parse_args() -> argparse.Namespace:
         help="Break multiplicative 0*0 gate saddles (e.g. dead core attention/hub gates) with 0.0 Step-0 drift",
     )
     p.add_argument(
+        "--grow-width",
+        type=int,
+        default=0,
+        help="Zero-shock trunk ring expansion (`n_rings += N`, e.g. 1 grows d_model 256 -> 512)",
+    )
+    p.add_argument(
+        "--graft-experts",
+        action="store_true",
+        help="Zero-shock graft routed MoE experts to span all `n_rings` after width growth",
+    )
+    p.add_argument(
+        "--grow-heads",
+        type=int,
+        default=0,
+        help="Zero-shock attention head-group expansion (`n_head_groups += N`, e.g. 1 grows 4 -> 8 heads)",
+    )
+    p.add_argument(
+        "--grow-hub",
+        type=int,
+        default=0,
+        help="Zero-shock shared QuatGP hub chunk expansion (`k_hub += N`, e.g. 1 grows d_hub_eff 128 -> 256)",
+    )
+    p.add_argument(
         "--attach-spin4-heads",
         type=int,
         default=0,
@@ -661,6 +684,28 @@ def main() -> int:
             f"mode={args.spin4_pos_mode}) across {n_s4} attention head groups"
         )
 
+    if args.grow_width > 0:
+        ok_w = model.grow_width_(args.grow_width)
+        print(
+            f"Zero-shock grow_width_(+{args.grow_width}) -> ok={ok_w}, "
+            f"n_rings={model.cfg.n_rings}, d_model={model.d_model}"
+        )
+    if args.graft_experts:
+        n_gr = model.graft_experts_()
+        print(f"Zero-shock graft_experts_() -> grafted {n_gr} experts to n_rings={model.cfg.n_rings}")
+    if args.grow_heads > 0:
+        ok_h = model.grow_heads_(args.grow_heads)
+        print(
+            f"Zero-shock grow_heads_(+{args.grow_heads}) -> ok={ok_h}, "
+            f"n_head_groups={model.cfg.n_head_groups} (total_heads={model.cfg.n_heads * model.cfg.n_head_groups})"
+        )
+    if args.grow_hub > 0:
+        ok_k = model.grow_hub_(args.grow_hub)
+        print(
+            f"Zero-shock grow_hub_(+{args.grow_hub}) -> ok={ok_k}, "
+            f"k_hub={model.cfg.k_hub} (d_hub_eff={model.cfg.d_hub * model.cfg.k_hub})"
+        )
+
     backbone_params = sum(
         p.numel()
         for n, p in model.named_parameters()
@@ -679,7 +724,15 @@ def main() -> int:
     if args.use_jepa:
         if (ckpt_dir / "jepa_head.safetensors").exists():
             jepa_head = MultiSpanJepaHead.load_safetensors(ckpt_dir, device=device)
-            print(f"Loaded JEPA head: {sum(p.numel() for p in jepa_head.parameters()):,} params")
+            if jepa_head.cfg.d_model < model.d_model:
+                old_jm = jepa_head.cfg.d_model
+                jepa_head.grow_d_model_(model.d_model)
+                print(
+                    f"Expanded loaded JEPA head input width: d_model {old_jm} -> {model.d_model} "
+                    f"(preserved d_jepa={jepa_head.cfg.d_jepa}, params={sum(p.numel() for p in jepa_head.parameters()):,})"
+                )
+            else:
+                print(f"Loaded JEPA head: {sum(p.numel() for p in jepa_head.parameters()):,} params")
         else:
             jepa_head = MultiSpanJepaHead(
                 MultiSpanJepaConfig(d_model=model.d_model, d_vocab=model.d_vocab)
@@ -723,7 +776,15 @@ def main() -> int:
     if args.attach_vision_jepa:
         if (ckpt_dir / "vision_jepa.safetensors").exists():
             vision_bridge = VisionJepaBridge.load_safetensors(ckpt_dir, device=device)
-            print(f"Loaded Vision-JEPA bridge: {sum(p.numel() for p in vision_bridge.parameters()):,} params")
+            if vision_bridge.cfg.n_rings < model.cfg.n_rings:
+                delta_vr = model.cfg.n_rings - vision_bridge.cfg.n_rings
+                vision_bridge.grow_rings_(delta_vr)
+                print(
+                    f"Expanded loaded Vision-JEPA connector rings: +{delta_vr} -> n_rings={vision_bridge.cfg.n_rings} "
+                    f"(params={sum(p.numel() for p in vision_bridge.parameters()):,})"
+                )
+            else:
+                print(f"Loaded Vision-JEPA bridge: {sum(p.numel() for p in vision_bridge.parameters()):,} params")
         else:
             d_jepa = jepa_head.cfg.d_jepa if jepa_head is not None else 192
             v_cfg = VisionJepaConfig(

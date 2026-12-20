@@ -1703,6 +1703,38 @@ class SeedV0Model(nn.Module):
         register_new_params_in_optimizer(optimizer, added)
         return True
 
+    def graft_experts_(self, optimizer: torch.optim.Optimizer | None = None) -> int:
+        """Zero-shock graft all routed MoE experts to span all current `n_rings`."""
+        n = 0
+        for ly in self.all_layers():
+            if isinstance(ly.moe, SparseQuatMoE):
+                n += ly.moe.graft_experts_(optimizer=optimizer)
+        return n
+
+    def grow_heads_(
+        self, delta_groups: int = 1, optimizer: torch.optim.Optimizer | None = None
+    ) -> bool:
+        """Zero-shock attention head-group expansion (`n_head_groups -> n_head_groups + delta_groups`)."""
+        if self.cfg.n_head_groups + delta_groups > self.budget.max_head_groups:
+            return False
+        for ly in self.all_layers():
+            ly.attn.grow_heads_(delta_groups, optimizer=optimizer)
+        self.cfg.n_head_groups += delta_groups
+        return True
+
+    def grow_hub_(
+        self, delta_k: int = 1, optimizer: torch.optim.Optimizer | None = None
+    ) -> bool:
+        """Zero-shock shared QuatGP hub expansion (`k_hub -> k_hub + delta_k`)."""
+        if self.cfg.k_hub + delta_k > self.budget.max_k_hub:
+            return False
+        for ly in self.all_layers():
+            hub = ly.moe.shared_hub if isinstance(ly.moe, SparseQuatMoE) else ly.moe
+            assert isinstance(hub, SharedQuatHub)
+            hub.grow_hub_(delta_k, optimizer=optimizer)
+        self.cfg.k_hub += delta_k
+        return True
+
     def _embed_tokens(self, idx: torch.Tensor) -> torch.Tensor:
         if self.cfg.n_vocab_rings == 1:
             e0 = self.tok_emb_rings[0](idx)
@@ -2091,6 +2123,8 @@ class SeedV0Model(nn.Module):
                             ly.moe.experts[ei] = ExpertLeaf(
                                 int(em["in_rings"]), cfg.d_ring, cfg.d_exp, cfg.n_layers, cfg.mlp_mode
                             )
+                elif isinstance(ly.moe, SharedQuatHub) and l_meta.get("k_hub", 1) > ly.moe.k_hub:
+                    ly.moe.grow_hub_(l_meta["k_hub"] - ly.moe.k_hub)
 
         sd = load_file(str(root / "model.safetensors"), device="cpu")
         model.load_state_dict(sd, strict=True)

@@ -457,6 +457,12 @@ class VisionJepaBridge(nn.Module):
         ):
             p_t.data.mul_(t_val).add_(p_s.data, alpha=1.0 - t_val)
 
+    def grow_rings_(self, delta_c: int) -> list[tuple[nn.Parameter, str]]:
+        """Zero-shock ring expansion of `VisualToTrunkConnector` when trunk `n_rings` grows."""
+        added = self.trunk_connector.grow_rings_(delta_c)
+        self.cfg.n_rings += int(delta_c)
+        return added
+
     def encode_for_trunk(self, images: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Encode images for injection into `SeedV0Model.run_trunk(...)`.
 

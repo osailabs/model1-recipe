@@ -329,6 +329,51 @@ class MultiSpanJepaHead(nn.Module):
             p_t.data.mul_(t_val).add_(p_s.data, alpha=1.0 - t_val)
 
     @staticmethod
+    @torch.no_grad()
+    def _expand_proj_input_(seq: nn.Sequential, old_d: int, new_d: int) -> None:
+        """Zero-padded input width expansion for `[LayerNorm(d), Linear(d, h), ...]`."""
+        ln = seq[0]
+        lin = seq[1]
+        assert isinstance(ln, nn.LayerNorm) and isinstance(lin, nn.Linear)
+        dev, dt = lin.weight.device, lin.weight.dtype
+        new_ln = nn.LayerNorm(new_d, eps=ln.eps, elementwise_affine=ln.elementwise_affine).to(
+            device=dev, dtype=ln.weight.dtype if ln.weight is not None else dt
+        )
+        if ln.weight is not None and new_ln.weight is not None:
+            new_ln.weight.data[:old_d].copy_(ln.weight.data)
+            new_ln.weight.data[old_d:].fill_(1.0)
+        if ln.bias is not None and new_ln.bias is not None:
+            new_ln.bias.data[:old_d].copy_(ln.bias.data)
+            new_ln.bias.data[old_d:].zero_()
+        new_lin = nn.Linear(new_d, lin.out_features, bias=(lin.bias is not None)).to(
+            device=dev, dtype=dt
+        )
+        new_lin.weight.data[:, :old_d].copy_(lin.weight.data)
+        new_lin.weight.data[:, old_d:].zero_()
+        if lin.bias is not None and new_lin.bias is not None:
+            new_lin.bias.data.copy_(lin.bias.data)
+        seq[0] = new_ln
+        seq[1] = new_lin
+
+    @torch.no_grad()
+    def grow_d_model_(self, new_d_model: int) -> bool:
+        """Zero-padded input expansion when trunk `d_model` grows (preserves `d_jepa` space)."""
+        old_d = int(self.cfg.d_model)
+        if new_d_model <= old_d:
+            return False
+        assert isinstance(self.state_proj, nn.Sequential)
+        assert isinstance(self.action_enc, nn.Sequential)
+        self._expand_proj_input_(self.state_proj, old_d, new_d_model)
+        self._expand_proj_input_(self.action_enc, old_d, new_d_model)
+        if self.target_proj is not None:
+            assert isinstance(self.target_proj, nn.Sequential)
+            self._expand_proj_input_(self.target_proj, old_d, new_d_model)
+            for p in self.target_proj.parameters():
+                p.requires_grad_(False)
+        self.cfg.d_model = int(new_d_model)
+        return True
+
+    @staticmethod
     def _gaussian_nll(mean: torch.Tensor, log_std: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         m32, ls32, t32 = mean.float(), log_std.float(), target.float()
         return 0.5 * ((t32 - m32).square() * torch.exp(-2.0 * ls32) + 2.0 * ls32).mean(dim=-1)
