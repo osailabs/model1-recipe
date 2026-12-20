@@ -458,6 +458,55 @@ def _gen_math_word(rng: random.Random, idx: int, difficulty: int) -> RLTask:
     )
 
 
+def build_atomic_math_tasks(n: int, *, seed: int) -> list[RLTask]:
+    """Rung-0 atomic arithmetic & 1-step algebra launchpad for Difficulty-RP curriculum."""
+    rng = random.Random(seed)
+    out: list[RLTask] = []
+    for i in range(n):
+        op = i % 5
+        if op == 0:
+            a, b = rng.randint(2, 29), rng.randint(2, 19)
+            ans = a + b
+            q = f"Compute {a} + {b}."
+            cot = f"{a} + {b} = {ans}."
+        elif op == 1:
+            a = rng.randint(10, 49)
+            b = rng.randint(1, a - 1)
+            ans = a - b
+            q = f"Compute {a} - {b}."
+            cot = f"{a} - {b} = {ans}."
+        elif op == 2:
+            a, b = rng.randint(2, 12), rng.randint(2, 9)
+            ans = a * b
+            q = f"Compute {a} * {b}."
+            cot = f"{a} * {b} = {ans}."
+        elif op == 3:
+            b = rng.randint(2, 9)
+            ans = rng.randint(2, 12)
+            a = b * ans
+            q = f"Compute {a} / {b}."
+            cot = f"{b} * {ans} = {a}, so {a} / {b} = {ans}."
+        else:
+            a = rng.randint(2, 9)
+            b = rng.randint(2, 9)
+            c = rng.randint(1, 15)
+            ans = a * b + c
+            q = f"Evaluate {a} * {b} + {c}."
+            cot = f"First {a} * {b} = {a * b}. Then {a * b} + {c} = {ans}."
+        out.append(
+            RLTask(
+                task_id=f"atomic_{i}",
+                domain="math",
+                subtask="math_atomic",
+                difficulty=1,
+                prompt=f"{q} Give only the final number after ####.",
+                answer=str(ans),
+                reference_cot=cot,
+            )
+        )
+    return out
+
+
 def build_programmatic_math_tasks(n: int, *, seed: int, difficulty: int = 2) -> list[RLTask]:
     rng = random.Random(seed)
     out: list[RLTask] = []
@@ -1337,6 +1386,7 @@ def build_heldout_eval_suite(
 ) -> dict[str, list[RLTask]]:
     """Construct the fixed, deterministic held-out multi-domain benchmark suite."""
     suite: dict[str, list[RLTask]] = {
+        "math_atomic": build_atomic_math_tasks(60, seed=899_999),
         "math_found": build_programmatic_math_tasks(n_arith_found, seed=900_000, difficulty=1),
         "math_hard": build_programmatic_math_tasks(n_arith_hard, seed=900_001, difficulty=2),
         "logic_prog": build_programmatic_logic_tasks(n_logic, seed=900_002, difficulty=2),

@@ -38,6 +38,7 @@ from experiments.seed_v0_cpt.model import SeedV0Model
 from experiments.seed_v0_cpt.optim import BatchedMuonAdamW
 from experiments.seed_v0_cpt.rl_tasks import (
     RLTask,
+    build_atomic_math_tasks,
     build_heldout_eval_suite,
     build_programmatic_code_tasks,
     build_programmatic_logic_tasks,
@@ -327,6 +328,7 @@ def _set_lr_scale(opt: BatchedMuonAdamW, base_lrs: list[float], scale: float) ->
 def build_train_pools(*, use_hf: bool = True) -> dict[str, list[RLTask]]:
     """Build strictly separated training task pools across all 4 verifiable domains."""
     pools: dict[str, list[RLTask]] = {
+        "math_atomic": build_atomic_math_tasks(6000, seed=100_000),
         "math_prog_easy": build_programmatic_math_tasks(6000, seed=100_001, difficulty=1),
         "math_prog_hard": build_programmatic_math_tasks(6000, seed=100_002, difficulty=2),
         "logic_prog": build_programmatic_logic_tasks(4000, seed=100_003, difficulty=2),
@@ -1020,10 +1022,10 @@ def main() -> None:
     # Round 1: Targeted Math & Logic RLVR (Difficulty-RP + Correctness-Gated Dr. GRPO + DAPO)
     if args.round in ("r1_math", "rl_only", "all"):
         math_weights = [
-            ("math_prog_easy", 0.30),
-            ("math_prog_hard", 0.25),
-            ("gsm8k_train", 0.25),
-            ("math_comp_train", 0.05),
+            ("math_atomic", 0.30),
+            ("math_prog_easy", 0.25),
+            ("math_prog_hard", 0.15),
+            ("gsm8k_train", 0.15),
             ("logic_prog", 0.15),
         ]
         r1_stats = run_grpo_round(
@@ -1037,10 +1039,10 @@ def main() -> None:
             group_size=args.group_size,
             max_new_tokens=args.max_new_tokens,
             n_loops=2,
-            lr_muon=1.2e-4,
+            lr_muon=1.0e-4,
             lr_adam=4.0e-5,
             kl_coef=0.015,
-            rft_coef=0.15,
+            rft_coef=0.05,
             rl_scope=args.rl_scope,
             use_rp_weighting=not args.no_rp_weighting,
             rp_gamma=args.rp_gamma,
@@ -1067,15 +1069,16 @@ def main() -> None:
     # Round 2: Multi-Domain Targeted RLVR (Math + Sandboxed Code + Science + Logic)
     if args.round in ("r2_multi", "rl_only", "all"):
         multi_weights = [
+            ("math_atomic", 0.08),
             ("math_prog_easy", 0.10),
-            ("math_prog_hard", 0.12),
-            ("gsm8k_train", 0.13),
+            ("math_prog_hard", 0.10),
+            ("gsm8k_train", 0.12),
             ("code_synth", 0.14),
             ("mbpp_train", 0.11),
             ("arc_train", 0.12),
             ("sciq_train", 0.13),
-            ("logic_prog", 0.09),
-            ("logic_hard", 0.06),
+            ("logic_prog", 0.06),
+            ("logic_hard", 0.04),
         ]
         r2_stats = run_grpo_round(
             model,
@@ -1091,7 +1094,7 @@ def main() -> None:
             lr_muon=8.0e-5,
             lr_adam=3.0e-5,
             kl_coef=0.02,
-            rft_coef=0.12,
+            rft_coef=0.05,
             rl_scope=args.rl_scope,
             use_rp_weighting=not args.no_rp_weighting,
             rp_gamma=args.rp_gamma,
