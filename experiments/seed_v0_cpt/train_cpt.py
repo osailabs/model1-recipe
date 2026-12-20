@@ -85,6 +85,10 @@ def discover_domain_pools(
             tier_s = [p for p in train_shards if "/tier_s/" in p or "tier_s" in p]
             if tier_s:
                 train_shards = tier_s
+        if not eval_shards and len(train_shards) >= 2:
+            # Deterministically reserve the final shard of each domain strictly for held-out eval
+            eval_shards = [train_shards[-1]]
+            train_shards = train_shards[:-1]
         if not train_shards:
             continue
         pools.append(
