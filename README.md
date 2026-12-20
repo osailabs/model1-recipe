@@ -80,4 +80,4 @@ For Tenstorrent Blackhole (`p150a`+) setup (TT-XLA / TT-NN / TT-Metalium), see [
 
 ## License
 
-Apache License 2.0 — see [`LICENSE`](LICENSE).
+MIT + NO CLAUDE License (`MITNC-1.0`, `SPDX-License-Identifier: LicenseRef-MITNC-1.0`) — see [`LICENSE`](LICENSE).
