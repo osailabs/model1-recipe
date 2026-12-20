@@ -21,6 +21,7 @@ from model1.kernels.triton import cut_linear_ce_torch_ref as cut_linear_ce_ref
 from model1.kernels.triton import cut_linear_ce_triton as cut_linear_ce
 from model1.kernels.triton import engram_dot_gate_torch_ref as engram_dot_gate_ref
 from model1.kernels.triton import engram_dot_gate_triton as engram_dot_gate
+from model1.kernels.triton import engram_hash_triton as engram_hash
 from model1.kernels.triton import moe_scatter_scale_add_torch_ref as moe_scatter_scale_add_ref
 from model1.kernels.triton import moe_scatter_scale_add_triton as moe_scatter_scale_add
 from model1.kernels.triton import quat_swiglu_packed_torch_ref as quat_swiglu_packed_ref
@@ -31,6 +32,8 @@ from model1.kernels.triton import rmsnorm_silu_mul_torch_ref as rmsnorm_silu_mul
 from model1.kernels.triton import rmsnorm_silu_mul_triton as rmsnorm_silu_mul
 from model1.kernels.triton import rope_qk_interleaved_torch_ref as rope_qk_interleaved_ref
 from model1.kernels.triton import rope_qk_interleaved_triton as rope_qk_interleaved
+from model1.kernels.triton import sigreg_char_fn_torch_ref as sigreg_char_fn_ref
+from model1.kernels.triton import sigreg_char_fn_triton as sigreg_char_fn
 from model1.kernels.triton import swiglu_packed_torch_ref as swiglu_packed_ref
 from model1.kernels.triton import swiglu_packed_triton as swiglu_packed
 
@@ -45,6 +48,7 @@ __all__ = [
     "cut_linear_ce_ref",
     "engram_dot_gate",
     "engram_dot_gate_ref",
+    "engram_hash",
     "fast_sdpa",
     "grouped_expert_mm",
     "moe_scatter_scale_add",
@@ -57,6 +61,8 @@ __all__ = [
     "rmsnorm_silu_mul_ref",
     "rope_qk_interleaved",
     "rope_qk_interleaved_ref",
+    "sigreg_char_fn",
+    "sigreg_char_fn_ref",
     "swiglu_packed",
     "swiglu_packed_ref",
 ]

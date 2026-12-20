@@ -19,6 +19,7 @@ from model1.kernels import (
     quat_swiglu_ref,
     ring_rms_norm_ref,
     rms_norm_ref,
+    sigreg_char_fn_ref,
     swiglu_ref,
 )
 
@@ -165,6 +166,14 @@ def test_frontier_reference_ops_and_lazy_triton_import() -> None:
     tgt = np.array([0, 5, -100, 17], dtype=np.int64)
     loss_zero = linear_cross_entropy_ref(hx, w_zero, tgt, ignore_index=-100)
     assert float(loss_zero) == pytest.approx(np.log(32.0), abs=1e-5)
+
+    # SIGReg ref: zero error when empirical matches N(0, 1) closely, strictly positive otherwise
+    u_sr = rng.normal(size=(2, 64, 16)).astype(np.float32)
+    t_sr = np.linspace(0.0, 3.0, 17, dtype=np.float32)
+    phi_sr = np.exp(-t_sr * t_sr / 2.0)
+    w_sr = np.full((17,), 3.0 / 8.0, dtype=np.float32) * phi_sr
+    sr_loss = sigreg_char_fn_ref(u_sr, t_sr, phi_sr, w_sr)
+    assert float(sr_loss) > 0.0 and np.isfinite(float(sr_loss))
 
     # Lazy triton subpackage imports cleanly even on CPU-only dev boxes
     import model1.kernels.triton as triton_kernels

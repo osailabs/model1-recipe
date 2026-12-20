@@ -22,6 +22,7 @@ from model1.kernels.triton.engram import (
     causal_dwconv1d_silu_add_triton,
     engram_dot_gate_torch_ref,
     engram_dot_gate_triton,
+    engram_hash_triton,
 )
 from model1.kernels.triton.moe import (
     moe_scatter_scale_add_torch_ref,
@@ -32,6 +33,10 @@ from model1.kernels.triton.rope import (
     interleaved_rope_torch_ref,
     rope_qk_interleaved_torch_ref,
     rope_qk_interleaved_triton,
+)
+from model1.kernels.triton.sigreg import (
+    sigreg_char_fn_torch_ref,
+    sigreg_char_fn_triton,
 )
 
 __all__ = [
@@ -45,6 +50,7 @@ __all__ = [
     "cut_linear_ce_triton",
     "engram_dot_gate_torch_ref",
     "engram_dot_gate_triton",
+    "engram_hash_triton",
     "get_num_sms",
     "interleaved_rope_torch_ref",
     "moe_scatter_scale_add_torch_ref",
@@ -57,6 +63,8 @@ __all__ = [
     "rmsnorm_silu_mul_triton",
     "rope_qk_interleaved_torch_ref",
     "rope_qk_interleaved_triton",
+    "sigreg_char_fn_torch_ref",
+    "sigreg_char_fn_triton",
     "swiglu_packed_torch_ref",
     "swiglu_packed_triton",
 ]

@@ -9,6 +9,7 @@ from model1.kernels.reference.ops import (
     quat_swiglu_ref,
     ring_rms_norm_ref,
     rms_norm_ref,
+    sigreg_char_fn_ref,
     swiglu_ref,
 )
 
@@ -21,5 +22,6 @@ __all__ = [
     "quat_swiglu_ref",
     "ring_rms_norm_ref",
     "rms_norm_ref",
+    "sigreg_char_fn_ref",
     "swiglu_ref",
 ]

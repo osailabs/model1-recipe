@@ -20,7 +20,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from experiments.seed_v0_cpt.kernels import chunked_linear_ce
+from experiments.seed_v0_cpt.kernels import chunked_linear_ce, sigreg_char_fn
 from experiments.seed_v0_cpt.model import SeedV0Model
 
 
@@ -65,9 +65,8 @@ class IsotropicGaussianReg(nn.Module):
 
         directions = torch.randn(proj32.size(-1), self.num_proj, device=proj32.device, dtype=torch.float32)
         directions = directions / directions.norm(p=2, dim=0).clamp_min(1e-8)
-        x_t = (proj32 @ directions).unsqueeze(-1) * self.t
-        err = (x_t.cos().mean(dim=-3) - self.phi).square() + (x_t.sin().mean(dim=-3)).square()
-        return ((err @ self.weights) * float(proj32.size(-2))).mean()
+        u = proj32 @ directions
+        return sigreg_char_fn(u, self.t, self.phi, self.weights)
 
 
 class _CausalSelfAttention(nn.Module):
@@ -159,17 +158,20 @@ class MultiBlockFuturePredictor(nn.Module):
         self.out_norm = nn.LayerNorm(d_jepa)
         self.out_proj = nn.Linear(d_jepa, d_jepa)
 
-    def forward_block(self, z_ctx: torch.Tensor, block_idx: int) -> torch.Tensor:
+    def forward_block(
+        self, z_ctx: torch.Tensor, block_idx: int, *, z_normed: torch.Tensor | None = None
+    ) -> torch.Tensor:
         q = self.block_queries[block_idx].to(dtype=z_ctx.dtype)
         q_exp = q.view(*([1] * (z_ctx.ndim - 1)), self.d_jepa)
-        h = self.in_norm(z_ctx) + q_exp
+        h = (self.in_norm(z_ctx) if z_normed is None else z_normed) + q_exp
         for mod, ffn in zip(self.mod_layers, self.ffn_layers, strict=False):
             shift, scale, gate = mod(q_exp).chunk(3, dim=-1)
             h = h + gate * ffn(_modulate(h, shift, scale))
         return z_ctx + self.out_proj(self.out_norm(h))
 
     def forward_all(self, z_ctx: torch.Tensor) -> list[torch.Tensor]:
-        return [self.forward_block(z_ctx, k) for k in range(self.n_blocks)]
+        z_normed = self.in_norm(z_ctx)
+        return [self.forward_block(z_ctx, k, z_normed=z_normed) for k in range(self.n_blocks)]
 
 
 class LatentIntentActor(nn.Module):
@@ -329,6 +331,9 @@ class MultiSpanJepaHead(nn.Module):
         idx: torch.Tensor,
         targets: torch.Tensor,
         trunk_hidden: torch.Tensor,
+        *,
+        use_fp8_lm_head: bool = False,
+        return_stats: bool = True,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         cfg = self.cfg
         z = self.state_proj(trunk_hidden)
@@ -398,10 +403,10 @@ class MultiSpanJepaHead(nn.Module):
             w_lm_det = model._lm_head_weight().detach()
             y_s = tgt_toks[:, ::stride].contiguous()
             loss_local_disc = chunked_linear_ce(
-                h_disc_p[:b, ::stride, :].contiguous(), w_lm_det, y_s
+                h_disc_p[:b, ::stride, :].contiguous(), w_lm_det, y_s, use_fp8=use_fp8_lm_head
             ).float()
             loss_goal_disc = chunked_linear_ce(
-                h_disc_p[b:, ::stride, :].contiguous(), w_lm_det, y_s
+                h_disc_p[b:, ::stride, :].contiguous(), w_lm_det, y_s, use_fp8=use_fp8_lm_head
             ).float()
 
         disc_s = float(cfg.w_disc_scale) if cfg.action_mode == "hybrid" else 1.0
@@ -415,6 +420,8 @@ class MultiSpanJepaHead(nn.Module):
             + float(cfg.w_goal) * loss_goal
         )
         jepa_weighted = float(cfg.w_jepa_total) * jepa_raw
+        if not return_stats:
+            return jepa_weighted, {}
         return jepa_weighted, {
             "jepa_loss": float(jepa_weighted.detach().item()),
             "block_sl1": float(loss_block.detach().item()),

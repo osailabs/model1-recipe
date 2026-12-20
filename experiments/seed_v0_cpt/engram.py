@@ -17,8 +17,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from experiments.seed_v0_cpt.kernels import (
+    HAS_TRITON,
     causal_dwconv1d_silu_add,
     engram_dot_gate,
+    engram_hash,
     ring_rmsnorm,
 )
 
@@ -280,6 +282,19 @@ class EngramBank(nn.Module):
         self.register_buffer(
             "head_seeds", torch.tensor(head_seeds, dtype=torch.int64), persistent=False
         )
+        max_pat_len = max(len(pat) for pat in spec.ngrams)
+        pat_offs = torch.zeros((len(spec.ngrams), max_pat_len), dtype=torch.int32)
+        pat_lens = torch.zeros((len(spec.ngrams),), dtype=torch.int32)
+        for pi, pat in enumerate(spec.ngrams):
+            pat_lens[pi] = len(pat)
+            for s_i, off in enumerate(pat):
+                pat_offs[pi, s_i] = int(off)
+        self.register_buffer("_pat_offs", pat_offs, persistent=False)
+        self.register_buffer("_pat_lens", pat_lens, persistent=False)
+        self.register_buffer("_pat_ids", torch.tensor(pattern_ids, dtype=torch.int32), persistent=False)
+        self.register_buffer(
+            "_hash_mults", torch.tensor(_HASH_MULTS, dtype=torch.int64), persistent=False
+        )
         self._pattern_ids = tuple(pattern_ids)
         self._max_offset = max(max(pat) for pat in spec.ngrams)
 
@@ -312,6 +327,18 @@ class EngramBank(nn.Module):
                 sg.site_alpha.zero_()
 
     def _compute_hash_indices(self, idx: torch.Tensor) -> torch.Tensor:
+        if HAS_TRITON and idx.is_cuda and len(self._pattern_ids) <= 32:
+            dev = idx.device
+            return engram_hash(
+                idx,
+                self._pat_offs.to(dev),
+                self._pat_lens.to(dev),
+                self._pat_ids.to(dev),
+                self.primes.to(dev),
+                self.offsets.to(dev),
+                self.head_seeds.to(dev),
+                self._hash_mults.to(dev),
+            )
         x64 = idx.to(torch.int64)
         t_len = x64.shape[1]
         shifts: list[torch.Tensor] = [x64]

@@ -226,10 +226,15 @@ class StreamingHFMixLoader:
                 raise RuntimeError("StreamingHFMixLoader worker failed") from self._err
             try:
                 xb, yb = self._queue.get(timeout=0.5)
-                return (
-                    torch.from_numpy(xb).to(device, non_blocking=True),
-                    torch.from_numpy(yb).to(device, non_blocking=True),
-                )
+                tx = torch.from_numpy(xb)
+                ty = torch.from_numpy(yb)
+                if device.type == "cuda":
+                    tx = tx.pin_memory().to(device, non_blocking=True)
+                    ty = ty.pin_memory().to(device, non_blocking=True)
+                else:
+                    tx = tx.to(device)
+                    ty = ty.to(device)
+                return tx, ty
             except queue.Empty:
                 continue
 
@@ -469,6 +474,7 @@ def main() -> int:
             lr=args.lr_jepa,
             betas=(0.9, 0.95),
             weight_decay=args.weight_decay,
+            fused=(device.type == "cuda"),
         )
 
     vision_bridge: VisionJepaBridge | None = None
@@ -603,8 +609,9 @@ def main() -> int:
                 jepa_opt.zero_grad(set_to_none=True)
 
             cur_r = sample_loop_count(rng, loop_choices, loop_probs)
-            step_ce = 0.0
-            step_jepa = 0.0
+            need_log = (step_i % args.log_every == 0) or (step_i == 1)
+            step_ce_t = torch.zeros((), device=device, dtype=torch.float32)
+            step_jepa_t = torch.zeros((), device=device, dtype=torch.float32)
 
             for _ in range(args.grad_accum):
                 xb, yb = loader.next_batch(device)
@@ -615,10 +622,17 @@ def main() -> int:
                     )
                     total_loss = ce_loss
                     if jepa_head is not None:
-                        j_loss, _ = jepa_head.compute_jepa_losses(model, xb, yb, trunk_partial)
+                        j_loss, _ = jepa_head.compute_jepa_losses(
+                            model,
+                            xb,
+                            yb,
+                            trunk_partial,
+                            use_fp8_lm_head=args.fp8_lm_head,
+                            return_stats=False,
+                        )
                         total_loss = total_loss + j_loss
-                        step_jepa += float(j_loss.detach().item()) / args.grad_accum
-                    step_ce += float(ce_loss.detach().item()) / args.grad_accum
+                        step_jepa_t = step_jepa_t + j_loss.detach().float() / float(args.grad_accum)
+                    step_ce_t = step_ce_t + ce_loss.detach().float() / float(args.grad_accum)
                 (total_loss / args.grad_accum).backward()
                 new_tokens += int(yb.numel())
 
@@ -631,10 +645,11 @@ def main() -> int:
                 jepa_opt.step()
                 jepa_head.ema_update_()
 
-            ce_ema = step_ce if step_i == 1 else (0.95 * ce_ema + 0.05 * step_ce)
-            jepa_ema = step_jepa if step_i == 1 else (0.95 * jepa_ema + 0.05 * step_jepa)
-
-            if step_i % args.log_every == 0 or step_i == 1:
+            if need_log:
+                step_ce = float(step_ce_t.item())
+                step_jepa = float(step_jepa_t.item())
+                ce_ema = step_ce if step_i == 1 else (0.95 * ce_ema + 0.05 * step_ce)
+                jepa_ema = step_jepa if step_i == 1 else (0.95 * jepa_ema + 0.05 * step_jepa)
                 elapsed = max(1e-3, time.perf_counter() - t_start)
                 tps = new_tokens / elapsed
                 moe_s = model.moe_balance_summary()

@@ -274,3 +274,26 @@ def linear_cross_entropy_ref(
     yv = y[valid]
     tgt_logits = logits[np.arange(yv.shape[0]), yv]
     return np.asarray(np.mean(lse - tgt_logits), dtype=np.float32)
+
+
+@register_kernel(
+    "sigreg_char_fn",
+    backend=Backend.CPU,
+    framework=Framework.NUMPY,
+    priority=-100,
+    dtypes=("fp64", "fp32"),
+    description="Reference float64-accumulated characteristic-function isotropic Gaussian regularizer",
+)
+def sigreg_char_fn_ref(
+    u: np.ndarray,
+    t: np.ndarray,
+    phi: np.ndarray,
+    weights: np.ndarray,
+) -> np.ndarray:
+    """Compute isotropic Gaussian characteristic-function loss on projected `u [G, M, P]`."""
+    u64 = u.astype(np.float64)
+    x_t = u64[..., None] * t.astype(np.float64)
+    c_err = np.mean(np.cos(x_t), axis=-3) - phi.astype(np.float64)
+    s_mean = np.mean(np.sin(x_t), axis=-3)
+    err = c_err * c_err + s_mean * s_mean
+    return np.asarray(np.mean((err @ weights.astype(np.float64)) * float(u64.shape[-2])), dtype=np.float32)

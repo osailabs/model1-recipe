@@ -393,6 +393,70 @@ if HAS_TRITON:
 
         tl.store(dun_ptr + base_b + rt64[:, None] * D + rd[None, :], dun, mask=mask)
 
+    @triton.jit
+    def _engram_hash_kernel(
+        idx_ptr,
+        pat_offs_ptr,
+        pat_lens_ptr,
+        pat_ids_ptr,
+        primes_ptr,
+        offsets_ptr,
+        seeds_ptr,
+        mults_ptr,
+        out_ptr,
+        stride_idx_b,
+        stride_out_b,
+        stride_out_t,
+        B,
+        T,
+        N_HEADS: tl.constexpr,
+        MAX_PAT_LEN: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+    ):
+        """Bit-exact 63-bit causal multi-head prime hashing in a single Triton launch."""
+        pid_b = tl.program_id(0)
+        pid_t = tl.program_id(1)
+        rt = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        t_mask = rt < T
+        rt64 = rt.to(tl.int64)
+        base_in = pid_b.to(tl.int64) * stride_idx_b
+        base_out = pid_b.to(tl.int64) * stride_out_b
+
+        mask63 = tl.full([BLOCK_T], 0x7FFFFFFFFFFFFFFF, dtype=tl.int64)
+        m4 = tl.load(mults_ptr + 4).to(tl.int64)
+
+        for h in tl.static_range(N_HEADS):
+            pi = tl.load(pat_ids_ptr + h).to(tl.int32)
+            plen = tl.load(pat_lens_ptr + pi).to(tl.int32)
+
+            acc = tl.zeros([BLOCK_T], dtype=tl.int64)
+            for s in tl.static_range(MAX_PAT_LEN):
+                if s < plen:
+                    off = tl.load(pat_offs_ptr + pi * MAX_PAT_LEN + s).to(tl.int32)
+                    t_src = rt - off
+                    valid_t = t_mask & (t_src >= 0)
+                    safe_t = tl.where(valid_t, t_src, 0).to(tl.int64)
+                    tok = tl.where(
+                        valid_t,
+                        tl.load(idx_ptr + base_in + safe_t, mask=valid_t, other=0).to(tl.int64),
+                        0,
+                    ) + 1
+                    m_s = tl.load(mults_ptr + (s % 6)).to(tl.int64)
+                    acc = acc ^ ((tok * m_s) & mask63)
+
+            acc = (acc ^ (acc >> 17)) * m4
+            acc = (acc ^ (acc >> 31)) & mask63
+
+            seed_h = tl.load(seeds_ptr + h).to(tl.int64)
+            m_h = tl.load(mults_ptr + ((h + 1) % 6)).to(tl.int64)
+            prime_h = tl.load(primes_ptr + h).to(tl.int64)
+            offset_h = tl.load(offsets_ptr + h).to(tl.int64)
+
+            z = ((acc ^ seed_h) * m_h) & mask63
+            z = (z ^ (z >> 23)) & mask63
+            bucket = (z % prime_h) + offset_h
+            tl.store(out_ptr + base_out + rt64 * stride_out_t + h, bucket, mask=t_mask)
+
     class _EngramDotGateTritonFn(torch.autograd.Function):
         @staticmethod
         def forward(ctx: Any, hn: Any, kn: Any, v_cat: Any, gk: Any, d_ring: int) -> Any:
@@ -616,3 +680,45 @@ def causal_dwconv1d_silu_add_triton(
     ):
         return _CausalDWConvSiLUAddTritonFn.apply(un, cw, conv_alpha, u, scale, int(d_ring))
     return causal_dwconv1d_silu_add_torch_ref(un, cw, conv_alpha, u, scale, d_ring)
+
+
+def engram_hash_triton(
+    idx: Any,
+    pat_offs: Any,
+    pat_lens: Any,
+    pat_ids: Any,
+    primes: Any,
+    offsets: Any,
+    head_seeds: Any,
+    hash_mults: Any,
+) -> Any:
+    """Single-launch bit-exact 63-bit causal multi-head prime hashing on CUDA."""
+    if not HAS_TORCH:
+        raise ImportError("PyTorch is required for engram_hash_triton")
+    b_size, t_len = idx.shape
+    n_heads = int(primes.shape[0])
+    max_pat_len = int(pat_offs.shape[1])
+    out = torch.empty((b_size, t_len, n_heads), device=idx.device, dtype=torch.int64)
+    idx_c = idx.contiguous()
+    block_t = 64
+    _engram_hash_kernel[(b_size, triton.cdiv(t_len, block_t))](
+        idx_c,
+        pat_offs,
+        pat_lens,
+        pat_ids,
+        primes,
+        offsets,
+        head_seeds,
+        hash_mults,
+        out,
+        idx_c.stride(0),
+        out.stride(0),
+        out.stride(1),
+        b_size,
+        t_len,
+        N_HEADS=n_heads,
+        MAX_PAT_LEN=max_pat_len,
+        BLOCK_T=block_t,
+        num_warps=4,
+    )
+    return out
