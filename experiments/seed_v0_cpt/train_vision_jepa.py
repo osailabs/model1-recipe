@@ -1102,16 +1102,33 @@ def main() -> int:
                 )
 
             total_loss.backward()
-            nn.utils.clip_grad_norm_(vis_params, args.grad_clip)
+            gn_v = nn.utils.clip_grad_norm_(vis_params, args.grad_clip)
+            gn_m = nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip) if model_opt is not None else None
+            gn_j = nn.utils.clip_grad_norm_(jepa_head.parameters(), args.grad_clip) if jepa_opt is not None else None
+            mm_ok = torch.isfinite(total_loss.detach()) & torch.isfinite(gn_v)
+            if gn_m is not None:
+                mm_ok = mm_ok & torch.isfinite(gn_m)
+            if gn_j is not None:
+                mm_ok = mm_ok & torch.isfinite(gn_j)
+            if not bool(mm_ok.item()):
+                print(
+                    f"  [WARN non-finite MM step={step_i}] loss={float(total_loss.detach().item())} "
+                    f"gn_v={float(gn_v.item())} -> skipping step",
+                    flush=True,
+                )
+                vis_opt.zero_grad(set_to_none=True)
+                if model_opt is not None:
+                    model_opt.zero_grad(set_to_none=True)
+                if jepa_opt is not None:
+                    jepa_opt.zero_grad(set_to_none=True)
+                continue
             vis_opt.step()
             vbridge.ema_update_()
 
             if model_opt is not None:
-                nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
                 model_opt.step()
                 model.update_moe_load_balance_()
             if jepa_opt is not None:
-                nn.utils.clip_grad_norm_(jepa_head.parameters(), args.grad_clip)
                 jepa_opt.step()
                 jepa_head.ema_update_()
 
@@ -1132,14 +1149,31 @@ def main() -> int:
                     th_vocab, t_partial = model.run_trunk(tx, n_loops=2)
                     t_ce = chunked_linear_ce(th_vocab, model._lm_head_weight(), ty)
                     t_jepa, _ = jepa_head.compute_jepa_losses(model, tx, ty, t_partial)
-                    (t_ce + t_jepa).backward()
-                nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-                model_opt.step()
-                model.update_moe_load_balance_()
-                if jepa_opt is not None:
+                    t_tot = t_ce + t_jepa
+                t_tot.backward()
+                t_gn_m = nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                t_gn_j = (
                     nn.utils.clip_grad_norm_(jepa_head.parameters(), args.grad_clip)
-                    jepa_opt.step()
-                    jepa_head.ema_update_()
+                    if jepa_opt is not None
+                    else None
+                )
+                t_ok = torch.isfinite(t_tot.detach()) & torch.isfinite(t_gn_m)
+                if t_gn_j is not None:
+                    t_ok = t_ok & torch.isfinite(t_gn_j)
+                if bool(t_ok.item()):
+                    model_opt.step()
+                    model.update_moe_load_balance_()
+                    if jepa_opt is not None:
+                        jepa_opt.step()
+                        jepa_head.ema_update_()
+                else:
+                    print(
+                        f"  [WARN non-finite text-interleave step={step_i}] loss={float(t_tot.detach().item())} -> skipping",
+                        flush=True,
+                    )
+                    model_opt.zero_grad(set_to_none=True)
+                    if jepa_opt is not None:
+                        jepa_opt.zero_grad(set_to_none=True)
 
             if step_i % args.log_every == 0 or step_i == 1:
                 elapsed = max(1e-3, time.perf_counter() - t0)

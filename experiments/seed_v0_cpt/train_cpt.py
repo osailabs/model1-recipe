@@ -651,6 +651,12 @@ def main() -> int:
     log_path = run_out_dir / "train_metrics.jsonl"
 
     def save_and_maybe_push(step_i: int, new_toks: int, val_r2: dict[str, Any], suffix: str = "") -> None:
+        mean_loss = float(val_r2.get("mean", {}).get("loss", 0.0))
+        if not math.isfinite(mean_loss):
+            raise RuntimeError(f"Refusing to save/push non-finite eval loss ({mean_loss}) at step={step_i}")
+        for nm, p in model.named_parameters():
+            if not torch.isfinite(p).all():
+                raise RuntimeError(f"Refusing to save/push checkpoint: non-finite weight {nm!r} at step={step_i}")
         tag = f"{args.run_tag}{suffix}"
         ckpt_out = run_out_dir / "ckpt_latest"
         model.save_safetensors_dir(
@@ -701,50 +707,63 @@ def main() -> int:
     use_bf16 = device.type == "cuda"
     eod_id = tokenizer.eod_id
 
-    def _run_train_microbatch(
+    def _run_trunk_and_ce(
         xb: torch.Tensor, yb: torch.Tensor, cur_r: int, bmask: Any = None
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
             h_vocab, trunk_partial = model.run_trunk(xb, n_loops=cur_r, block_mask=bmask)
             ce_loss = chunked_linear_ce(
                 h_vocab, model._lm_head_weight(), yb, use_fp8=args.fp8_lm_head
             )
-            total_l = ce_loss
-            aux_l = torch.zeros((), device=xb.device, dtype=torch.float32)
-            if mtp_head is not None:
-                mtp_l = mtp_head.compute_loss(
-                    model,
-                    trunk_partial,
-                    yb,
-                    eod_id=eod_id,
-                    use_fp8_lm_head=args.fp8_lm_head,
-                )
-                total_l = total_l + mtp_l
-                aux_l = aux_l + mtp_l.detach().float()
-            if jepa_head is not None:
-                j_loss, _ = jepa_head.compute_jepa_losses(
-                    model,
-                    xb,
-                    yb,
-                    trunk_partial,
-                    use_fp8_lm_head=args.fp8_lm_head,
-                    return_stats=False,
-                )
-                total_l = total_l + j_loss
-                aux_l = aux_l + j_loss.detach().float()
-            return total_l, ce_loss.detach().float(), aux_l
+            return ce_loss, trunk_partial
 
-    train_microbatch_fn: Any = (
-        torch.compile(_run_train_microbatch, mode=args.compile_mode)
+    # Compile trunk + FlexAttention + Cut CE while keeping auxiliary heads (JEPA/MTP) eager
+    # with their own fused Triton kernels (avoids Inductor sm_120 broadcast-reduction bugs and
+    # runs >4x faster end-to-end on Blackwell).
+    trunk_ce_fn: Any = (
+        torch.compile(_run_trunk_and_ce, mode=args.compile_mode)
         if (args.compile and device.type == "cuda")
-        else _run_train_microbatch
+        else _run_trunk_and_ce
     )
+
+    def _run_train_microbatch(
+        xb: torch.Tensor, yb: torch.Tensor, cur_r: int, bmask: Any = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ce_loss, trunk_partial = trunk_ce_fn(xb, yb, cur_r, bmask)
+        total_l = ce_loss
+        aux_l = torch.zeros((), device=xb.device, dtype=torch.float32)
+        if mtp_head is not None or jepa_head is not None:
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                if mtp_head is not None:
+                    mtp_l = mtp_head.compute_loss(
+                        model,
+                        trunk_partial,
+                        yb,
+                        eod_id=eod_id,
+                        use_fp8_lm_head=args.fp8_lm_head,
+                    )
+                    total_l = total_l + mtp_l
+                    aux_l = aux_l + mtp_l.detach().float()
+                if jepa_head is not None:
+                    j_loss, _ = jepa_head.compute_jepa_losses(
+                        model,
+                        xb,
+                        yb,
+                        trunk_partial,
+                        use_fp8_lm_head=args.fp8_lm_head,
+                        return_stats=False,
+                    )
+                    total_l = total_l + j_loss
+                    aux_l = aux_l + j_loss.detach().float()
+        return total_l, ce_loss.detach().float(), aux_l
 
     t_start = time.perf_counter()
     new_tokens = 0
     ce_ema = 0.0
     jepa_ema = 0.0
     last_val_r2 = base_r2
+    nonfinite_streak = 0
+    total_nonfinite = 0
 
     try:
         for step_i in range(1, total_steps + 1):
@@ -771,23 +790,62 @@ def main() -> int:
             for _ in range(args.grad_accum):
                 xb, yb = loader.next_batch(device)
                 bmask = build_doc_block_mask(xb, eod_id) if args.doc_mask else None
-                total_loss, ce_val, j_val = train_microbatch_fn(xb, yb, cur_r, bmask)
+                total_loss, ce_val, j_val = _run_train_microbatch(xb, yb, cur_r, bmask)
                 step_ce_t = step_ce_t + ce_val / float(args.grad_accum)
                 if jepa_head is not None or mtp_head is not None:
                     step_jepa_t = step_jepa_t + j_val / float(args.grad_accum)
                 (total_loss / args.grad_accum).backward()
                 new_tokens += int(yb.numel())
 
-            nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+            gn_model = nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+            gn_jepa = (
+                nn.utils.clip_grad_norm_(jepa_head.parameters(), args.grad_clip)
+                if (jepa_head is not None and jepa_opt is not None)
+                else None
+            )
+            gn_mtp = (
+                nn.utils.clip_grad_norm_(mtp_head.parameters(), args.grad_clip)
+                if (mtp_head is not None and mtp_opt is not None)
+                else None
+            )
+
+            step_finite = torch.isfinite(step_ce_t) & torch.isfinite(step_jepa_t) & torch.isfinite(gn_model)
+            if gn_jepa is not None:
+                step_finite = step_finite & torch.isfinite(gn_jepa)
+            if gn_mtp is not None:
+                step_finite = step_finite & torch.isfinite(gn_mtp)
+
+            if not bool(step_finite.item()):
+                nonfinite_streak += 1
+                total_nonfinite += 1
+                print(
+                    f"  [WARN non-finite step={step_i} R={cur_r} streak={nonfinite_streak}] "
+                    f"ce={float(step_ce_t.item())} jepa={float(step_jepa_t.item())} "
+                    f"gn_model={float(gn_model.item())} "
+                    f"gn_jepa={float(gn_jepa.item()) if gn_jepa is not None else 0.0} "
+                    f"gn_mtp={float(gn_mtp.item()) if gn_mtp is not None else 0.0} -> skipping step",
+                    flush=True,
+                )
+                optimizer.zero_grad(set_to_none=True)
+                if jepa_opt is not None:
+                    jepa_opt.zero_grad(set_to_none=True)
+                if mtp_opt is not None:
+                    mtp_opt.zero_grad(set_to_none=True)
+                if nonfinite_streak >= 3 or total_nonfinite >= 10:
+                    raise RuntimeError(
+                        f"Aborting CPT [{args.run_tag}] at step={step_i}: "
+                        f"nonfinite_streak={nonfinite_streak}, total_nonfinite={total_nonfinite}"
+                    )
+                continue
+            nonfinite_streak = 0
+
             optimizer.step()
             model.update_moe_load_balance_(gamma=args.moe_lb_gamma)
 
             if jepa_head is not None and jepa_opt is not None:
-                nn.utils.clip_grad_norm_(jepa_head.parameters(), args.grad_clip)
                 jepa_opt.step()
                 jepa_head.ema_update_()
             if mtp_head is not None and mtp_opt is not None:
-                nn.utils.clip_grad_norm_(mtp_head.parameters(), args.grad_clip)
                 mtp_opt.step()
 
             if need_log:

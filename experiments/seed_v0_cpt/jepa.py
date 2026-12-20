@@ -174,6 +174,14 @@ class MultiBlockFuturePredictor(nn.Module):
         return [self.forward_block(z_ctx, k, z_normed=z_normed) for k in range(self.n_blocks)]
 
 
+if hasattr(torch, "compiler") and hasattr(torch.compiler, "disable"):
+    # Work around PyTorch 2.14 / Triton 3.8 Blackwell sm_120 Inductor backward reduction
+    # corruption when reducing `(B, T, d_jepa)` -> `(1, 1, d_jepa)` across 3 shared block queries.
+    MultiBlockFuturePredictor.forward_all = torch.compiler.disable(  # type: ignore[method-assign]
+        MultiBlockFuturePredictor.forward_all
+    )
+
+
 class LatentIntentActor(nn.Module):
     def __init__(
         self,
