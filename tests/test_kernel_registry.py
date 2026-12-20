@@ -18,6 +18,7 @@ from model1.kernels import (
     grouped_gemm_ref,
     interleaved_rope_ref,
     linear_cross_entropy_ref,
+    pin4_ring_rms_norm_ref,
     polar_express_ref,
     quat_swiglu_ref,
     ring_rms_norm_ref,
@@ -207,4 +208,101 @@ def test_frontier_reference_ops_and_lazy_triton_import() -> None:
 
     assert isinstance(triton_kernels.HAS_TRITON, bool)
     assert dispatch_kernel("ring_rms_norm", backend=Backend.CPU, framework=Framework.NUMPY) is ring_rms_norm_ref
+    assert dispatch_kernel("pin4_ring_rms_norm", backend=Backend.CPU, framework=Framework.NUMPY) is pin4_ring_rms_norm_ref
     assert dispatch_kernel("quat_swiglu", backend=Backend.CPU, framework=Framework.NUMPY) is quat_swiglu_ref
+
+
+def test_pin4_ring_rmsnorm_reference_isometry_and_backward_parity() -> None:
+    rng = np.random.default_rng(123)
+    c_rings, d_ring = 2, 32
+    m_ring = d_ring // 16
+    x = rng.normal(size=(2, 5, c_rings * d_ring)).astype(np.float32)
+    rw = rng.normal(loc=1.0, scale=0.1, size=(c_rings, d_ring)).astype(np.float32)
+    v_raw = rng.normal(size=(c_rings, m_ring, 4)).astype(np.float32)
+    w_raw = rng.normal(size=(c_rings, m_ring, 4)).astype(np.float32)
+    zeros = np.zeros((c_rings, m_ring), dtype=np.float32)
+    ones = np.ones((c_rings, m_ring), dtype=np.float32)
+
+    # Zero-shock identity when c_ref = c_odd = 0
+    y_base = ring_rms_norm_ref(x, rw, eps=1e-6)
+    y_zero = pin4_ring_rms_norm_ref(x, rw, v_raw, w_raw, zeros, zeros, eps=1e-6)
+    assert_parity(y_zero, y_base, atol=1e-6, rtol=1e-6, label="pin4_zero_shock")
+
+    # Exact 16-channel M_2(H) isometry of reflection (v*y*v) and odd shift (w*y)
+    ref_only = pin4_ring_rms_norm_ref(x, rw, v_raw, w_raw, ones, zeros, eps=1e-6) - y_base
+    odd_only = pin4_ring_rms_norm_ref(x, rw, v_raw, w_raw, zeros, ones, eps=1e-6) - y_base
+    norm_base = np.linalg.norm(y_base.reshape(2, 5, c_rings, m_ring, 16), axis=-1)
+    norm_ref = np.linalg.norm(ref_only.reshape(2, 5, c_rings, m_ring, 16), axis=-1)
+    norm_odd = np.linalg.norm(odd_only.reshape(2, 5, c_rings, m_ring, 16), axis=-1)
+    assert_parity(norm_ref, norm_base, atol=1e-5, rtol=1e-5, label="pin4_ref_isometry")
+    assert_parity(norm_odd, norm_base, atol=1e-5, rtol=1e-5, label="pin4_odd_isometry")
+
+    # Torch forward + analytic backward parity (mirrors the fused Blackwell Triton backward kernel)
+    from model1.kernels.triton._utils import HAS_TORCH
+
+    if not HAS_TORCH:
+        return
+    import torch
+
+    from model1.kernels.triton.ring_rmsnorm import (
+        _pin4_bwd_unit_analytic_ref,
+        pin4_ring_rmsnorm_torch_ref,
+    )
+
+    c_ref = rng.normal(scale=0.3, size=(c_rings, m_ring)).astype(np.float32)
+    c_odd = rng.normal(scale=0.3, size=(c_rings, m_ring)).astype(np.float32)
+    y_np = pin4_ring_rms_norm_ref(x, rw, v_raw, w_raw, c_ref, c_odd, eps=1e-6)
+
+    xt = torch.tensor(x, requires_grad=True)
+    wt = torch.tensor(rw, requires_grad=True)
+    vt_u = torch.nn.functional.normalize(torch.tensor(v_raw), dim=-1, eps=1e-6).detach().requires_grad_(True)
+    wqt_u = torch.nn.functional.normalize(torch.tensor(w_raw), dim=-1, eps=1e-6).detach().requires_grad_(True)
+    crt = torch.tensor(c_ref, requires_grad=True)
+    cot = torch.tensor(c_odd, requires_grad=True)
+
+    y_torch = pin4_ring_rmsnorm_torch_ref(xt, wt, vt_u, wqt_u, crt, cot, eps=1e-6)
+    assert_parity(y_torch.detach().numpy(), y_np, atol=1e-5, rtol=1e-5, label="pin4_torch_vs_numpy")
+
+    dy = torch.tensor(rng.normal(size=x.shape).astype(np.float32))
+    # Compare analytic backward (used verbatim in Triton kernel) against PyTorch autograd wrt unit quats
+    # Pass already-unit-normalized vt_u/wqt_u into direct formula without re-normalization projection:
+    xt2 = xt.detach().clone().requires_grad_(True)
+    wt2 = wt.detach().clone().requires_grad_(True)
+    vt2 = vt_u.detach().clone().requires_grad_(True)
+    wqt2 = wqt_u.detach().clone().requires_grad_(True)
+    crt2 = crt.detach().clone().requires_grad_(True)
+    cot2 = cot.detach().clone().requires_grad_(True)
+
+    from model1.kernels.triton.ring_rmsnorm import _quat_conj_torch, _quat_mul_torch
+
+    x3 = xt2.view(2, 5, c_rings, d_ring)
+    r = torch.rsqrt(x3.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+    y_sec = (x3 * r * wt2).view(2, 5, c_rings, m_ring, 4, 4)
+    ll, lr, rl, rr = y_sec.unbind(-2)
+    vc = _quat_conj_torch(vt2)
+    wc = _quat_conj_torch(wqt2)
+    ref_y = torch.stack(
+        (
+            _quat_mul_torch(_quat_mul_torch(vt2, rr), vc),
+            _quat_mul_torch(_quat_mul_torch(vt2, rl), vt2),
+            _quat_mul_torch(_quat_mul_torch(vc, lr), vc),
+            _quat_mul_torch(_quat_mul_torch(vc, ll), vt2),
+        ),
+        dim=-2,
+    )
+    odd_y = torch.stack(
+        (
+            _quat_mul_torch(wqt2, rl),
+            _quat_mul_torch(wqt2, rr),
+            _quat_mul_torch(wc, ll),
+            _quat_mul_torch(wc, lr),
+        ),
+        dim=-2,
+    )
+    out_direct = (
+        y_sec + crt2.view(1, 1, c_rings, m_ring, 1, 1) * ref_y + cot2.view(1, 1, c_rings, m_ring, 1, 1) * odd_y
+    ).reshape(x.shape)
+    g_auto = torch.autograd.grad((out_direct * dy).sum(), (xt2, wt2, vt2, wqt2, crt2, cot2))
+    g_ana = _pin4_bwd_unit_analytic_ref(dy, xt2.detach(), wt2.detach(), vt2.detach(), wqt2.detach(), crt2.detach(), cot2.detach(), eps=1e-6)
+    for name, ga, gn in zip(("dx", "dw", "dv_u", "dw_u", "dc_ref", "dc_odd"), g_auto, g_ana, strict=True):
+        assert_parity(gn.numpy(), ga.numpy(), atol=1e-5, rtol=1e-5, label=f"pin4_bwd_{name}")

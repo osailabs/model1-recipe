@@ -44,7 +44,12 @@ from model1.kernels.triton.muon import (
     symm_xxt_torch_ref,
     symm_xxt_triton,
 )
-from model1.kernels.triton.ring_rmsnorm import ring_rmsnorm_torch_ref, ring_rmsnorm_triton
+from model1.kernels.triton.ring_rmsnorm import (
+    pin4_ring_rmsnorm_torch_ref,
+    pin4_ring_rmsnorm_triton,
+    ring_rmsnorm_torch_ref,
+    ring_rmsnorm_triton,
+)
 from model1.kernels.triton.rope import (
     interleaved_rope_torch_ref,
     rope_qk_interleaved_torch_ref,
@@ -75,6 +80,8 @@ __all__ = [
     "interleaved_rope_torch_ref",
     "moe_scatter_scale_add_torch_ref",
     "moe_scatter_scale_add_triton",
+    "pin4_ring_rmsnorm_torch_ref",
+    "pin4_ring_rmsnorm_triton",
     "polar_express_schedule",
     "polar_express_torch_ref",
     "polar_express_triton",

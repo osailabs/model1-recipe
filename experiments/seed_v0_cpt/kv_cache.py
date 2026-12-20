@@ -136,7 +136,8 @@ def _attn_group_cached(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     b_size, t_step, _ = x.shape
     if grp.n_rings == 1:
-        qkv = F.linear(x * grp.alpha_in[0].to(x.dtype), grp.wqkv_rings[0].weight)
+        x_sc = x * grp.alpha_in[0].to(x.dtype)
+        qkv = F.linear(x_sc, grp.wqkv_rings[0].weight)
     else:
         alphas = torch.cat(list(grp.alpha_in), dim=0).to(x.dtype)
         x_sc = (
@@ -149,16 +150,40 @@ def _attn_group_cached(
     q, k, v = qkv.split((grp.d_attn, grp.d_kv, grp.d_kv), dim=-1)
     q_v = q.view(b_size, t_step, grp.n_heads, grp.d_head).transpose(1, 2)
     k_v = k.view(b_size, t_step, grp.n_kv_heads, grp.d_head).transpose(1, 2)
-
-    max_pos = int(pos_ids.max().item()) + 1 if pos_ids.numel() > 0 else 1
-    cos_tab, sin_tab = grp._get_rope_cos_sin(max_pos, x.device)
-    q_rot, k_rot = _apply_rope_pos(q_v, k_v, cos_tab, sin_tab, pos_ids)
-
     v = v.view(b_size, t_step, grp.n_kv_heads, grp.d_head).transpose(1, 2)
     v_raw = v
     if grp.use_value_residual and v0 is not None and grp.v_res_logit is not None:
         lam = torch.sigmoid(grp.v_res_logit).to(v.dtype)
         v = (1.0 - lam) * v + lam * v0.to(v.dtype)
+
+    q_dyn_l: torch.Tensor | None = None
+    q_dyn_r: torch.Tensor | None = None
+    if grp.n_spin4_heads == 0:
+        max_pos = int(pos_ids.max().item()) + 1 if pos_ids.numel() > 0 else 1
+        cos_tab, sin_tab = grp._get_rope_cos_sin(max_pos, x.device)
+        q_rot, k_rot = _apply_rope_pos(q_v, k_v, cos_tab, sin_tab, pos_ids)
+    else:
+        if grp.spin4_pos_mode == "hybrid_rope":
+            max_pos = int(pos_ids.max().item()) + 1 if pos_ids.numel() > 0 else 1
+            cos_tab, sin_tab = grp._get_rope_cos_sin(max_pos, x.device)
+            q_rot, k_rot = _apply_rope_pos(q_v, k_v, cos_tab, sin_tab, pos_ids)
+        else:
+            h_rope = grp.n_heads - grp.n_spin4_heads
+            kv_rope = grp.n_kv_heads - grp.n_spin4_kv
+            if h_rope > 0:
+                max_pos = int(pos_ids.max().item()) + 1 if pos_ids.numel() > 0 else 1
+                cos_tab, sin_tab = grp._get_rope_cos_sin(max_pos, x.device)
+                qr, kr = _apply_rope_pos(
+                    q_v[:, :h_rope], k_v[:, :kv_rope], cos_tab, sin_tab, pos_ids
+                )
+                q_rot = torch.cat((qr, q_v[:, h_rope:]), dim=1)
+                k_rot = torch.cat((kr, k_v[:, kv_rope:]), dim=1)
+            else:
+                q_rot, k_rot = q_v, k_v
+        q_dyn_l, q_dyn_r = grp._compute_spin4_rotors(x_sc)
+        q_rot, k_rot, v = grp._apply_spin4_qkv(
+            q_rot, k_rot, v, q_dyn_l, q_dyn_r, pos_ids=pos_ids
+        )
 
     end_pos = seq_pos + t_step
     k_buf[:, :, seq_pos:end_pos, :] = k_rot
@@ -181,6 +206,8 @@ def _attn_group_cached(
         attn_mask=attn_mask,
         is_causal=is_causal if attn_mask is None else False,
     )
+    if q_dyn_l is not None and q_dyn_r is not None:
+        y = grp._unwind_spin4_out(y, q_dyn_l, q_dyn_r)
     y = y.transpose(1, 2).reshape(b_size, t_step, grp.d_attn)
     if grp.n_rings == 1:
         out = F.linear(y, grp.wo_rings[0].weight)

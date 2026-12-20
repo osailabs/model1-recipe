@@ -440,6 +440,152 @@ class MultiSpanJepaHead(nn.Module):
             "goal_loss": float(loss_goal.detach().item()),
         }
 
+    # --- Active JEPA-Native Inference: Self-Planned Decoding, Goal Steering & Guarded Reranking ---
+
+    def encode_states(self, trunk_hidden: torch.Tensor) -> torch.Tensor:
+        """Project trunk hidden representations `[..., d_model]` into JEPA state space `[..., d_jepa]`."""
+        return self.state_proj(trunk_hidden)
+
+    def encode_actions(self, tok_embeds: torch.Tensor) -> torch.Tensor:
+        """Project token embeddings `[..., d_model]` into JEPA action space `[..., d_act]`."""
+        return self.action_enc(tok_embeds)
+
+    def _plan_intent(self, z_cur: torch.Tensor, z_plan: torch.Tensor) -> torch.Tensor:
+        intent = z_plan - z_cur
+        if self.cfg.intent_mode == "waypoint":
+            intent = intent / float(max(1, self.cfg.goal_horizon))
+        return intent
+
+    @torch.no_grad()
+    def self_planned_sequence_hidden(
+        self,
+        model: SeedV0Model,
+        idx: torch.Tensor,
+        *,
+        n_loops: int = 3,
+        blend_alpha: float = 0.25,
+        plan_block_idx: int | None = None,
+        enable_ple: bool = True,
+    ) -> torch.Tensor:
+        """Strictly causal `[B, T, d_vocab]` JEPA-planned blended pre-`lm_head` hidden for fast BPB eval.
+
+        Because `lm_head` is bias-free linear, `((1 - a) * h_vocab + a * h_disc) @ W_lm^T` is
+        algebraically identical to blending logits while remaining compatible with zero-HBM Cut CE.
+        """
+        h_vocab, partial = model.run_trunk(idx, n_loops=n_loops, enable_ple=enable_ple)
+        a = float(blend_alpha)
+        if self.actor.disc_head is None or a <= 0.0:
+            return h_vocab
+        z = self.encode_states(partial)
+        b_idx = self.cfg.goal_block_idx if plan_block_idx is None else int(plan_block_idx)
+        b_idx = min(max(0, b_idx), self.block_predictor.n_blocks - 1)
+        z_plan = self.block_predictor.forward_block(z, b_idx)
+        m_plan = self._plan_intent(z, z_plan)
+        prev_a = self.encode_actions(model._embed_tokens(idx))
+        _, _, h_disc = self.actor(z, m_plan, prev_a)
+        assert h_disc is not None
+        return (1.0 - a) * h_vocab + a * h_disc.to(dtype=h_vocab.dtype)
+
+    @torch.no_grad()
+    def self_planned_logits(
+        self,
+        model: SeedV0Model,
+        idx: torch.Tensor,
+        *,
+        n_loops: int = 3,
+        blend_alpha: float = 0.25,
+        plan_block_idx: int | None = None,
+        enable_ple: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Goal-free hierarchical JEPA decoding: plan future semantic block -> execute next token.
+
+        Returns `(logits [B, V], planned_goal_latent [B, d_jepa])` with zero external goal required.
+        """
+        h_vocab, partial = model.run_trunk(idx, n_loops=n_loops, enable_ple=enable_ple)
+        w_lm = model._lm_head_weight()
+        base_lg = F.linear(h_vocab[:, -1], w_lm.to(h_vocab.dtype)).float()
+        z_last = self.encode_states(partial[:, -1:])
+        b_idx = self.cfg.goal_block_idx if plan_block_idx is None else int(plan_block_idx)
+        b_idx = min(max(0, b_idx), self.block_predictor.n_blocks - 1)
+        z_plan = self.block_predictor.forward_block(z_last, b_idx)
+        a = float(blend_alpha)
+        if self.actor.disc_head is None or a <= 0.0:
+            return base_lg, z_plan[:, 0]
+        m_plan = self._plan_intent(z_last, z_plan)
+        prev_a = self.encode_actions(model._embed_tokens(idx[:, -1:]))
+        _, _, h_disc = self.actor(z_last, m_plan, prev_a)
+        assert h_disc is not None
+        plan_lg = F.linear(h_disc[:, 0], w_lm.to(h_disc.dtype)).float()
+        return (1.0 - a) * base_lg + a * plan_lg, z_plan[:, 0]
+
+    @torch.no_grad()
+    def direct_goal_logits(
+        self,
+        model: SeedV0Model,
+        idx: torch.Tensor,
+        goal_latent: torch.Tensor,
+        *,
+        n_loops: int = 3,
+        blend_alpha: float = 0.35,
+        enable_ple: bool = True,
+    ) -> torch.Tensor:
+        """Search-free goal-conditioned next-token logits `[B, V]` given an explicit target latent."""
+        h_vocab, partial = model.run_trunk(idx, n_loops=n_loops, enable_ple=enable_ple)
+        w_lm = model._lm_head_weight()
+        base_lg = F.linear(h_vocab[:, -1], w_lm.to(h_vocab.dtype)).float()
+        a = float(blend_alpha)
+        if self.actor.disc_head is None or a <= 0.0:
+            return base_lg
+        z_last = self.encode_states(partial[:, -1:])
+        z_goal = goal_latent.view(z_last.size(0), 1, -1).to(device=z_last.device, dtype=z_last.dtype)
+        m_goal = self._plan_intent(z_last, z_goal)
+        prev_a = self.encode_actions(model._embed_tokens(idx[:, -1:]))
+        _, _, h_disc = self.actor(z_last, m_goal, prev_a)
+        assert h_disc is not None
+        goal_lg = F.linear(h_disc[:, 0], w_lm.to(h_disc.dtype)).float()
+        return (1.0 - a) * base_lg + a * goal_lg
+
+    @torch.no_grad()
+    def guarded_world_score(
+        self,
+        model: SeedV0Model,
+        candidate_seqs: torch.Tensor,
+        prompt_len: int,
+        *,
+        goal_latent: torch.Tensor | None = None,
+        n_loops: int = 3,
+        enable_ple: bool = True,
+        plan_weight: float = 0.5,
+    ) -> torch.Tensor:
+        """Score `K` candidate continuations `[K, P+L]` by JEPA forward surprise + self-plan alignment.
+
+        If `goal_latent` is None, automatically predicts the prompt's own future block latent via
+        `block_predictor`. Lower score = tighter world-model coherence & plan alignment (ideal for
+        best-of-K reranking on math/code/logic).
+        """
+        t_len = candidate_seqs.size(1)
+        if t_len < 2:
+            return torch.zeros((candidate_seqs.size(0),), device=candidate_seqs.device, dtype=torch.float32)
+        _, partial = model.run_trunk(candidate_seqs, n_loops=n_loops, enable_ple=enable_ple)
+        z = self.encode_states(partial)  # [K, T, d_jepa]
+        act_curr = self.encode_actions(model._embed_tokens(candidate_seqs[:, 1:]))
+        z_pred = self.predictor(z[:, :-1], act_curr)
+        start = min(max(0, int(prompt_len) - 1), t_len - 2)
+        surprise = (z_pred[:, start:].float() - z[:, start + 1 :].float()).square().mean(dim=(1, 2))
+        if goal_latent is None:
+            b_idx = min(max(0, int(self.cfg.goal_block_idx)), self.block_predictor.n_blocks - 1)
+            zg = self.block_predictor.forward_block(z[:, start : start + 1], b_idx)[:, 0].float()
+            comp_mean = z[:, start + 1 :].float().mean(dim=1)
+            plan_dist = F.smooth_l1_loss(
+                F.layer_norm(comp_mean, (self.cfg.d_jepa,)),
+                F.layer_norm(zg, (self.cfg.d_jepa,)),
+                reduction="none",
+            ).mean(dim=-1)
+            return surprise + float(plan_weight) * plan_dist
+        zg = goal_latent.view(1, -1).to(device=z.device, dtype=torch.float32)
+        goal_dist = (z[:, -1].float() - zg).square().mean(dim=-1)
+        return surprise + goal_dist
+
     def save_safetensors(self, out_dir: str | Path) -> tuple[Path, Path]:
         from safetensors.torch import save_file  # type: ignore[import-not-found]
 

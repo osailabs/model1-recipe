@@ -404,3 +404,89 @@ def polar_express_ref(
     if transpose:
         x = np.swapaxes(x, 1, 2)
     return x.astype(orig_dtype)
+
+
+def _quat_mul_np(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    a0, a1, a2, a3 = a[..., 0], a[..., 1], a[..., 2], a[..., 3]
+    b0, b1, b2, b3 = b[..., 0], b[..., 1], b[..., 2], b[..., 3]
+    return np.stack(
+        [
+            a0 * b0 - a1 * b1 - a2 * b2 - a3 * b3,
+            a0 * b1 + a1 * b0 + a2 * b3 - a3 * b2,
+            a0 * b2 - a1 * b3 + a2 * b0 + a3 * b1,
+            a0 * b3 + a1 * b2 - a2 * b1 + a3 * b0,
+        ],
+        axis=-1,
+    )
+
+
+def _quat_conj_np(q: np.ndarray) -> np.ndarray:
+    return np.stack([q[..., 0], -q[..., 1], -q[..., 2], -q[..., 3]], axis=-1)
+
+
+@register_kernel(
+    "pin4_ring_rms_norm",
+    backend=Backend.CPU,
+    framework=Framework.NUMPY,
+    priority=-100,
+    dtypes=("fp64", "fp32", "bf16"),
+    description="Reference float64 RingRMSNorm fused with zero-GEMM Pin(4) chiral reflection + odd shift",
+)
+def pin4_ring_rms_norm_ref(
+    x: np.ndarray,
+    ring_weights: np.ndarray,
+    v_raw: np.ndarray,
+    w_raw: np.ndarray,
+    c_ref: np.ndarray,
+    c_odd: np.ndarray,
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """Ring-local RMSNorm fused with exact `Pin(4)` chiral `M_2(H)` reflection + odd shift.
+
+    Args:
+        x: `[..., C * D_ring]` with `D_ring % 16 == 0` (`M_ring = D_ring // 16`).
+        ring_weights: `[C, D_ring]`.
+        v_raw: `[C, M_ring, 4]` reflection quaternion directions (unit-normalized internally).
+        w_raw: `[C, M_ring, 4]` odd-shift quaternion directions (unit-normalized internally).
+        c_ref: `[C, M_ring]` zero-init residual reflection gates.
+        c_odd: `[C, M_ring]` zero-init residual odd-shift gates.
+    """
+    orig_dtype = x.dtype
+    c_rings, d_ring = ring_weights.shape
+    if d_ring % 16 != 0:
+        raise ValueError(f"pin4_ring_rms_norm_ref requires d_ring % 16 == 0, got {d_ring}")
+    m_ring = d_ring // 16
+
+    x64 = x.reshape(*x.shape[:-1], c_rings, d_ring).astype(np.float64)
+    w64 = ring_weights.astype(np.float64)
+    inv_rms = 1.0 / np.sqrt(np.mean(x64 * x64, axis=-1, keepdims=True) + float(eps))
+    y64 = (x64 * inv_rms) * w64
+
+    # Reshape into M_2(H) chiral sectors: [..., C, M_ring, 4_sectors(LL, LR, RL, RR), 4]
+    y_sec = y64.reshape(*x.shape[:-1], c_rings, m_ring, 4, 4)
+    ll, lr, rl, rr = y_sec[..., 0, :], y_sec[..., 1, :], y_sec[..., 2, :], y_sec[..., 3, :]
+
+    v64 = v_raw.astype(np.float64)
+    v_u = v64 / np.maximum(np.linalg.norm(v64, axis=-1, keepdims=True), 1e-6)
+    v_c = _quat_conj_np(v_u)
+
+    w_q64 = w_raw.astype(np.float64)
+    w_u = w_q64 / np.maximum(np.linalg.norm(w_q64, axis=-1, keepdims=True), 1e-6)
+    w_c = _quat_conj_np(w_u)
+
+    ref_ll = _quat_mul_np(_quat_mul_np(v_u, rr), v_c)
+    ref_lr = _quat_mul_np(_quat_mul_np(v_u, rl), v_u)
+    ref_rl = _quat_mul_np(_quat_mul_np(v_c, lr), v_c)
+    ref_rr = _quat_mul_np(_quat_mul_np(v_c, ll), v_u)
+    ref_y = np.stack([ref_ll, ref_lr, ref_rl, ref_rr], axis=-2)
+
+    odd_ll = _quat_mul_np(w_u, rl)
+    odd_lr = _quat_mul_np(w_u, rr)
+    odd_rl = _quat_mul_np(w_c, ll)
+    odd_rr = _quat_mul_np(w_c, lr)
+    odd_y = np.stack([odd_ll, odd_lr, odd_rl, odd_rr], axis=-2)
+
+    cr = c_ref.astype(np.float64)[..., None, None]
+    co = c_odd.astype(np.float64)[..., None, None]
+    out = y_sec + cr * ref_y + co * odd_y
+    return out.reshape(x.shape).astype(orig_dtype)

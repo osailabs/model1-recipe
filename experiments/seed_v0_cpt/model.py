@@ -26,12 +26,50 @@ from experiments.seed_v0_cpt.kernels import (
     fast_sdpa,
     grouped_expert_mm,
     moe_scatter_scale_add,
+    pin4_ring_rmsnorm,
     quat_swiglu_packed,
     ring_rmsnorm,
     rope_qk_interleaved,
     swiglu_packed,
 )
 from experiments.seed_v0_cpt.ple import PerLayerEmbeddingBank
+
+
+def _quat_mul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Hamilton quaternion product `(a0, a1, a2, a3) * (b0, b1, b2, b3)` over last dim."""
+    a0, a1, a2, a3 = a.unbind(-1)
+    b0, b1, b2, b3 = b.unbind(-1)
+    return torch.stack(
+        (
+            a0 * b0 - a1 * b1 - a2 * b2 - a3 * b3,
+            a0 * b1 + a1 * b0 + a2 * b3 - a3 * b2,
+            a0 * b2 - a1 * b3 + a2 * b0 + a3 * b1,
+            a0 * b3 + a1 * b2 - a2 * b1 + a3 * b0,
+        ),
+        dim=-1,
+    )
+
+
+def _quat_conj(q: torch.Tensor) -> torch.Tensor:
+    """Quaternion conjugate `(w, -x, -y, -z)` (exact inverse for unit quaternions)."""
+    q0, q1, q2, q3 = q.unbind(-1)
+    return torch.stack((q0, -q1, -q2, -q3), dim=-1)
+
+
+def _su2_exp(b: torch.Tensor) -> torch.Tensor:
+    """Smooth Lie exponential `su(2) -> SU(2)`: `exp(-pi/2 * tanh(||b||) * b_hat)`.
+
+    Exact unit norm `||q|| = 1`, exact `(1, 0, 0, 0)` at `b = 0`, and non-zero finite
+    derivative at `b = 0` (`dq/db|_{b=0} = -(pi/2) * I`) for zero-shock Step-1 wakeup.
+    """
+    b_f = b.float()
+    r2 = (b_f * b_f).sum(dim=-1, keepdim=True)
+    r = torch.sqrt(r2 + 1e-12)
+    theta = (0.5 * math.pi) * torch.tanh(r)
+    cos_t = torch.cos(theta)
+    sin_over_r = torch.where(r > 1e-5, torch.sin(theta) / r, torch.full_like(r, 0.5 * math.pi))
+    xyz = -b_f * sin_over_r
+    return torch.cat((cos_t, xyz), dim=-1)
 
 
 @dataclass
@@ -64,6 +102,9 @@ class SeedV0Config:
     loop_extrap_replace_hist: bool = True
     loop_extrap_skip_step_bias: bool = True
     use_value_residual: bool = True
+    use_pin4_norm: bool = False
+    n_spin4_heads: int = 0
+    spin4_pos_mode: str = "hybrid_rope"
     engram_sites: tuple[int, ...] = (0, 1)
     mtp_depth: int = 0
     mtp_weight: float = 0.3
@@ -150,16 +191,55 @@ def replace_param_in_optimizer(
 
 
 class RingRMSNorm(nn.Module):
-    """Ring-local RMSNorm: each `d_ring` channel ring normalizes independently."""
+    """Ring-local RMSNorm with optional zero-shock fused `Pin(4)` chiral reflection bridge."""
 
-    def __init__(self, n_rings: int, d_ring: int, eps: float = 1e-6) -> None:
+    def __init__(
+        self, n_rings: int, d_ring: int, eps: float = 1e-6, *, use_pin4: bool = False
+    ) -> None:
         super().__init__()
         self.n_rings = n_rings
         self.d_ring = d_ring
         self.eps = eps
+        self.use_pin4 = False
         self.ring_weights = nn.ParameterList(
             [nn.Parameter(torch.ones(d_ring, dtype=torch.float32)) for _ in range(n_rings)]
         )
+        if use_pin4:
+            self.attach_pin4_()
+
+    def attach_pin4_(self, optimizer: torch.optim.Optimizer | None = None) -> bool:
+        """Attach zero-shock `Pin(4)` reflection + odd-shift gates (`0.0` drift at init)."""
+        if self.use_pin4:
+            return False
+        if self.d_ring % 16 != 0:
+            raise ValueError(f"Pin(4) RingRMSNorm requires d_ring % 16 == 0, got {self.d_ring}")
+        m_ring = self.d_ring // 16
+        dev = self.ring_weights[0].device
+        self.pin4_v_rings = nn.ParameterList(
+            [nn.Parameter(torch.randn(m_ring, 4, device=dev, dtype=torch.float32) * 0.5) for _ in range(self.n_rings)]
+        )
+        self.pin4_w_rings = nn.ParameterList(
+            [nn.Parameter(torch.randn(m_ring, 4, device=dev, dtype=torch.float32) * 0.5) for _ in range(self.n_rings)]
+        )
+        self.pin4_c_ref = nn.ParameterList(
+            [nn.Parameter(torch.zeros(m_ring, device=dev, dtype=torch.float32)) for _ in range(self.n_rings)]
+        )
+        self.pin4_c_odd = nn.ParameterList(
+            [nn.Parameter(torch.zeros(m_ring, device=dev, dtype=torch.float32)) for _ in range(self.n_rings)]
+        )
+        self.use_pin4 = True
+        added: list[tuple[nn.Parameter, str]] = []
+        for c in range(self.n_rings):
+            added.extend(
+                [
+                    (self.pin4_v_rings[c], "nodecay"),
+                    (self.pin4_w_rings[c], "nodecay"),
+                    (self.pin4_c_ref[c], "gate"),
+                    (self.pin4_c_odd[c], "gate"),
+                ]
+            )
+        register_new_params_in_optimizer(optimizer, added)
+        return True
 
     def grow_rings_(self, delta_c: int, optimizer: torch.optim.Optimizer | None = None) -> None:
         dev = self.ring_weights[0].device
@@ -169,6 +249,17 @@ class RingRMSNorm(nn.Module):
             w = nn.Parameter(torch.ones(self.d_ring, device=dev, dtype=dt))
             self.ring_weights.append(w)
             added.append((w, "nodecay"))
+            if self.use_pin4:
+                m_ring = self.d_ring // 16
+                vr = nn.Parameter(torch.randn(m_ring, 4, device=dev, dtype=torch.float32) * 0.5)
+                wr = nn.Parameter(torch.randn(m_ring, 4, device=dev, dtype=torch.float32) * 0.5)
+                cr = nn.Parameter(torch.zeros(m_ring, device=dev, dtype=torch.float32))
+                co = nn.Parameter(torch.zeros(m_ring, device=dev, dtype=torch.float32))
+                self.pin4_v_rings.append(vr)
+                self.pin4_w_rings.append(wr)
+                self.pin4_c_ref.append(cr)
+                self.pin4_c_odd.append(co)
+                added.extend([(vr, "nodecay"), (wr, "nodecay"), (cr, "gate"), (co, "gate")])
         self.n_rings += delta_c
         register_new_params_in_optimizer(optimizer, added)
 
@@ -178,7 +269,19 @@ class RingRMSNorm(nn.Module):
             if self.n_rings == 1
             else torch.stack(list(self.ring_weights), dim=0)
         )
-        return ring_rmsnorm(x, w, self.eps)
+        if not self.use_pin4:
+            return ring_rmsnorm(x, w, self.eps)
+        if self.n_rings == 1:
+            v_raw = self.pin4_v_rings[0].unsqueeze(0)
+            w_raw = self.pin4_w_rings[0].unsqueeze(0)
+            c_ref = self.pin4_c_ref[0].unsqueeze(0)
+            c_odd = self.pin4_c_odd[0].unsqueeze(0)
+        else:
+            v_raw = torch.stack(list(self.pin4_v_rings), dim=0)
+            w_raw = torch.stack(list(self.pin4_w_rings), dim=0)
+            c_ref = torch.stack(list(self.pin4_c_ref), dim=0)
+            c_odd = torch.stack(list(self.pin4_c_odd), dim=0)
+        return pin4_ring_rmsnorm(x, w, v_raw, w_raw, c_ref, c_odd, self.eps)
 
 
 class BlockAttnResQuery(nn.Module):
@@ -229,7 +332,7 @@ class BlockAttnResQuery(nn.Module):
 
 
 class _RingGQAGroup(nn.Module):
-    """Single ring-growable 2D-RoPE GQA head group with optional Layer-0 value residual."""
+    """Single ring-growable GQA head group with optional hybrid non-abelian `Spin(4)` rotor heads."""
 
     def __init__(
         self,
@@ -241,6 +344,9 @@ class _RingGQAGroup(nn.Module):
         max_seq_len: int = 512,
         use_value_residual: bool = False,
         zero_init_vres: bool = False,
+        n_spin4_heads: int = 0,
+        spin4_pos_mode: str = "hybrid_rope",
+        spin4_init_alpha: float = 0.0,
     ) -> None:
         super().__init__()
         self.n_rings = n_rings
@@ -253,6 +359,10 @@ class _RingGQAGroup(nn.Module):
         self.n_layers = n_layers
         self.max_seq_len = max_seq_len
         self.use_value_residual = use_value_residual
+        self.n_spin4_heads = 0
+        self.n_spin4_kv = 0
+        self.spin4_m_h = 0
+        self.spin4_pos_mode = str(spin4_pos_mode)
 
         res_std = 0.02 / math.sqrt(2.0 * max(1, n_layers))
         self.wqkv_rings = nn.ModuleList()
@@ -281,6 +391,181 @@ class _RingGQAGroup(nn.Module):
         ang_init = torch.outer(t_init, inv_f)
         self.register_buffer("_rope_cos", torch.cos(ang_init).contiguous(), persistent=False)
         self.register_buffer("_rope_sin", torch.sin(ang_init).contiguous(), persistent=False)
+
+        if n_spin4_heads > 0:
+            self.attach_spin4_(
+                n_spin4_heads,
+                pos_mode=spin4_pos_mode,
+                init_alpha=spin4_init_alpha,
+            )
+
+    def attach_spin4_(
+        self,
+        n_spin4_heads: int,
+        *,
+        pos_mode: str = "hybrid_rope",
+        init_alpha: float = 0.0,
+        optimizer: torch.optim.Optimizer | None = None,
+    ) -> bool:
+        """Attach zero-shock non-abelian `Spin(4)` dynamic rotors + parallel value transport.
+
+        Converts the trailing `n_spin4_heads` query heads (and corresponding KV groups) to
+        `SU(2)_L x SU(2)_R` dynamic rotors:
+          - `pos_mode="hybrid_rope"` (default): applies dynamic left-rotors `D_t` on top of
+            existing interleaved RoPE so `init_alpha=0.0` gives exact `0.000e+00` Step-0 drift
+            on pretrained checkpoints while waking up on Step 1.
+          - `pos_mode="spin4_subgroup"`: uses pure right-multiplied `SU(2)_L x SU(2)_R`
+            relative-position subgroups on the Spin(4) heads (ideal for from-scratch training).
+        """
+        if self.n_spin4_heads > 0:
+            return False
+        rep = self.n_heads // self.n_kv_heads
+        if n_spin4_heads <= 0 or n_spin4_heads > self.n_heads or (n_spin4_heads % rep != 0):
+            raise ValueError(
+                f"n_spin4_heads={n_spin4_heads} must be in (0, {self.n_heads}] and divisible by rep={rep}"
+            )
+        if self.d_head % 8 != 0:
+            raise ValueError(f"Spin(4) heads require d_head % 8 == 0, got {self.d_head}")
+        if pos_mode not in ("hybrid_rope", "spin4_subgroup"):
+            raise ValueError(f"Unsupported spin4_pos_mode={pos_mode!r}")
+
+        self.n_spin4_heads = int(n_spin4_heads)
+        self.n_spin4_kv = self.n_spin4_heads // rep
+        self.spin4_m_h = self.d_head // 8
+        self.spin4_pos_mode = str(pos_mode)
+
+        dev = self.wqkv_rings[0].weight.device
+        dt = self.wqkv_rings[0].weight.dtype
+        out_dim = self.n_spin4_kv * self.spin4_m_h * 6
+        self.w_rot_rings = nn.ModuleList()
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(self.n_rings):
+            w_rot = nn.Linear(self.d_ring, out_dim, bias=False).to(device=dev, dtype=dt)
+            nn.init.normal_(w_rot.weight, std=0.02)
+            self.w_rot_rings.append(w_rot)
+            added.append((w_rot.weight, "muon"))
+        self.alpha_rot = nn.Parameter(torch.full((1,), float(init_alpha), device=dev, dtype=torch.float32))
+        added.append((self.alpha_rot, "gate"))
+
+        if self.spin4_pos_mode == "spin4_subgroup":
+            n_slots = self.spin4_m_h
+            p_inv_f = 1.0 / (10000.0 ** (torch.arange(0, n_slots, dtype=torch.float32) / max(1, n_slots)))
+            gen = torch.Generator().manual_seed(1337 + self.d_ring)
+            ax_l = F.normalize(torch.randn(n_slots, 3, generator=gen), dim=-1)
+            ax_r = F.normalize(torch.randn(n_slots, 3, generator=gen), dim=-1)
+            self.register_buffer("spin4_pos_inv_f", p_inv_f.to(dev), persistent=False)
+            self.register_buffer("spin4_pos_ax_L", ax_l.to(dev), persistent=False)
+            self.register_buffer("spin4_pos_ax_R", ax_r.to(dev), persistent=False)
+
+        register_new_params_in_optimizer(optimizer, added)
+        return True
+
+    def _spin4_pos_quats(self, pos_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Exact relative-position `SU(2)_L x SU(2)_R` subgroup for `[T]` or `[B, T]` positions."""
+        pos_f = pos_ids.float().unsqueeze(-1)  # [..., 1]
+        ang = 0.5 * pos_f * self.spin4_pos_inv_f.to(pos_ids.device)  # [..., m_h]
+        c = torch.cos(ang).unsqueeze(-1)
+        s = torch.sin(ang).unsqueeze(-1)
+        ax_l = self.spin4_pos_ax_L.to(pos_ids.device)
+        ax_r = self.spin4_pos_ax_R.to(pos_ids.device)
+        p_l = torch.cat((c, s * ax_l), dim=-1)
+        p_r = torch.cat((c, s * ax_r), dim=-1)
+        return p_l, p_r
+
+    def _compute_spin4_rotors(self, x_sc: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute dynamic `SU(2)_L x SU(2)_R` rotors `[B, n_spin4_kv, T, m_h, 4]` from ring-scaled `x_sc`."""
+        b_size, t_len, _ = x_sc.shape
+        if self.n_rings == 1:
+            rot_raw = F.linear(x_sc, self.w_rot_rings[0].weight)
+        else:
+            w_rot_cat = torch.cat([r.weight for r in self.w_rot_rings], dim=1)
+            rot_raw = F.linear(x_sc, w_rot_cat)
+        b_all = (rot_raw.float() * self.alpha_rot.float()).view(
+            b_size, t_len, self.n_spin4_kv, self.spin4_m_h, 2, 3
+        )
+        b_all = b_all.permute(0, 2, 1, 3, 4, 5)
+        q_dyn_l = _su2_exp(b_all[..., 0, :])
+        q_dyn_r = _su2_exp(b_all[..., 1, :])
+        return q_dyn_l, q_dyn_r
+
+    def _apply_spin4_qkv(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        q_dyn_l: torch.Tensor,
+        q_dyn_r: torch.Tensor,
+        *,
+        pos_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Apply `Spin(4)` dynamic left-rotors (and optional subgroup pos) to trailing heads."""
+        b_size, _, t_len, _ = q.shape
+        dt = q.dtype
+        rep = self.n_heads // self.n_kv_heads
+        h_rope = self.n_heads - self.n_spin4_heads
+        kv_rope = self.n_kv_heads - self.n_spin4_kv
+        m_h = self.spin4_m_h
+
+        q_dyn_lq = q_dyn_l.repeat_interleave(rep, dim=1) if rep != 1 else q_dyn_l
+        q_dyn_rq = q_dyn_r.repeat_interleave(rep, dim=1) if rep != 1 else q_dyn_r
+
+        q_sp = q[:, h_rope:].float().view(b_size, self.n_spin4_heads, t_len, m_h, 2, 4)
+        k_sp = k[:, kv_rope:].float().view(b_size, self.n_spin4_kv, t_len, m_h, 2, 4)
+        v_sp = v[:, kv_rope:].float().view(b_size, self.n_spin4_kv, t_len, m_h, 2, 4)
+
+        q_l = _quat_mul(q_dyn_lq, q_sp[..., 0, :])
+        q_r = _quat_mul(q_dyn_rq, q_sp[..., 1, :])
+        k_l = _quat_mul(q_dyn_l, k_sp[..., 0, :])
+        k_r = _quat_mul(q_dyn_r, k_sp[..., 1, :])
+
+        if self.spin4_pos_mode == "spin4_subgroup":
+            if pos_ids is None:
+                p_l, p_r = self._spin4_pos_quats(torch.arange(t_len, device=q.device, dtype=torch.long))
+                p_l = p_l.view(1, 1, t_len, m_h, 4)
+                p_r = p_r.view(1, 1, t_len, m_h, 4)
+            else:
+                p_l, p_r = self._spin4_pos_quats(pos_ids)
+                p_l = p_l.unsqueeze(1)
+                p_r = p_r.unsqueeze(1)
+            q_l = _quat_mul(q_l, p_l)
+            q_r = _quat_mul(q_r, p_r)
+            k_l = _quat_mul(k_l, p_l)
+            k_r = _quat_mul(k_r, p_r)
+
+        v_l = _quat_mul(q_dyn_l, v_sp[..., 0, :])
+        v_r = _quat_mul(q_dyn_r, v_sp[..., 1, :])
+
+        q_sp_out = torch.stack((q_l, q_r), dim=-2).reshape(b_size, self.n_spin4_heads, t_len, self.d_head).to(dt)
+        k_sp_out = torch.stack((k_l, k_r), dim=-2).reshape(b_size, self.n_spin4_kv, t_len, self.d_head).to(dt)
+        v_sp_out = torch.stack((v_l, v_r), dim=-2).reshape(b_size, self.n_spin4_kv, t_len, self.d_head).to(dt)
+
+        if h_rope == 0:
+            return q_sp_out, k_sp_out, v_sp_out
+        return (
+            torch.cat((q[:, :h_rope], q_sp_out), dim=1),
+            torch.cat((k[:, :kv_rope], k_sp_out), dim=1),
+            torch.cat((v[:, :kv_rope], v_sp_out), dim=1),
+        )
+
+    def _unwind_spin4_out(
+        self, y: torch.Tensor, q_dyn_l: torch.Tensor, q_dyn_r: torch.Tensor
+    ) -> torch.Tensor:
+        """Apply parallel-transport inverse `D_t^{-1}` to trailing `Spin(4)` attention outputs."""
+        b_size, _, t_len, _ = y.shape
+        dt = y.dtype
+        rep = self.n_heads // self.n_kv_heads
+        h_rope = self.n_heads - self.n_spin4_heads
+        m_h = self.spin4_m_h
+        q_dyn_lq = q_dyn_l.repeat_interleave(rep, dim=1) if rep != 1 else q_dyn_l
+        q_dyn_rq = q_dyn_r.repeat_interleave(rep, dim=1) if rep != 1 else q_dyn_r
+
+        y_sp = y[:, h_rope:].float().view(b_size, self.n_spin4_heads, t_len, m_h, 2, 4)
+        y_l = _quat_mul(_quat_conj(q_dyn_lq), y_sp[..., 0, :])
+        y_r = _quat_mul(_quat_conj(q_dyn_rq), y_sp[..., 1, :])
+        y_sp_out = torch.stack((y_l, y_r), dim=-2).reshape(b_size, self.n_spin4_heads, t_len, self.d_head).to(dt)
+        if h_rope == 0:
+            return y_sp_out
+        return torch.cat((y[:, :h_rope], y_sp_out), dim=1)
 
     def _get_rope_cos_sin(self, t_len: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
         if t_len <= self._rope_cos.shape[0] and self._rope_cos.device == device:
@@ -312,6 +597,13 @@ class _RingGQAGroup(nn.Module):
             self.wo_rings.append(w_o)
             self.alpha_in.append(a)
             added.extend([(w_qkv.weight, "muon"), (w_o.weight, "muon"), (a, "gate")])
+            if self.n_spin4_heads > 0:
+                w_rot = nn.Linear(
+                    self.d_ring, self.n_spin4_kv * self.spin4_m_h * 6, bias=False
+                ).to(device=dev, dtype=dt)
+                nn.init.normal_(w_rot.weight, std=0.02)
+                self.w_rot_rings.append(w_rot)
+                added.append((w_rot.weight, "muon"))
         self.n_rings += delta_c
         register_new_params_in_optimizer(optimizer, added)
 
@@ -332,7 +624,8 @@ class _RingGQAGroup(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         b_size, t_len, _ = x.shape
         if self.n_rings == 1:
-            qkv = F.linear(x * self.alpha_in[0].to(x.dtype), self.wqkv_rings[0].weight)
+            x_sc = x * self.alpha_in[0].to(x.dtype)
+            qkv = F.linear(x_sc, self.wqkv_rings[0].weight)
         else:
             alphas = torch.cat(list(self.alpha_in), dim=0).to(x.dtype)
             x_sc = (
@@ -345,19 +638,36 @@ class _RingGQAGroup(nn.Module):
         q, k, v = qkv.split((self.d_attn, self.d_kv, self.d_kv), dim=-1)
         q_v = q.view(b_size, t_len, self.n_heads, self.d_head).transpose(1, 2)
         k_v = k.view(b_size, t_len, self.n_kv_heads, self.d_head).transpose(1, 2)
-        cos, sin = self._get_rope_cos_sin(t_len, x.device)
-        q, k = rope_qk_interleaved(q_v, k_v, cos, sin)
         v = v.view(b_size, t_len, self.n_kv_heads, self.d_head).transpose(1, 2)
         v_raw = v
         if self.use_value_residual and v0 is not None and self.v_res_logit is not None:
             lam = torch.sigmoid(self.v_res_logit).to(v.dtype)
             v = (1.0 - lam) * v + lam * v0.to(v.dtype)
 
-        y = (
-            fast_sdpa(q, k, v, is_causal=True, block_mask=block_mask)
-            .transpose(1, 2)
-            .reshape(b_size, t_len, self.d_attn)
-        )
+        if self.n_spin4_heads == 0:
+            cos, sin = self._get_rope_cos_sin(t_len, x.device)
+            q, k = rope_qk_interleaved(q_v, k_v, cos, sin)
+            y_h = fast_sdpa(q, k, v, is_causal=True, block_mask=block_mask)
+        else:
+            if self.spin4_pos_mode == "hybrid_rope":
+                cos, sin = self._get_rope_cos_sin(t_len, x.device)
+                q, k = rope_qk_interleaved(q_v, k_v, cos, sin)
+            else:
+                h_rope = self.n_heads - self.n_spin4_heads
+                kv_rope = self.n_kv_heads - self.n_spin4_kv
+                if h_rope > 0:
+                    cos, sin = self._get_rope_cos_sin(t_len, x.device)
+                    qr, kr = rope_qk_interleaved(q_v[:, :h_rope], k_v[:, :kv_rope], cos, sin)
+                    q = torch.cat((qr, q_v[:, h_rope:]), dim=1)
+                    k = torch.cat((kr, k_v[:, kv_rope:]), dim=1)
+                else:
+                    q, k = q_v, k_v
+            q_dyn_l, q_dyn_r = self._compute_spin4_rotors(x_sc)
+            q, k, v = self._apply_spin4_qkv(q, k, v, q_dyn_l, q_dyn_r)
+            y_h = fast_sdpa(q, k, v, is_causal=True, block_mask=block_mask)
+            y_h = self._unwind_spin4_out(y_h, q_dyn_l, q_dyn_r)
+
+        y = y_h.transpose(1, 2).reshape(b_size, t_len, self.d_attn)
         if self.n_rings == 1:
             out = F.linear(y, self.wo_rings[0].weight)
         else:
@@ -367,7 +677,7 @@ class _RingGQAGroup(nn.Module):
 
 
 class RingGQA(nn.Module):
-    """Ring- and Head-Group-growable 2D-RoPE Grouped-Query Attention."""
+    """Ring- and Head-Group-growable GQA with optional hybrid `Spin(4)` rotor heads."""
 
     def __init__(
         self,
@@ -380,6 +690,9 @@ class RingGQA(nn.Module):
         n_head_groups: int = 1,
         use_value_residual: bool = False,
         zero_init_vres: bool = False,
+        n_spin4_heads: int = 0,
+        spin4_pos_mode: str = "hybrid_rope",
+        spin4_init_alpha: float = 0.0,
     ) -> None:
         super().__init__()
         self.n_rings = n_rings
@@ -389,6 +702,8 @@ class RingGQA(nn.Module):
         self.n_layers = n_layers
         self.max_seq_len = max_seq_len
         self.use_value_residual = use_value_residual
+        self.n_spin4_heads = int(n_spin4_heads)
+        self.spin4_pos_mode = str(spin4_pos_mode)
 
         self.head_groups = nn.ModuleList(
             [
@@ -401,6 +716,9 @@ class RingGQA(nn.Module):
                     max_seq_len=max_seq_len,
                     use_value_residual=use_value_residual,
                     zero_init_vres=zero_init_vres,
+                    n_spin4_heads=n_spin4_heads,
+                    spin4_pos_mode=spin4_pos_mode,
+                    spin4_init_alpha=spin4_init_alpha,
                 )
                 for _ in range(n_head_groups)
             ]
@@ -412,6 +730,28 @@ class RingGQA(nn.Module):
     @property
     def n_head_groups(self) -> int:
         return len(self.head_groups)
+
+    def attach_spin4_(
+        self,
+        n_spin4_heads: int,
+        *,
+        pos_mode: str = "hybrid_rope",
+        init_alpha: float = 0.0,
+        optimizer: torch.optim.Optimizer | None = None,
+    ) -> int:
+        n_attached = 0
+        for grp in self.head_groups:
+            assert isinstance(grp, _RingGQAGroup)
+            if grp.attach_spin4_(
+                n_spin4_heads,
+                pos_mode=pos_mode,
+                init_alpha=init_alpha,
+                optimizer=optimizer,
+            ):
+                n_attached += 1
+        self.n_spin4_heads = int(n_spin4_heads)
+        self.spin4_pos_mode = str(pos_mode)
+        return n_attached
 
     def grow_rings_(self, delta_c: int, optimizer: torch.optim.Optimizer | None = None) -> None:
         for grp in self.head_groups:
@@ -432,6 +772,9 @@ class RingGQA(nn.Module):
                 max_seq_len=self.max_seq_len,
                 use_value_residual=self.use_value_residual,
                 zero_init_vres=True,
+                n_spin4_heads=self.n_spin4_heads,
+                spin4_pos_mode=self.spin4_pos_mode,
+                spin4_init_alpha=0.0,
             ).to(device=dev, dtype=dt)
             with torch.no_grad():
                 for a in grp.alpha_in:
@@ -442,7 +785,7 @@ class RingGQA(nn.Module):
             for nm, p in grp.named_parameters():
                 if "v_res_logit" in nm:
                     added.append((p, "nodecay"))
-                elif "alpha_in" in nm:
+                elif "alpha_in" in nm or "alpha_rot" in nm:
                     added.append((p, "gate"))
                 else:
                     added.append((p, "muon"))
@@ -853,7 +1196,7 @@ class SeedV0Layer(nn.Module):
         super().__init__()
         self.use_moe = use_moe
         self.attn_res_q = BlockAttnResQuery(cfg.n_rings, cfg.d_ring)
-        self.ln1 = RingRMSNorm(cfg.n_rings, cfg.d_ring)
+        self.ln1 = RingRMSNorm(cfg.n_rings, cfg.d_ring, use_pin4=cfg.use_pin4_norm)
         self.attn = RingGQA(
             cfg.n_rings,
             cfg.d_ring,
@@ -864,11 +1207,13 @@ class SeedV0Layer(nn.Module):
             n_head_groups=cfg.n_head_groups,
             use_value_residual=cfg.use_value_residual,
             zero_init_vres=zero_init_gates,
+            n_spin4_heads=cfg.n_spin4_heads,
+            spin4_pos_mode=cfg.spin4_pos_mode,
         )
         self.alpha_attn = nn.Parameter(torch.zeros(1) if zero_init_gates else torch.ones(1))
 
         self.moe_res_q = BlockAttnResQuery(cfg.n_rings, cfg.d_ring)
-        self.ln2 = RingRMSNorm(cfg.n_rings, cfg.d_ring)
+        self.ln2 = RingRMSNorm(cfg.n_rings, cfg.d_ring, use_pin4=cfg.use_pin4_norm)
         if use_moe:
             self.moe: SparseQuatMoE | SharedQuatHub = SparseQuatMoE(
                 cfg.n_rings,
@@ -1225,6 +1570,38 @@ class SeedV0Model(nn.Module):
                 else:
                     added.append((p, "nodecay"))
             register_new_params_in_optimizer(optimizer, added)
+
+    def attach_pin4_norms_(self, optimizer: torch.optim.Optimizer | None = None) -> int:
+        """Attach zero-shock fused `Pin(4)` chiral bridges to all layer `ln1`/`ln2` norms."""
+        n_attached = 0
+        for ly in self.all_layers():
+            if ly.ln1.attach_pin4_(optimizer=optimizer):
+                n_attached += 1
+            if ly.ln2.attach_pin4_(optimizer=optimizer):
+                n_attached += 1
+        self.cfg.use_pin4_norm = True
+        return n_attached
+
+    def attach_spin4_heads_(
+        self,
+        n_spin4_heads: int,
+        *,
+        pos_mode: str = "hybrid_rope",
+        init_alpha: float = 0.0,
+        optimizer: torch.optim.Optimizer | None = None,
+    ) -> int:
+        """Attach zero-shock hybrid non-abelian `Spin(4)` rotor heads across all decoder layers."""
+        n_attached = 0
+        for ly in self.all_layers():
+            n_attached += ly.attn.attach_spin4_(
+                n_spin4_heads,
+                pos_mode=pos_mode,
+                init_alpha=init_alpha,
+                optimizer=optimizer,
+            )
+        self.cfg.n_spin4_heads = int(n_spin4_heads)
+        self.cfg.spin4_pos_mode = str(pos_mode)
+        return n_attached
 
     def make_bank_gates(
         self,

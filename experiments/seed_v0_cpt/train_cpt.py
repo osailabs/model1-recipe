@@ -34,6 +34,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from experiments.seed_v0_cpt.geometry import EigenSWATracker, teleport_quat_gp_
 from experiments.seed_v0_cpt.hf_sync import (
     DEFAULT_PRIVATE_CKPT_REPO,
     download_seed_bundle,
@@ -497,6 +498,44 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--ple-dim", type=int, default=64, help="Per-layer embedding width (d_ple)")
     p.add_argument("--ple-dropout", type=float, default=0.10, help="Training PLE dropout probability")
     p.add_argument(
+        "--attach-pin4",
+        action="store_true",
+        help="Attach zero-shock fused Pin(4) chiral reflection bridges to all layer RMSNorms",
+    )
+    p.add_argument(
+        "--attach-spin4-heads",
+        type=int,
+        default=0,
+        help="Attach zero-shock non-abelian Spin(4) dynamic rotor heads to trailing N query heads (0 disables)",
+    )
+    p.add_argument(
+        "--spin4-pos-mode",
+        type=str,
+        choices=["hybrid_rope", "spin4_subgroup"],
+        default="hybrid_rope",
+        help="Positional geometry for Spin(4) heads (hybrid_rope preserves 0.0 Step-0 drift on pretrained ckpts)",
+    )
+    p.add_argument(
+        "--teleport-every",
+        type=int,
+        default=0,
+        help="Run exact Block-4 QuatGP loss-preserving symmetry teleportation every N steps (0 disables)",
+    )
+    p.add_argument("--teleport-alpha", type=float, default=0.5, help="Symmetry teleportation damping exponent")
+    p.add_argument(
+        "--use-eigen-swa",
+        action="store_true",
+        help="Apply curvature-filtered Eigen-SWA + RMS-65 over the trailing training window before final save",
+    )
+    p.add_argument("--eigen-swa-frac", type=float, default=0.20, help="Trailing step fraction for Eigen-SWA")
+    p.add_argument(
+        "--eigen-swa-gram-every",
+        type=int,
+        default=10,
+        help="Steps between lightweight Muon Kronecker Gram EMA updates inside the Eigen-SWA window",
+    )
+    p.add_argument("--eigen-swa-rms-strength", type=float, default=0.65, help="RMS row-norm restoration strength")
+    p.add_argument(
         "--mtp-depth",
         type=int,
         default=0,
@@ -593,6 +632,21 @@ def main() -> int:
         print(
             f"Attached zero-shock PLE: d_ple={args.ple_dim}, layers={ple_cfg.n_physical_layers}, "
             f"params={sum(p.numel() for p in ple_bank.parameters()):,}"
+        )
+
+    if args.attach_pin4 and not model.cfg.use_pin4_norm:
+        n_pin4 = model.attach_pin4_norms_()
+        print(f"Attached zero-shock fused Pin(4) chiral bridges to {n_pin4} layer RMSNorms (0.0 Step-0 drift)")
+
+    if args.attach_spin4_heads > 0 and model.cfg.n_spin4_heads == 0:
+        n_s4 = model.attach_spin4_heads_(
+            args.attach_spin4_heads,
+            pos_mode=args.spin4_pos_mode,
+            init_alpha=0.0,
+        )
+        print(
+            f"Attached zero-shock Spin(4) rotor heads ({args.attach_spin4_heads}/{model.cfg.n_heads}, "
+            f"mode={args.spin4_pos_mode}) across {n_s4} attention head groups"
         )
 
     backbone_params = sum(
@@ -842,6 +896,23 @@ def main() -> int:
     nonfinite_streak = 0
     total_nonfinite = 0
 
+    swa_start_step = max(1, math.floor(total_steps * (1.0 - max(0.01, min(1.0, args.eigen_swa_frac)))))
+    eigen_swa: EigenSWATracker | None = (
+        EigenSWATracker(
+            start_step=swa_start_step,
+            mode="swa",
+            gram_start_step=swa_start_step,
+            gram_every=args.eigen_swa_gram_every,
+        )
+        if args.use_eigen_swa
+        else None
+    )
+    if eigen_swa is not None:
+        print(
+            f"  Eigen-SWA + RMS-{round(args.eigen_swa_rms_strength * 100)} enabled: "
+            f"window=[{swa_start_step}, {total_steps}], gram_every={args.eigen_swa_gram_every}"
+        )
+
     try:
         for step_i in range(1, total_steps + 1):
             lr_scale = cosine_warmup_scale(step_i - 1, total_steps, args.warmup_steps, min_ratio=0.1)
@@ -916,8 +987,28 @@ def main() -> int:
                 continue
             nonfinite_streak = 0
 
+            if eigen_swa is not None:
+                eigen_swa.update_grams(model, optimizer, step=step_i)
+
             optimizer.step()
             model.update_moe_load_balance_(gamma=args.moe_lb_gamma)
+
+            if (
+                args.teleport_every > 0
+                and step_i % args.teleport_every == 0
+                and step_i < total_steps
+                and (eigen_swa is None or step_i < swa_start_step)
+            ):
+                tp_stats = teleport_quat_gp_(model, optimizer, alpha=args.teleport_alpha)
+                if need_log:
+                    print(
+                        f"  [TELEPORT step={step_i}] hubs={int(tp_stats['n_hubs'])} "
+                        f"experts={int(tp_stats['n_experts'])} mean_abs_log_c={tp_stats['mean_abs_log_c']:.4f}",
+                        flush=True,
+                    )
+
+            if eigen_swa is not None:
+                eigen_swa.update_weights(model, step=step_i)
 
             if jepa_head is not None and jepa_opt is not None:
                 jepa_opt.step()
@@ -968,6 +1059,32 @@ def main() -> int:
 
             if args.hf_push_every > 0 and step_i % args.hf_push_every == 0 and step_i < total_steps:
                 save_and_maybe_push(step_i, new_tokens, last_val_r2)
+
+        if eigen_swa is not None and eigen_swa.weight_count > 0:
+            swa_stats = eigen_swa.apply_(
+                model,
+                optimizer,
+                rms_strength=args.eigen_swa_rms_strength,
+            )
+            val_r2_swa = evaluate_domains(model, eval_data, device=device, n_loops=2)
+            val_r3_swa = evaluate_domains(model, eval_data, device=device, n_loops=3)
+            last_val_r2 = val_r2_swa
+            print(
+                f"  [EIGEN-SWA APPLIED] stats={swa_stats} | "
+                f"R2={val_r2_swa.get('mean')} | R3={val_r3_swa.get('mean')}",
+                flush=True,
+            )
+            with log_path.open("a", encoding="utf-8") as lf:
+                lf.write(
+                    json.dumps(
+                        {
+                            "eigen_swa": swa_stats,
+                            "val_r2_swa": val_r2_swa,
+                            "val_r3_swa": val_r3_swa,
+                        }
+                    )
+                    + "\n"
+                )
 
         save_and_maybe_push(total_steps, new_tokens, last_val_r2)
     finally:

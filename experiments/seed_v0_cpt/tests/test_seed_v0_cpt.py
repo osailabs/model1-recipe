@@ -599,3 +599,414 @@ def test_kv_cache_exact_parity_and_rl_tasks() -> None:
                             assert abs(float(got_e) - expected) < 1e-6
                         else:
                             assert got_e == expected
+
+
+def test_pin4_and_spin4_zero_shock_wakeup_kv_growth_and_safetensors(tmp_path: Path) -> None:
+    """Verify Pin(4) RMSNorm + Hybrid Spin(4) rotor heads: 0.0 drift, Step-1 wakeup, KV-cache & growth."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("safetensors")
+
+    from experiments.seed_v0_cpt.kv_cache import SeedV0KVCache, forward_step_cached
+    from experiments.seed_v0_cpt.model import SeedV0Config, SeedV0Model
+    from experiments.seed_v0_cpt.optim import BatchedMuonAdamW
+
+    torch.manual_seed(31)
+    # d_ring=32 (divisible by 16 for Pin4), n_heads=4, n_kv_heads=2 -> d_head=8 (divisible by 8 for Spin4)
+    cfg = SeedV0Config(
+        vocab_size=128,
+        d_vocab=16,
+        n_vocab_rings=2,
+        n_rings=1,
+        d_ring=32,
+        n_heads=4,
+        n_kv_heads=2,
+        k_hub=1,
+        d_hub=16,
+        n_experts=4,
+        active_k=1,
+        d_exp=32,
+        max_seq_len=32,
+        n_preamble=1,
+        n_core=2,
+        n_coda=1,
+        n_loops=2,
+        max_loop_adapters=3,
+    )
+    model = SeedV0Model(cfg)
+    model.eval()
+    x = torch.randint(0, cfg.vocab_size, (2, 14))
+    y = torch.randint(0, cfg.vocab_size, (2, 14))
+
+    with torch.no_grad():
+        lg_base, _ = model(x, return_logits=True, n_loops=2)
+    assert lg_base is not None
+
+    # 1. Exact 0.0 Step-0 logit drift when attaching Pin(4) chiral bridges
+    n_p4 = model.attach_pin4_norms_()
+    assert n_p4 == 2 * len(model.all_layers())
+    with torch.no_grad():
+        lg_p4, _ = model(x, return_logits=True, n_loops=2)
+    assert lg_p4 is not None
+    assert float((lg_base - lg_p4).abs().max().item()) == 0.0
+
+    # 2. Exact 0.0 Step-0 logit drift when attaching Hybrid Spin(4) rotor heads (2/4 heads)
+    n_s4 = model.attach_spin4_heads_(2, pos_mode="hybrid_rope", init_alpha=0.0)
+    assert n_s4 == len(model.all_layers())
+    with torch.no_grad():
+        lg_s4, _ = model(x, return_logits=True, n_loops=2)
+    assert lg_s4 is not None
+    assert float((lg_base - lg_s4).abs().max().item()) == 0.0
+
+    # 3. Verify optimizer param-group routing & Step-1 / Step-2 wakeup
+    opt = BatchedMuonAdamW(model, lr_muon=2e-3, lr_adamw=2e-3)
+    muon_ids = {id(p) for pg in opt.param_groups if pg["kind"] == "muon_2d" for p in pg["params"]}
+    gate_ids = {id(p) for pg in opt.param_groups if pg["tag"] == "gate" for p in pg["params"]}
+    nodecay_ids = {id(p) for pg in opt.param_groups if pg["tag"] == "nodecay" for p in pg["params"]}
+    ly0 = model.all_layers()[0]
+    assert id(ly0.ln1.pin4_c_ref[0]) in gate_ids
+    assert id(ly0.ln1.pin4_v_rings[0]) in nodecay_ids and id(ly0.ln1.pin4_v_rings[0]) not in muon_ids
+    assert id(ly0.attn.head_groups[0].alpha_rot) in gate_ids
+    assert id(ly0.attn.head_groups[0].w_rot_rings[0].weight) in muon_ids
+
+    model.train()
+    _, loss1 = model(x, targets=y, return_logits=False, n_loops=2)
+    assert loss1 is not None and torch.isfinite(loss1)
+    loss1.backward()
+    assert any(
+        ly.ln1.pin4_c_ref[0].grad is not None and float(ly.ln1.pin4_c_ref[0].grad.abs().max()) > 0.0
+        for ly in model.all_layers()
+    )
+    assert any(
+        ly.attn.head_groups[0].alpha_rot.grad is not None
+        and float(ly.attn.head_groups[0].alpha_rot.grad.abs().max()) > 0.0
+        for ly in model.all_layers()
+    )
+    opt.step()
+    opt.zero_grad(set_to_none=True)
+
+    _, loss2 = model(x, targets=y, return_logits=False, n_loops=2)
+    assert loss2 is not None and torch.isfinite(loss2)
+    loss2.backward()
+    assert any(
+        ly.ln1.pin4_v_rings[0].grad is not None and float(ly.ln1.pin4_v_rings[0].grad.abs().max()) > 0.0
+        for ly in model.all_layers()
+    )
+    assert any(
+        ly.attn.head_groups[0].w_rot_rings[0].weight.grad is not None
+        and float(ly.attn.head_groups[0].w_rot_rings[0].weight.grad.abs().max()) > 0.0
+        for ly in model.all_layers()
+    )
+    opt.step()
+
+    # 4. Strict causality with active Pin(4) + Spin(4)
+    model.eval()
+    with torch.no_grad():
+        lg_act, _ = model(x, return_logits=True, n_loops=2)
+        x_mut = x.clone()
+        x_mut[:, 9:] = (x_mut[:, 9:] + 3) % cfg.vocab_size
+        lg_mut, _ = model(x_mut, return_logits=True, n_loops=2)
+    assert lg_act is not None and lg_mut is not None
+    assert float((lg_act[:, :9] - lg_mut[:, :9]).abs().max().item()) < 1e-5
+
+    # 5. Exact left-padded batched KV-cache parity for BOTH hybrid_rope and spin4_subgroup modes
+    for pos_mode in ("hybrid_rope", "spin4_subgroup"):
+        m_kv = model if pos_mode == "hybrid_rope" else SeedV0Model(
+            SeedV0Config(
+                vocab_size=128,
+                d_vocab=16,
+                n_vocab_rings=2,
+                n_rings=1,
+                d_ring=32,
+                n_heads=4,
+                n_kv_heads=2,
+                k_hub=1,
+                d_hub=16,
+                n_experts=4,
+                active_k=1,
+                d_exp=32,
+                max_seq_len=32,
+                n_preamble=1,
+                n_core=2,
+                n_coda=1,
+                n_loops=2,
+                max_loop_adapters=3,
+                use_pin4_norm=True,
+                n_spin4_heads=2,
+                spin4_pos_mode="spin4_subgroup",
+            )
+        )
+        if pos_mode == "spin4_subgroup":
+            with torch.no_grad():
+                for ly in m_kv.all_layers():
+                    ly.ln1.pin4_c_ref[0].fill_(0.15)
+                    ly.ln2.pin4_c_odd[0].fill_(-0.12)
+                    ly.attn.head_groups[0].alpha_rot.fill_(0.25)
+        m_kv.eval()
+        p0 = [5, 12, 19, 26]
+        p1 = [3, 9, 15, 21, 27, 33, 39]
+        pad_lens = torch.tensor([len(p1) - len(p0), 0], dtype=torch.long)
+        prefill = torch.zeros((2, len(p1)), dtype=torch.long)
+        prefill[0, len(p1) - len(p0) :] = torch.tensor(p0)
+        prefill[1] = torch.tensor(p1)
+        cache = SeedV0KVCache(
+            m_kv, batch_size=2, max_seq_len=24, n_loops=2, device=torch.device("cpu"), dtype=torch.float32
+        )
+        lg_pre = forward_step_cached(m_kv, prefill, cache, pad_lens=pad_lens)
+        with torch.no_grad():
+            r0, _ = m_kv(torch.tensor([p0]), return_logits=True, n_loops=2)
+            r1, _ = m_kv(torch.tensor([p1]), return_logits=True, n_loops=2)
+            assert r0 is not None and r1 is not None
+            assert float((lg_pre[0] - r0[0, -1]).abs().max().item()) < 1e-4
+            assert float((lg_pre[1] - r1[0, -1]).abs().max().item()) < 1e-4
+            step_tok = torch.tensor([[41], [42]], dtype=torch.long)
+            lg_dec = forward_step_cached(m_kv, step_tok, cache)
+            r0n, _ = m_kv(torch.tensor([[*p0, 41]]), return_logits=True, n_loops=2)
+            r1n, _ = m_kv(torch.tensor([[*p1, 42]]), return_logits=True, n_loops=2)
+            assert r0n is not None and r1n is not None
+            assert float((lg_dec[0] - r0n[0, -1]).abs().max().item()) < 1e-4
+            assert float((lg_dec[1] - r1n[0, -1]).abs().max().item()) < 1e-4
+
+    # 6. SafeTensors save/reload exact parity + zero-shock width growth
+    ckpt_dir = tmp_path / "pin4_spin4_ckpt"
+    model.save_safetensors_dir(ckpt_dir, tag="p4s4", stage="test", tokens_seen=50, step=2)
+    reloaded, _ = SeedV0Model.load_safetensors_dir(ckpt_dir)
+    reloaded.eval()
+    assert reloaded.cfg.use_pin4_norm and reloaded.cfg.n_spin4_heads == 2
+    with torch.no_grad():
+        lg_rel, _ = reloaded(x, return_logits=True, n_loops=2)
+    assert lg_rel is not None
+    assert float((lg_act - lg_rel).abs().max().item()) < 1e-6
+
+    assert model.grow_width_(1, optimizer=opt)
+    with torch.no_grad():
+        lg_grown, _ = model(x, return_logits=True, n_loops=2)
+    assert lg_grown is not None
+    assert float((lg_act - lg_grown).abs().max().item()) < 1e-5
+
+
+def test_jepa_active_inference_symmetry_teleportation_and_eigen_swa() -> None:
+    """Verify JEPA active inference, exact FP64 Block-4 QuatGP/SwiGLU teleportation, and Eigen-SWA + RMS-65."""
+    torch = pytest.importorskip("torch")
+
+    from experiments.seed_v0_cpt.geometry import (
+        EigenSWATracker,
+        apply_eigen_swa_adamw,
+        apply_eigen_swa_kron,
+        teleport_quat_gp_,
+        teleport_swiglu_,
+    )
+    from experiments.seed_v0_cpt.jepa import MultiSpanJepaConfig, MultiSpanJepaHead
+    from experiments.seed_v0_cpt.model import SeedV0Config, SeedV0Model
+    from experiments.seed_v0_cpt.optim import BatchedMuonAdamW
+
+    torch.manual_seed(53)
+    cfg = SeedV0Config(
+        vocab_size=64,
+        d_vocab=16,
+        n_vocab_rings=1,
+        n_rings=1,
+        d_ring=32,
+        n_heads=2,
+        n_kv_heads=1,
+        k_hub=1,
+        d_hub=16,
+        n_experts=4,
+        active_k=1,
+        d_exp=16,
+        max_seq_len=24,
+        n_preamble=1,
+        n_core=1,
+        n_coda=1,
+        n_loops=2,
+        max_loop_adapters=2,
+    )
+
+    # 1. Active JEPA-Native Inference (`self_planned_sequence_hidden`, `self_planned_logits`, `guarded_world_score`)
+    m_j = SeedV0Model(cfg)
+    jepa = MultiSpanJepaHead(
+        MultiSpanJepaConfig(
+            d_model=m_j.d_model,
+            d_vocab=m_j.d_vocab,
+            d_jepa=24,
+            d_act=16,
+            block_spans=((1, 3), (3, 6)),
+            block_hidden=32,
+            block_depth=1,
+            predictor_depth=1,
+            predictor_heads=2,
+            actor_hidden=32,
+            actor_depth=1,
+            sigreg_num_proj=16,
+        )
+    )
+    m_j.eval()
+    jepa.eval()
+    x = torch.randint(0, cfg.vocab_size, (2, 12))
+    h_base, _ = m_j.run_trunk(x, n_loops=2)
+    h_a0 = jepa.self_planned_sequence_hidden(m_j, x, n_loops=2, blend_alpha=0.0)
+    assert float((h_base - h_a0).abs().max().item()) == 0.0
+
+    h_plan = jepa.self_planned_sequence_hidden(m_j, x, n_loops=2, blend_alpha=0.25)
+    assert h_plan.shape == h_base.shape and torch.isfinite(h_plan).all()
+    x_m = x.clone()
+    x_m[:, 7:] = (x_m[:, 7:] + 1) % cfg.vocab_size
+    h_plan_m = jepa.self_planned_sequence_hidden(m_j, x_m, n_loops=2, blend_alpha=0.25)
+    assert float((h_plan[:, :7] - h_plan_m[:, :7]).abs().max().item()) < 1e-5
+
+    lg_ref, _ = m_j(x, return_logits=True, n_loops=2)
+    lg_a0, z_goal = jepa.self_planned_logits(m_j, x, n_loops=2, blend_alpha=0.0)
+    assert lg_ref is not None
+    assert float((lg_ref[:, -1] - lg_a0).abs().max().item()) < 1e-5
+    assert z_goal.shape == (2, 24)
+    lg_pl, _ = jepa.self_planned_logits(m_j, x, n_loops=2, blend_alpha=0.25)
+    lg_dg = jepa.direct_goal_logits(m_j, x, z_goal, n_loops=2, blend_alpha=0.35)
+    assert lg_pl.shape == (2, cfg.vocab_size) and torch.isfinite(lg_pl).all()
+    assert lg_dg.shape == (2, cfg.vocab_size) and torch.isfinite(lg_dg).all()
+
+    cands = torch.randint(0, cfg.vocab_size, (3, 12))
+    cands[:, :5] = x[0:1, :5]
+    sc_self = jepa.guarded_world_score(m_j, cands, prompt_len=5, n_loops=2)
+    sc_goal = jepa.guarded_world_score(m_j, cands, prompt_len=5, goal_latent=z_goal[0], n_loops=2)
+    assert sc_self.shape == (3,) and torch.isfinite(sc_self).all()
+    assert sc_goal.shape == (3,) and torch.isfinite(sc_goal).all()
+
+    # 2. Exact FP64 Block-4 QuatGP Symmetry Teleportation + Covariant Momentum Transport
+    m_fp64 = SeedV0Model(cfg).double()
+    opt64 = BatchedMuonAdamW(m_fp64, lr_muon=1e-3, lr_adamw=1e-3)
+    y = torch.randint(0, cfg.vocab_size, (2, 12))
+    m_fp64.train()
+    _, loss_t = m_fp64(x, targets=y, return_logits=True, n_loops=2)
+    assert loss_t is not None
+    loss_t.backward()
+    # Populate Muon momentum buffers (`buf`) before teleporting
+    opt64.step()
+    opt64.zero_grad(set_to_none=True)
+    _, loss_t2 = m_fp64(x, targets=y, return_logits=True, n_loops=2)
+    assert loss_t2 is not None
+    loss_t2.backward()
+
+    m_fp64.eval()
+    with torch.no_grad():
+        lg_pre, _ = m_fp64(x, return_logits=True, n_loops=2)
+    # Snapshot grad & Muon momentum alignment on an active SharedQuatHub before teleportation
+    hub0 = m_fp64.all_layers()[0].moe.shared_hub
+    p_uv0 = hub0.w_uv_chunks[0][0].weight
+    p_o0 = hub0.w_o_chunks[0][0].weight
+    buf_uv_pre = opt64.state[p_uv0]["buf"].clone()
+    buf_o_pre = opt64.state[p_o0]["buf"].clone()
+    w_uv_pre = p_uv0.detach().clone()
+    w_o_pre = p_o0.detach().clone()
+
+    tp_stats = teleport_quat_gp_(m_fp64, opt64, alpha=0.8, max_ratio=2.5)
+    assert tp_stats["n_hubs"] >= len(m_fp64.all_layers())
+    assert tp_stats["n_experts"] > 0 and tp_stats["mean_abs_log_c"] > 1e-4
+    with torch.no_grad():
+        lg_post, _ = m_fp64(x, return_logits=True, n_loops=2)
+    assert lg_pre is not None and lg_post is not None
+    # SeedV0Model's packed kernels accumulate in FP32, so full-model invariance hits ~1e-8 (FP32 eps)
+    assert float((lg_pre - lg_post).abs().max().item()) < 1e-6
+
+    # Verify covariant momentum transport: elementwise product `W * buf` is invariant under `(c, c^{-1})`
+    # (`BatchedMuonAdamW` stores `st["buf"]` in FP32, so invariance holds to FP32 precision ~1e-7)
+    d_hub = hub0.d_hub
+    assert (
+        float(
+            (w_uv_pre[d_hub:] * buf_uv_pre[d_hub:] - p_uv0.detach()[d_hub:] * opt64.state[p_uv0]["buf"][d_hub:])
+            .abs()
+            .max()
+            .item()
+        )
+        < 1e-6
+    )
+    assert float((w_o_pre * buf_o_pre - p_o0.detach() * opt64.state[p_o0]["buf"]).abs().max().item()) < 1e-6
+
+    # Verify pure FP64 machine-precision (< 1e-13) Block-4 QuatGP invariance directly
+    from experiments.seed_v0_cpt.model import _quat_mul
+
+    d_in_q, d_hid_q = 16, 24
+    w_uv_q = torch.nn.Parameter(torch.randn(2 * d_hid_q, d_in_q, dtype=torch.float64))
+    w_o_q = torch.nn.Parameter(torch.randn(d_in_q, d_hid_q, dtype=torch.float64))
+    x_q = torch.randn(4, d_in_q, dtype=torch.float64)
+
+    def _run_quat_fp64(uv_p: torch.Tensor, o_p: torch.Tensor) -> torch.Tensor:
+        u, v = torch.nn.functional.linear(x_q, uv_p).chunk(2, dim=-1)
+        h = 0.5 * _quat_mul(
+            torch.nn.functional.silu(u).view(4, -1, 4), v.view(4, -1, 4)
+        ).reshape(4, d_hid_q)
+        return torch.nn.functional.linear(h, o_p)
+
+    yq_pre = _run_quat_fp64(w_uv_q, w_o_q)
+    yq_pre.pow(2).mean().backward()
+    mag_q = teleport_swiglu_(w_uv_q, w_o_q, alpha=0.8, block_size=4, up_is_packed_uv=True)
+    assert mag_q > 1e-4
+    yq_post = _run_quat_fp64(w_uv_q, w_o_q).detach()
+    assert float((yq_pre.detach() - yq_post).abs().max().item()) < 1e-13
+
+    # Generic SwiGLU teleportation exact FP64 invariance (both unpacked and packed uv)
+    for packed in (False, True):
+        d_in, d_hid = 16, 24
+        w_gate = torch.randn(d_hid, d_in, dtype=torch.float64)
+        w_up = torch.nn.Parameter(torch.randn((2 * d_hid if packed else d_hid), d_in, dtype=torch.float64))
+        w_dn = torch.nn.Parameter(torch.randn(d_in, d_hid, dtype=torch.float64))
+        xin = torch.randn(4, d_in, dtype=torch.float64)
+
+        def _run_swiglu(
+            x_cur: torch.Tensor,
+            gate_w: torch.Tensor,
+            up_p: torch.Tensor,
+            dn_p: torch.Tensor,
+            is_packed: bool,
+        ) -> torch.Tensor:
+            if is_packed:
+                u, v = torch.nn.functional.linear(x_cur, up_p).chunk(2, dim=-1)
+            else:
+                u = torch.nn.functional.linear(x_cur, gate_w)
+                v = torch.nn.functional.linear(x_cur, up_p)
+            return torch.nn.functional.linear(torch.nn.functional.silu(u) * v, dn_p)
+
+        y_before = _run_swiglu(xin, w_gate, w_up, w_dn, packed)
+        y_before.pow(2).mean().backward()
+        mag = teleport_swiglu_(w_up, w_dn, alpha=0.8, up_is_packed_uv=packed)
+        assert mag > 1e-4
+        y_after = _run_swiglu(xin, w_gate, w_up, w_dn, packed).detach()
+        assert float((y_before.detach() - y_after).abs().max().item()) < 1e-13
+
+    # 3. Curvature-Filtered Eigen-SWA + RMS-65 + Kronecker Muon Gram EMAs
+    # Curvature ordering check: high-curvature coord retains more of theta_final than low-curvature coord
+    t_swa = torch.zeros(2, 4)
+    t_fin = torch.ones(2, 4)
+    v_curv = torch.tensor([[1e-6, 1e-5, 1e2, 1e4], [1e-6, 1e-5, 1e2, 1e4]])
+    w_eswa, _ = apply_eigen_swa_adamw(t_fin, t_swa, v_curv, lam_min=0.10, lam_max=0.70, rms_strength=0.0)
+    assert float(w_eswa[0, 3]) > float(w_eswa[0, 0]) + 0.3
+
+    # RMS restoration check (strength=1.0 recovers target row RMS exactly)
+    tgt_rms = torch.full((2, 1), 2.0)
+    w_rms, _ = apply_eigen_swa_adamw(t_fin, t_swa, v_curv, target_rms=tgt_rms, rms_strength=1.0)
+    got_rms = w_rms.pow(2).mean(dim=-1, keepdim=True).sqrt()
+    assert float((got_rms - tgt_rms).abs().max().item()) < 1e-5
+
+    # Kronecker Eigen-SWA check on a 2D matrix
+    g_mat = torch.randn(6, 8)
+    w_kron, _ = apply_eigen_swa_kron(
+        torch.randn(6, 8), torch.randn(6, 8), g_mat @ g_mat.T, g_mat.T @ g_mat, rms_strength=0.65
+    )
+    assert w_kron.shape == (6, 8) and torch.isfinite(w_kron).all()
+
+    # End-to-end EigenSWATracker integration with BatchedMuonAdamW
+    m_swa = SeedV0Model(cfg)
+    opt_swa = BatchedMuonAdamW(m_swa, lr_muon=1e-3, lr_adamw=1e-3)
+    tracker = EigenSWATracker(start_step=2, mode="swa", gram_start_step=2, gram_every=1)
+    m_swa.train()
+    for step_i in range(1, 5):
+        opt_swa.zero_grad(set_to_none=True)
+        _, ls = m_swa(x, targets=y, return_logits=False, n_loops=2)
+        assert ls is not None
+        ls.backward()
+        tracker.update_grams(m_swa, opt_swa, step=step_i)
+        opt_swa.step()
+        tracker.update_weights(m_swa, step=step_i)
+    assert tracker.weight_count == 3 and tracker.gram_count == 3
+    swa_stats = tracker.apply_(m_swa, opt_swa, rms_strength=0.65)
+    assert swa_stats["n_adamw"] > 0 and swa_stats["n_muon_kron"] > 0
+    assert all(torch.isfinite(p).all() for p in m_swa.parameters())
+

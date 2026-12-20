@@ -81,6 +81,8 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
             "pre_add_alphas",
             "attn_scales",
             "moe_scales",
+            "pin4_c_ref",
+            "pin4_c_odd",
         )
 
         for nm, p in model.named_parameters():
@@ -90,7 +92,12 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
                 nm.startswith("engram_banks.") or nm.startswith("ple_bank.")
             ) and nm.endswith(".table.weight"):
                 adam_engram.append(p)
-            elif "router_beta" in nm or "v_res_logit" in nm:
+            elif (
+                "router_beta" in nm
+                or "v_res_logit" in nm
+                or "pin4_v_rings" in nm
+                or "pin4_w_rings" in nm
+            ):
                 adam_nodecay.append(p)
             elif any(tok in nm for tok in gate_tokens):
                 adam_gates.append(p)

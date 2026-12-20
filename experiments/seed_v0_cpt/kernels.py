@@ -28,6 +28,8 @@ from model1.kernels.triton import fp8_linear_torch_ref as fp8_linear_ref
 from model1.kernels.triton import fp8_linear_triton as fp8_linear
 from model1.kernels.triton import moe_scatter_scale_add_torch_ref as moe_scatter_scale_add_ref
 from model1.kernels.triton import moe_scatter_scale_add_triton as moe_scatter_scale_add
+from model1.kernels.triton import pin4_ring_rmsnorm_torch_ref as pin4_ring_rmsnorm_ref
+from model1.kernels.triton import pin4_ring_rmsnorm_triton as pin4_ring_rmsnorm
 from model1.kernels.triton import polar_express_torch_ref as polar_express_ref
 from model1.kernels.triton import polar_express_triton as polar_express
 from model1.kernels.triton import quat_swiglu_packed_torch_ref as quat_swiglu_packed_ref
@@ -64,6 +66,8 @@ __all__ = [
     "grouped_expert_mm",
     "moe_scatter_scale_add",
     "moe_scatter_scale_add_ref",
+    "pin4_ring_rmsnorm",
+    "pin4_ring_rmsnorm_ref",
     "polar_express",
     "polar_express_ref",
     "quat_swiglu_packed",
