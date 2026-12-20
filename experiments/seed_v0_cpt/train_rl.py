@@ -53,6 +53,7 @@ from experiments.seed_v0_cpt.rl_tasks import (
 )
 from experiments.seed_v0_cpt.tokenizer import Model1Tokenizer64K
 from model1.rl.algos import (
+    DifficultyRPTracker,
     GRPOHyperparams,
     compute_group_advantages_np,
     dapo_policy_loss_torch,
@@ -261,6 +262,39 @@ def _print_eval_summary(label: str, metrics: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
+def configure_rl_trainable_scope(model: SeedV0Model, scope: str = "core_gates") -> dict[str, int]:
+    """Freeze static lookup tables during RLVR (`core_gates` focuses 100% on Core + Gates).
+
+    Scopes:
+      - `core_gates`: freezes static `engram_banks.*.table.weight` and raw 64k `tok_emb_rings` /
+        `lm_head_rings`; trains Looped Core, Attention, QuatGP MoE, Loop Adapters, Engram Site
+        Gates, and `128<->256` vocab bridges.
+      - `all_no_engram_tables`: trains everything except static `engram_banks.*.table.weight`.
+      - `all`: trains all parameters (used for Round 0 Cold-Start SFT so special tokens adapt).
+    """
+    n_train = 0
+    n_frozen = 0
+    for nm, p in model.named_parameters():
+        is_engram_table = (
+            nm.startswith("engram_banks.") or nm.startswith("ple_bank.")
+        ) and nm.endswith(".table.weight")
+        is_raw_vocab = nm.startswith("tok_emb_rings.") or nm.startswith("lm_head_rings.")
+        if scope == "core_gates":
+            req = not (is_engram_table or is_raw_vocab)
+        elif scope == "all_no_engram_tables":
+            req = not is_engram_table
+        elif scope == "all":
+            req = True
+        else:
+            raise ValueError(f"Unknown rl_scope={scope!r}")
+        p.requires_grad_(req)
+        if req:
+            n_train += p.numel()
+        else:
+            n_frozen += p.numel()
+    return {"trainable_params": n_train, "frozen_params": n_frozen}
+
+
 def _build_rl_optimizer(
     model: SeedV0Model,
     *,
@@ -450,7 +484,7 @@ def _sample_prompt_batch(
     pools: dict[str, list[RLTask]],
     pool_weights: list[tuple[str, float]],
     num_prompts: int,
-) -> list[RLTask]:
+) -> tuple[list[RLTask], list[str]]:
     active = [(n, w, pools[n]) for n, w in pool_weights if pools.get(n)]
     w_tot = sum(w for _, w, _ in active)
     cdf: list[float] = []
@@ -458,15 +492,17 @@ def _sample_prompt_batch(
     for _, w, _ in active:
         acc += w / w_tot
         cdf.append(acc)
-    out: list[RLTask] = []
+    out_tasks: list[RLTask] = []
+    out_names: list[str] = []
     for _ in range(num_prompts):
         u = rng.random()
         pi = 0
         while pi < len(cdf) - 1 and u > cdf[pi]:
             pi += 1
-        bucket = active[pi][2]
-        out.append(bucket[rng.randrange(len(bucket))])
-    return out
+        name, _, bucket = active[pi]
+        out_tasks.append(bucket[rng.randrange(len(bucket))])
+        out_names.append(name)
+    return out_tasks, out_names
 
 
 def run_grpo_round(
@@ -488,13 +524,19 @@ def run_grpo_round(
     lr_adam: float = 3.0e-5,
     kl_coef: float = 0.02,
     rft_coef: float = 0.12,
+    rl_scope: str = "core_gates",
+    use_rp_weighting: bool = True,
+    rp_gamma: float = 2.0,
+    rp_decay: float = 0.95,
     seed: int = 123,
 ) -> dict[str, Any]:
-    """Run one online targeted RLVR round with Batched KV-Cache + Dr. GRPO + DAPO Clip-Higher."""
+    """Run one online targeted RLVR round with Batched KV-Cache + Difficulty-RP Dr. GRPO + DAPO."""
     rng = random.Random(seed)
     dev = next(model.parameters()).device
     stop_ids = (int(tok.special_tokens["<|im_end|>"]), int(tok.eod_id))
     pad_id = int(tok.pad_id)
+
+    scope_info = configure_rl_trainable_scope(model, rl_scope)
 
     # Frozen reference policy for Schulman k3 KL penalty (~90 MB in BF16)
     ref_model = copy.deepcopy(model).to(dev).eval()
@@ -511,15 +553,61 @@ def run_grpo_round(
         adv_clip=4.0,
     )
 
+    active_pool_names = [n for n, _ in pool_weights if pools.get(n)]
+    base_weight_map = {n: w for n, w in pool_weights if pools.get(n)}
+    rp_tracker = DifficultyRPTracker(
+        active_pool_names,
+        gamma=rp_gamma,
+        decay=rp_decay,
+        competency_focus=True,
+        min_diff_weight=0.05,
+    )
+
+    # Warm-probe empirical pass rates p_i on 16 tasks per active pool so Step 1 has real d_i^gamma
+    if use_rp_weighting and active_pool_names:
+        probe_tasks: list[RLTask] = []
+        probe_names: list[str] = []
+        for pname in active_pool_names:
+            bucket = pools[pname]
+            for _ in range(min(16, len(bucket))):
+                probe_tasks.append(bucket[rng.randrange(len(bucket))])
+                probe_names.append(pname)
+        probe_prompts = [encode_prompt_tokens(tok, t.prompt) for t in probe_tasks]
+        p_gen = generate_batched_kv(
+            model,
+            probe_prompts,
+            max_new_tokens=max_new_tokens,
+            temperature=0.0,
+            stop_token_ids=stop_ids,
+            n_loops=n_loops,
+        )
+        p_texts = [decode_generated_response(tok, r) for r in p_gen.response_ids]
+        p_res = _score_batch_parallel(verifier, probe_tasks, p_gen.response_ids, p_texts)
+        by_pool_att: dict[str, int] = {n: 0 for n in active_pool_names}
+        by_pool_suc: dict[str, int] = {n: 0 for n in active_pool_names}
+        for pn, res in zip(probe_names, p_res, strict=True):
+            by_pool_att[pn] += 1
+            if res.passed:
+                by_pool_suc[pn] += 1
+        for pn in active_pool_names:
+            rp_tracker.update_eval(pn, by_pool_att[pn], by_pool_suc[pn])
+
     opt = _build_rl_optimizer(model, lr_muon=lr_muon, lr_adam=lr_adam, weight_decay=0.01)
     base_lrs = [float(pg["lr"]) for pg in opt.param_groups]
 
     print(
         f"\n>>> Starting {round_name} ({steps} steps, P={prompts_per_step} x G={group_size} = "
-        f"{prompts_per_step * group_size} rollouts/step, R={n_loops}, max_new={max_new_tokens}, "
-        f"kl={kl_coef}, rft={rft_coef})",
+        f"{prompts_per_step * group_size} rollouts/step, R={n_loops}, scope={rl_scope} "
+        f"({scope_info['trainable_params'] / 1e6:.2f}M train), rp_weight={use_rp_weighting} "
+        f"(gamma={rp_gamma}, decay={rp_decay}), kl={kl_coef}, rft={rft_coef})",
         flush=True,
     )
+    if use_rp_weighting:
+        snap0 = {
+            k: f"p={v['p']:.2f}/w={v['diff_w']:.2f}/prob={v['sample_prob']:.2f}"
+            for k, v in rp_tracker.snapshot(base_weights=base_weight_map).items()
+        }
+        print(f"  [RP Init] {snap0}", flush=True)
 
     t0 = time.perf_counter()
     hist_reward: list[float] = []
@@ -540,8 +628,13 @@ def run_grpo_round(
             lr_sc = 0.25 + 0.75 * 0.5 * (1.0 + math.cos(math.pi * prog))
         _set_lr_scale(opt, base_lrs, lr_sc)
 
-        # 1. Sample prompts & generate G rollouts per prompt via fast batched KV-cache
-        tasks = _sample_prompt_batch(rng, pools, pool_weights, prompts_per_step)
+        # 1. Sample prompts (Difficulty-RP dynamic probabilities when enabled) & generate G rollouts
+        if use_rp_weighting:
+            dyn_probs = rp_tracker.domain_sampling_probs(base_weights=base_weight_map)
+            cur_weights = [(n, dyn_probs[n]) for n in active_pool_names]
+        else:
+            cur_weights = pool_weights
+        tasks, task_pool_names = _sample_prompt_batch(rng, pools, cur_weights, prompts_per_step)
         prompt_ids_base = [encode_prompt_tokens(tok, t.prompt) for t in tasks]
 
         flat_tasks: list[RLTask] = []
@@ -572,12 +665,27 @@ def run_grpo_round(
         )
         passed_np = np.array([1.0 if r.passed else 0.0 for r in results], dtype=np.float32)
 
+        # Compute unbiased Dr. GRPO advantages, then apply post-normalization Difficulty-RP scaling
         adv_np, active_groups = compute_group_advantages_np(
             rewards_np,
             algo=hp.algo,
             adv_clip=hp.adv_clip,
             min_reward_span=hp.min_reward_span,
         )
+        if use_rp_weighting:
+            adv_np = rp_tracker.weight_advantages_np(adv_np, task_pool_names)
+            # Update online empirical difficulty p_i and cumulative RP headroom per pool
+            pool_att: dict[str, int] = {}
+            pool_suc: dict[str, int] = {}
+            for gi, pname in enumerate(task_pool_names):
+                g_res = results[gi * group_size : (gi + 1) * group_size]
+                pool_att[pname] = pool_att.get(pname, 0) + len(g_res)
+                pool_suc[pname] = pool_suc.get(pname, 0) + sum(1 for r in g_res if r.passed)
+                best_r = max(r.reward for r in g_res)
+                if best_r > 0.0:
+                    rp_tracker.record_rp(pname, best_r)
+            for pname, n_a in pool_att.items():
+                rp_tracker.update_ema(pname, n_a, pool_suc[pname], window_cap=240)
         active_frac = float(active_groups.mean())
         mean_r = float(rewards_np.mean())
         pass_rate = float(passed_np.mean())
@@ -725,7 +833,15 @@ def run_grpo_round(
                 f"len={mean_len:.0f} | {total_gen_tokens / max(1e-3, dt):.0f} gen tok/s | {dt / 60:.1f}m",
                 flush=True,
             )
+            if use_rp_weighting and (step % 20 == 0 or step == steps):
+                snap = {
+                    k: f"p={v['p']:.2f}/w={v['diff_w']:.2f}/rp={v['total_rp']:.1f}"
+                    for k, v in rp_tracker.snapshot(base_weights=base_weight_map).items()
+                }
+                print(f"    [RP step {step:3d}] {snap}", flush=True)
 
+    # Restore full requires_grad cleanly for downstream saving/rounds
+    configure_rl_trainable_scope(model, "all")
     del ref_model
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -734,6 +850,9 @@ def run_grpo_round(
         "round": round_name,
         "steps": steps,
         "n_loops": n_loops,
+        "rl_scope": rl_scope,
+        "use_rp_weighting": use_rp_weighting,
+        "rp_snapshot": rp_tracker.snapshot(base_weights=base_weight_map) if use_rp_weighting else {},
         "total_rollouts": total_rollouts,
         "total_gen_tokens": total_gen_tokens,
         "skipped_steps": skipped_steps,
@@ -792,13 +911,22 @@ def parse_args() -> argparse.Namespace:
         "--round",
         type=str,
         default="all",
-        choices=["eval_only", "r0_sft", "r1_math", "r2_multi", "r3_deep", "all"],
+        choices=["eval_only", "r0_sft", "r1_math", "r2_multi", "r3_deep", "rl_only", "all"],
     )
     p.add_argument("--seed-tag", type=str, default="seed-v0-base")
     p.add_argument("--hf-repo", type=str, default=DEFAULT_PRIVATE_CKPT_REPO)
     p.add_argument("--out-dir", type=str, default="/content/osai_rl")
     p.add_argument("--push-hf", action="store_true")
     p.add_argument("--no-hf-datasets", action="store_true")
+    p.add_argument(
+        "--rl-scope",
+        type=str,
+        default="core_gates",
+        choices=["core_gates", "all_no_engram_tables", "all"],
+    )
+    p.add_argument("--no-rp-weighting", action="store_true")
+    p.add_argument("--rp-gamma", type=float, default=2.0)
+    p.add_argument("--rp-decay", type=float, default=0.95)
 
     # Round budgets
     p.add_argument("--sft-steps", type=int, default=1800)
@@ -889,8 +1017,8 @@ def main() -> None:
             push_hf=args.push_hf,
         )
 
-    # Round 1: Targeted Math & Logic RLVR (Correctness-Gated Dr. GRPO + DAPO Clip-Higher + k3 KL)
-    if args.round in ("r1_math", "all"):
+    # Round 1: Targeted Math & Logic RLVR (Difficulty-RP + Correctness-Gated Dr. GRPO + DAPO)
+    if args.round in ("r1_math", "rl_only", "all"):
         math_weights = [
             ("math_prog_easy", 0.30),
             ("math_prog_hard", 0.25),
@@ -913,6 +1041,10 @@ def main() -> None:
             lr_adam=4.0e-5,
             kl_coef=0.015,
             rft_coef=0.15,
+            rl_scope=args.rl_scope,
+            use_rp_weighting=not args.no_rp_weighting,
+            rp_gamma=args.rp_gamma,
+            rp_decay=args.rp_decay,
             seed=args.seed + 101,
         )
         r1_eval = evaluate_suite(model, tok, eval_suite, n_loops=2, max_new_tokens=args.max_new_tokens)
@@ -926,14 +1058,14 @@ def main() -> None:
             stage="rlvr_r1_math",
             step=args.r1_steps,
             tokens_seen=base_tokens,
-            notes=f"Targeted Math RLVR | overall={r1_eval['overall_pass1_pct']}% math={r1_eval.get('math_pass1_pct')}%",
+            notes=f"Targeted Math RLVR (RP+CoreGates) | overall={r1_eval['overall_pass1_pct']}% math={r1_eval.get('math_pass1_pct')}%",
             extra=history["rounds"]["r1_math"],
             repo_id=args.hf_repo,
             push_hf=args.push_hf,
         )
 
     # Round 2: Multi-Domain Targeted RLVR (Math + Sandboxed Code + Science + Logic)
-    if args.round in ("r2_multi", "all"):
+    if args.round in ("r2_multi", "rl_only", "all"):
         multi_weights = [
             ("math_prog_easy", 0.10),
             ("math_prog_hard", 0.12),
@@ -960,6 +1092,10 @@ def main() -> None:
             lr_adam=3.0e-5,
             kl_coef=0.02,
             rft_coef=0.12,
+            rl_scope=args.rl_scope,
+            use_rp_weighting=not args.no_rp_weighting,
+            rp_gamma=args.rp_gamma,
+            rp_decay=args.rp_decay,
             seed=args.seed + 202,
         )
         r2_eval = evaluate_suite(model, tok, eval_suite, n_loops=2, max_new_tokens=args.max_new_tokens)
@@ -974,7 +1110,7 @@ def main() -> None:
             step=args.r2_steps,
             tokens_seen=base_tokens,
             notes=(
-                f"Multi-Domain RLVR | overall={r2_eval['overall_pass1_pct']}% "
+                f"Multi-Domain RLVR (RP+CoreGates) | overall={r2_eval['overall_pass1_pct']}% "
                 f"math={r2_eval.get('math_pass1_pct')}% code={r2_eval.get('code_pass1_pct')}% "
                 f"sci={r2_eval.get('science_pass1_pct')}% logic={r2_eval.get('logic_pass1_pct')}%"
             ),
@@ -984,7 +1120,7 @@ def main() -> None:
         )
 
     # Round 3: Hard-Frontier + Recursive Looped Core Depth (R=3) RLVR + Test-Time Scaling Eval
-    if args.round in ("r3_deep", "all"):
+    if args.round in ("r3_deep", "rl_only", "all"):
         hard_weights = [
             ("math_prog_hard", 0.15),
             ("gsm8k_train", 0.25),
@@ -1015,6 +1151,10 @@ def main() -> None:
             lr_adam=2.0e-5,
             kl_coef=0.03,
             rft_coef=0.10,
+            rl_scope=args.rl_scope,
+            use_rp_weighting=not args.no_rp_weighting,
+            rp_gamma=args.rp_gamma,
+            rp_decay=args.rp_decay,
             seed=args.seed + 303,
         )
         r3_eval_r2 = evaluate_suite(

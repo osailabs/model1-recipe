@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from model1.rl.algos import (
+    DifficultyRPTracker,
     compute_group_advantages_np,
     kl_penalty_k3_np,
 )
@@ -145,3 +146,38 @@ def test_dr_grpo_advantages_dynamic_filter_and_k3_kl() -> None:
     kl = kl_penalty_k3_np(lp, lp_ref)
     assert np.all(kl >= -1e-7)
     assert abs(float(kl[2])) < 1e-6
+
+
+def test_difficulty_rp_reward_weighting() -> None:
+    """Verify empirical difficulty `(1-p)^gamma`, cumulative RP decay `0.95^(k-1)`, & sampling."""
+    tr = DifficultyRPTracker(
+        ["easy_arith", "frontier_gsm8k", "hard_math"],
+        gamma=2.0,
+        decay=0.95,
+        competency_focus=True,
+        min_diff_weight=0.0,
+    )
+    tr.update_eval("easy_arith", 100, 90)  # p=0.90 -> d=0.10 -> w=0.01
+    tr.update_eval("frontier_gsm8k", 100, 25)  # p=0.25 -> d=0.75 -> w=0.5625
+    tr.update_eval("hard_math", 100, 0)  # p=0.00 -> d=1.00 -> w=1.00
+
+    assert abs(tr.difficulty_weight("easy_arith") - 0.01) < 1e-6
+    assert abs(tr.difficulty_weight("frontier_gsm8k") - 0.5625) < 1e-6
+    assert abs(tr.difficulty_weight("hard_math") - 1.0) < 1e-6
+
+    # Post-normalization advantage weighting preserves relative ratio (56.25x higher on frontier vs easy)
+    adv = np.array([[1.0, -1.0], [1.0, -1.0]], dtype=np.float32)
+    w_adv = tr.weight_advantages_np(adv, ["easy_arith", "frontier_gsm8k"])
+    assert abs(float(w_adv[0, 0]) - 0.01) < 1e-6
+    assert abs(float(w_adv[1, 0]) - 0.5625) < 1e-6
+
+    # Cumulative RP strictly bounded by 1 / (1 - decay) = 20.0
+    for _ in range(300):
+        tr.record_rp("hard_math", 1.0)
+    assert 19.9 < tr.total_rp("hard_math") <= 20.0 + 1e-6
+
+    # Dynamic sampling shifts mass to high-headroom learnable frontier vs saturated/mastered domains
+    probs = tr.domain_sampling_probs()
+    assert abs(sum(probs.values()) - 1.0) < 1e-6
+    assert probs["frontier_gsm8k"] > probs["easy_arith"]
+    assert probs["frontier_gsm8k"] > probs["hard_math"]
