@@ -22,8 +22,12 @@ from model1.kernels.triton import cut_linear_ce_triton as cut_linear_ce
 from model1.kernels.triton import engram_dot_gate_torch_ref as engram_dot_gate_ref
 from model1.kernels.triton import engram_dot_gate_triton as engram_dot_gate
 from model1.kernels.triton import engram_hash_triton as engram_hash
+from model1.kernels.triton import fp8_linear_torch_ref as fp8_linear_ref
+from model1.kernels.triton import fp8_linear_triton as fp8_linear
 from model1.kernels.triton import moe_scatter_scale_add_torch_ref as moe_scatter_scale_add_ref
 from model1.kernels.triton import moe_scatter_scale_add_triton as moe_scatter_scale_add
+from model1.kernels.triton import polar_express_torch_ref as polar_express_ref
+from model1.kernels.triton import polar_express_triton as polar_express
 from model1.kernels.triton import quat_swiglu_packed_torch_ref as quat_swiglu_packed_ref
 from model1.kernels.triton import quat_swiglu_packed_triton as quat_swiglu_packed
 from model1.kernels.triton import ring_rmsnorm_torch_ref as ring_rmsnorm_ref
@@ -36,6 +40,8 @@ from model1.kernels.triton import sigreg_char_fn_torch_ref as sigreg_char_fn_ref
 from model1.kernels.triton import sigreg_char_fn_triton as sigreg_char_fn
 from model1.kernels.triton import swiglu_packed_torch_ref as swiglu_packed_ref
 from model1.kernels.triton import swiglu_packed_triton as swiglu_packed
+from model1.kernels.triton import symm_xxt_torch_ref as symm_xxt_ref
+from model1.kernels.triton import symm_xxt_triton as symm_xxt
 
 __all__ = [
     "HAS_TRITON",
@@ -50,9 +56,13 @@ __all__ = [
     "engram_dot_gate_ref",
     "engram_hash",
     "fast_sdpa",
+    "fp8_linear",
+    "fp8_linear_ref",
     "grouped_expert_mm",
     "moe_scatter_scale_add",
     "moe_scatter_scale_add_ref",
+    "polar_express",
+    "polar_express_ref",
     "quat_swiglu_packed",
     "quat_swiglu_packed_ref",
     "ring_rmsnorm",
@@ -65,6 +75,8 @@ __all__ = [
     "sigreg_char_fn_ref",
     "swiglu_packed",
     "swiglu_packed_ref",
+    "symm_xxt",
+    "symm_xxt_ref",
 ]
 
 

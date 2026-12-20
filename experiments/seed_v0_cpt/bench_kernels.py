@@ -19,12 +19,15 @@ import torch
 from model1.kernels.parity import assert_parity
 from model1.kernels.reference import (
     block_attn_res_ref,
+    fp8_linear_ref,
     grouped_gemm_ref,
     interleaved_rope_ref,
     linear_cross_entropy_ref,
+    polar_express_ref,
     quat_swiglu_ref,
     ring_rms_norm_ref,
     sigreg_char_fn_ref,
+    symm_xxt_ref,
 )
 from model1.kernels.triton import (
     HAS_TRITON,
@@ -36,10 +39,14 @@ from model1.kernels.triton import (
     cut_linear_ce_triton,
     engram_dot_gate_torch_ref,
     engram_dot_gate_triton,
+    fp8_linear_torch_ref,
+    fp8_linear_triton,
     grouped_gemm_torch_ref,
     grouped_gemm_triton,
     moe_scatter_scale_add_torch_ref,
     moe_scatter_scale_add_triton,
+    polar_express_torch_ref,
+    polar_express_triton,
     quat_swiglu_packed_torch_ref,
     quat_swiglu_packed_triton,
     ring_rmsnorm_torch_ref,
@@ -52,6 +59,8 @@ from model1.kernels.triton import (
     sigreg_char_fn_triton,
     swiglu_packed_torch_ref,
     swiglu_packed_triton,
+    symm_xxt_torch_ref,
+    symm_xxt_triton,
 )
 
 
@@ -298,7 +307,43 @@ def verify_all_kernel_parity(device: torch.device) -> None:
         rtol=5e-2,
         label="gg_np",
     )
-    print(f"Parity PASSED for all 10 Blackwell Triton kernel families (FP8 CCE grad cos={cos_dx:.5f}/{cos_dw:.5f}).")
+
+    # 10. Rowwise FP8 Linear (`torch._scaled_mm`, Fwd + dX + dW cosine > 0.995 + NumPy FP64)
+    flx = (torch.randn(512, 256, device=device, dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+    flw = (torch.randn(512, 256, device=device, dtype=torch.bfloat16) * 0.2).requires_grad_(True)
+    flgo = torch.randn(512, 512, device=device, dtype=torch.bfloat16) * 0.5
+    flx_r, flw_r = flx.detach().clone().requires_grad_(True), flw.detach().clone().requires_grad_(True)
+    fly_t = fp8_linear_triton(flx, flw)
+    fly_t.backward(flgo)
+    fly_r = fp8_linear_torch_ref(flx_r, flw_r)
+    fly_r.backward(flgo)
+    cos_fly = float(torch.nn.functional.cosine_similarity(fly_t.float().flatten(), fly_r.float().flatten(), dim=0).item())
+    cos_flx = float(torch.nn.functional.cosine_similarity(flx.grad.float().flatten(), flx_r.grad.float().flatten(), dim=0).item())
+    cos_flw = float(torch.nn.functional.cosine_similarity(flw.grad.float().flatten(), flw_r.grad.float().flatten(), dim=0).item())
+    assert min(cos_fly, cos_flx, cos_flw) > 0.995, f"FP8 Linear cos too low: y={cos_fly}, dx={cos_flx}, dw={cos_flw}"
+    fly_np = fp8_linear_ref(flx.detach().float().cpu().numpy(), flw.detach().float().cpu().numpy())
+    cos_flnp = float(torch.nn.functional.cosine_similarity(fly_t.detach().float().flatten(), torch.from_numpy(fly_np).to(device).float().flatten(), dim=0).item())
+    assert cos_flnp > 0.995
+
+    # 11. Symmetric Gram XX^T & Polar Express Muon orthogonalization
+    mx = torch.randn(8, 256, 512, device=device, dtype=torch.bfloat16) * 0.1
+    gram_t = symm_xxt_triton(mx)
+    gram_r = symm_xxt_torch_ref(mx)
+    assert_parity(gram_t.float(), gram_r.float(), atol=5e-2, rtol=5e-2, label="symm_xxt_bf16")
+    assert_parity(gram_t.float(), symm_xxt_ref(mx.float().cpu().numpy()), atol=5e-2, rtol=5e-2, label="symm_xxt_np")
+    pe_t = polar_express_triton(mx, n_steps=5)
+    pe_r = polar_express_torch_ref(mx, n_steps=5)
+    cos_pe = float(torch.nn.functional.cosine_similarity(pe_t.float().flatten(), pe_r.float().flatten(), dim=0).item())
+    assert cos_pe > 0.999, f"Polar Express parity cos too low: {cos_pe}"
+    pe_np = polar_express_ref(mx.float().cpu().numpy(), n_steps=5)
+    cos_penp = float(torch.nn.functional.cosine_similarity(pe_t.float().flatten(), torch.from_numpy(pe_np).to(device).float().flatten(), dim=0).item())
+    assert cos_penp > 0.995
+
+    print(
+        f"Parity PASSED for all 13 Blackwell Triton kernel families "
+        f"(FP8 CCE cos={cos_dx:.5f}/{cos_dw:.5f}, FP8 Linear cos={cos_fly:.5f}/{cos_flx:.5f}/{cos_flw:.5f}, "
+        f"PolarExpress cos={cos_pe:.5f})."
+    )
 
 
 def benchmark_all(

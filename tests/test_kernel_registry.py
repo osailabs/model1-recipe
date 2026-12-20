@@ -14,14 +14,17 @@ from model1.kernels import (
     causal_sdpa_ref,
     check_parity,
     dispatch_kernel,
+    fp8_linear_ref,
     grouped_gemm_ref,
     interleaved_rope_ref,
     linear_cross_entropy_ref,
+    polar_express_ref,
     quat_swiglu_ref,
     ring_rms_norm_ref,
     rms_norm_ref,
     sigreg_char_fn_ref,
     swiglu_ref,
+    symm_xxt_ref,
 )
 
 
@@ -184,6 +187,20 @@ def test_frontier_reference_ops_and_lazy_triton_import() -> None:
     assert_parity(gy[:3], gx[:3] @ gw[0], atol=1e-5, rtol=1e-5, label="gg_e0")
     assert_parity(gy[3:7], gx[3:7] @ gw[2], atol=1e-5, rtol=1e-5, label="gg_e2")
     assert_parity(gy[7:10], gx[7:10] @ gw[3], atol=1e-5, rtol=1e-5, label="gg_e3")
+
+    # FP8 Linear ref, Symmetric Gram XX^T ref, and Polar Express orthogonality ref
+    lx = rng.normal(size=(8, 16)).astype(np.float32)
+    lw = rng.normal(size=(12, 16)).astype(np.float32)
+    assert_parity(fp8_linear_ref(lx, lw), lx @ lw.T, atol=1e-5, rtol=1e-5, label="fp8_linear_ref")
+
+    sx = rng.normal(size=(3, 16, 24)).astype(np.float32)
+    sgram = symm_xxt_ref(sx)
+    assert_parity(sgram, np.swapaxes(sgram, 1, 2), atol=1e-6, rtol=1e-6, label="symm_xxt_symmetry")
+    assert_parity(sgram[0], sx[0] @ sx[0].T, atol=1e-5, rtol=1e-5, label="symm_xxt_val")
+
+    pe_out = polar_express_ref(sx, n_steps=5)
+    svs = np.linalg.svd(pe_out, compute_uv=False)
+    assert float(svs.min()) > 0.5 and float(svs.max()) < 1.25
 
     # Lazy triton subpackage imports cleanly even on CPU-only dev boxes
     import model1.kernels.triton as triton_kernels

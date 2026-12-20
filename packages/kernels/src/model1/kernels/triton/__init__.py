@@ -24,6 +24,10 @@ from model1.kernels.triton.engram import (
     engram_dot_gate_triton,
     engram_hash_triton,
 )
+from model1.kernels.triton.fp8_linear import (
+    fp8_linear_torch_ref,
+    fp8_linear_triton,
+)
 from model1.kernels.triton.grouped_gemm import (
     grouped_gemm_torch_ref,
     grouped_gemm_triton,
@@ -31,6 +35,14 @@ from model1.kernels.triton.grouped_gemm import (
 from model1.kernels.triton.moe import (
     moe_scatter_scale_add_torch_ref,
     moe_scatter_scale_add_triton,
+)
+from model1.kernels.triton.muon import (
+    polar_express_schedule,
+    polar_express_torch_ref,
+    polar_express_triton,
+    symm_poly_gram_triton,
+    symm_xxt_torch_ref,
+    symm_xxt_triton,
 )
 from model1.kernels.triton.ring_rmsnorm import ring_rmsnorm_torch_ref, ring_rmsnorm_triton
 from model1.kernels.triton.rope import (
@@ -55,12 +67,17 @@ __all__ = [
     "engram_dot_gate_torch_ref",
     "engram_dot_gate_triton",
     "engram_hash_triton",
+    "fp8_linear_torch_ref",
+    "fp8_linear_triton",
     "get_num_sms",
     "grouped_gemm_torch_ref",
     "grouped_gemm_triton",
     "interleaved_rope_torch_ref",
     "moe_scatter_scale_add_torch_ref",
     "moe_scatter_scale_add_triton",
+    "polar_express_schedule",
+    "polar_express_torch_ref",
+    "polar_express_triton",
     "quat_swiglu_packed_torch_ref",
     "quat_swiglu_packed_triton",
     "ring_rmsnorm_torch_ref",
@@ -73,4 +90,7 @@ __all__ = [
     "sigreg_char_fn_triton",
     "swiglu_packed_torch_ref",
     "swiglu_packed_triton",
+    "symm_poly_gram_triton",
+    "symm_xxt_torch_ref",
+    "symm_xxt_triton",
 ]

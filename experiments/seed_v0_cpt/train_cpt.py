@@ -369,6 +369,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lr-adamw", type=float, default=4.5e-4)
     p.add_argument("--lr-jepa", type=float, default=1.5e-3)
     p.add_argument("--weight-decay", type=float, default=0.01)
+    p.add_argument(
+        "--ortho-mode",
+        type=str,
+        choices=["polar_express", "ns5"],
+        default="polar_express",
+        help="Muon orthogonalization schedule (polar_express optimal minimax vs ns5)",
+    )
+    p.add_argument(
+        "--cautious-wd",
+        action="store_true",
+        help="Enable Cautious Weight Decay (decay only where update * param > 0)",
+    )
     p.add_argument("--warmup-steps", type=int, default=300)
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--moe-lb-gamma", type=float, default=1e-2)
@@ -551,6 +563,8 @@ def main() -> int:
         lr_muon=args.lr_muon,
         lr_adamw=args.lr_adamw,
         weight_decay=args.weight_decay,
+        ortho_mode=args.ortho_mode,
+        cautious_wd=args.cautious_wd,
     )
 
     run_out_dir = args.work_dir / "runs" / args.run_tag

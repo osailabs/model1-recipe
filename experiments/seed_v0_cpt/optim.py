@@ -1,4 +1,4 @@
-"""Shape-batched 5-step Newton-Schulz Muon + Fused AdamW + High-LR Engram Optimizer."""
+"""Shape-batched Polar Express / NS-5 Muon + Fused AdamW + Cautious WD + High-LR Engram Optimizer."""
 
 from __future__ import annotations
 
@@ -8,10 +8,11 @@ import torch
 import torch.nn as nn
 
 from experiments.seed_v0_cpt.model import SeedV0Model
+from model1.kernels.triton import polar_express_triton, symm_poly_gram_triton, symm_xxt_triton
 
 
 def _batched_newton_schulz_5(grad_batch: torch.Tensor) -> torch.Tensor:
-    """Batched 5-step quintic Newton-Schulz orthogonalization using fused `baddbmm` epilogues."""
+    """Batched 5-step quintic Newton-Schulz orthogonalization using symmetric Gram kernels."""
     transpose = grad_batch.shape[1] > grad_batch.shape[2]
     x = grad_batch.bfloat16() if grad_batch.is_cuda else grad_batch.float()
     if transpose:
@@ -19,16 +20,24 @@ def _batched_newton_schulz_5(grad_batch: torch.Tensor) -> torch.Tensor:
     norms = x.float().pow(2).sum(dim=(1, 2), keepdim=True).sqrt().to(x.dtype) + 1e-7
     x = x / norms
     for _ in range(5):
-        a = torch.bmm(x, x.transpose(1, 2))
-        b = torch.baddbmm(a, a, a, beta=-4.7750, alpha=2.0315)
+        a = symm_xxt_triton(x)
+        b = symm_poly_gram_triton(a, -4.7750, 2.0315)
         x = torch.baddbmm(x, b, x, beta=3.4445, alpha=1.0)
     if transpose:
         x = x.transpose(1, 2).contiguous()
     return x.to(grad_batch.dtype)
 
 
+def _batched_orthogonalize(grad_batch: torch.Tensor, ortho_mode: str) -> torch.Tensor:
+    if ortho_mode == "polar_express":
+        return polar_express_triton(grad_batch, n_steps=5, safety_factor=1.01)
+    if ortho_mode == "ns5":
+        return _batched_newton_schulz_5(grad_batch)
+    raise ValueError(f"Unsupported ortho_mode={ortho_mode!r}; expected 'polar_express' or 'ns5'")
+
+
 class BatchedMuonAdamW(torch.optim.Optimizer):
-    """Shape-batched Moonlight-scaled Muon + AdamW + 4x Gate & Engram table LR groups."""
+    """Shape-batched Moonlight-scaled Muon (Polar Express / NS-5) + Fused AdamW + Cautious WD."""
 
     def __init__(
         self,
@@ -39,7 +48,13 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
         weight_decay: float = 0.01,
         gate_mult: float = 4.0,
         engram_lr_mult: float = 4.0,
+        ortho_mode: str = "polar_express",
+        cautious_wd: bool = False,
     ) -> None:
+        if ortho_mode not in ("polar_express", "ns5"):
+            raise ValueError(f"Unsupported ortho_mode={ortho_mode!r}")
+        self.ortho_mode = str(ortho_mode)
+        self.cautious_wd = bool(cautious_wd)
         muon_2d: list[nn.Parameter] = []
         muon_exp_uv: list[nn.Parameter] = []
         muon_exp_o: list[nn.Parameter] = []
@@ -174,7 +189,9 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
             wd = float(pg["weight_decay"])
             if kind in ("muon_2d", "muon_exp_uv", "muon_exp_o"):
                 beta = float(pg["momentum"])
-                buckets: dict[tuple[int, int, torch.device], list[tuple[torch.Tensor, torch.Tensor]]] = {}
+                ps_all: list[torch.Tensor] = []
+                gs_f32: list[torch.Tensor] = []
+                bufs_all: list[torch.Tensor] = []
                 for p in pg["params"]:
                     if p.grad is None:
                         continue
@@ -182,9 +199,19 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
                     st = self.state[p]
                     if "buf" not in st:
                         st["buf"] = torch.zeros_like(g, dtype=torch.float32)
-                    buf = st["buf"]
-                    buf.mul_(beta).add_(g.float())
-                    u_in = g.float().add(buf, alpha=beta)
+                    ps_all.append(p)
+                    gs_f32.append(g if g.dtype == torch.float32 else g.float())
+                    bufs_all.append(st["buf"])
+                if not ps_all:
+                    continue
+
+                # Vectorized multi-tensor Nesterov momentum (collapses ~300 launches -> 3!)
+                torch._foreach_mul_(bufs_all, beta)
+                torch._foreach_add_(bufs_all, gs_f32)
+                us_in = torch._foreach_add(gs_f32, bufs_all, alpha=beta)
+
+                buckets: dict[tuple[int, int, torch.device], list[tuple[torch.Tensor, torch.Tensor]]] = {}
+                for p, u_in in zip(ps_all, us_in, strict=True):
                     buckets.setdefault((u_in.shape[0], u_in.shape[1], p.device), []).append((p, u_in))
                 for (m_dim, n_dim, _dev), items in buckets.items():
                     ps = [p for p, _ in items]
@@ -194,14 +221,26 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
                         g_stack = torch.cat(
                             [torch.stack([u[:, :d_exp], u[:, d_exp:]], dim=0) for _, u in items], dim=0
                         )
-                        u2 = _batched_newton_schulz_5(g_stack).view(len(items), 2, m_dim, d_exp)
+                        u2 = _batched_orthogonalize(g_stack, self.ortho_mode).view(
+                            len(items), 2, m_dim, d_exp
+                        )
                         us = [torch.cat((u2[i, 0], u2[i, 1]), dim=1).to(ps[i].dtype) for i in range(len(items))]
                     else:
                         scale = 0.2 * math.sqrt(float(max(m_dim, n_dim)))
-                        u_orth = _batched_newton_schulz_5(torch.stack([u for _, u in items], dim=0))
+                        u_orth = _batched_orthogonalize(
+                            torch.stack([u for _, u in items], dim=0), self.ortho_mode
+                        )
                         us = [u_orth[i].to(ps[i].dtype) for i in range(len(items))]
                     if wd != 0.0:
-                        torch._foreach_mul_(ps, 1.0 - lr * wd)
+                        if self.cautious_wd:
+                            # Pure multi-tensor Cautious WD: sign(u * p).clamp_min(0) == 1[u * p > 0]
+                            masks = torch._foreach_mul(ps, us)
+                            torch._foreach_sign_(masks)
+                            torch._foreach_clamp_min_(masks, 0.0)
+                            torch._foreach_mul_(masks, ps)
+                            torch._foreach_add_(ps, masks, alpha=-lr * wd)
+                        else:
+                            torch._foreach_mul_(ps, 1.0 - lr * wd)
                     torch._foreach_add_(ps, us, alpha=-lr * scale)
             else:
                 b1, b2 = pg["betas"]
@@ -231,6 +270,7 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
                         cpu_items.append(p)
 
                 for ps_b, gs_b, ms_b, vs_b, steps_b in cuda_buckets.values():
+                    fused_wd = 0.0 if (self.cautious_wd and wd != 0.0) else wd
                     torch._fused_adamw_(
                         ps_b,
                         gs_b,
@@ -242,10 +282,17 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
                         lr=lr,
                         beta1=b1,
                         beta2=b2,
-                        weight_decay=wd,
+                        weight_decay=fused_wd,
                         eps=eps,
                         maximize=False,
                     )
+                    if self.cautious_wd and wd != 0.0:
+                        # sign(adam_update * p) == sign(exp_avg * p) since denom > 0 strictly
+                        masks = torch._foreach_mul(ps_b, ms_b)
+                        torch._foreach_sign_(masks)
+                        torch._foreach_clamp_min_(masks, 0.0)
+                        torch._foreach_mul_(masks, ps_b)
+                        torch._foreach_add_(ps_b, masks, alpha=-lr * wd)
 
                 for p in cpu_items:
                     assert p.grad is not None
@@ -264,7 +311,11 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
                     bc2 = 1.0 - b2 ** st["step"]
                     denom = (v.sqrt() / math.sqrt(bc2)).add_(eps)
                     step_size = lr / bc1
+                    upd = (m / denom).to(p.dtype)
                     if wd != 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.add_((m / denom).to(p.dtype), alpha=-step_size)
+                        if self.cautious_wd:
+                            p.add_(p * (upd * p > 0).to(p.dtype), alpha=-lr * wd)
+                        else:
+                            p.mul_(1.0 - lr * wd)
+                    p.add_(upd, alpha=-step_size)
         return loss

@@ -686,6 +686,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lr-connector", type=float, default=1e-3)
     p.add_argument("--lr-muon", type=float, default=1.2e-4)
     p.add_argument("--lr-adamw", type=float, default=6e-5)
+    p.add_argument("--ortho-mode", type=str, choices=["polar_express", "ns5"], default="polar_express")
+    p.add_argument("--cautious-wd", action="store_true")
     p.add_argument("--warmup-steps", type=int, default=200)
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--w-vlm-ce", type=float, default=1.0)
@@ -867,7 +869,13 @@ def main() -> int:
                 p.requires_grad_(False)
         model.train()
         jepa_head.train()
-        model_opt = BatchedMuonAdamW(model, lr_muon=args.lr_muon, lr_adamw=args.lr_adamw)
+        model_opt = BatchedMuonAdamW(
+            model,
+            lr_muon=args.lr_muon,
+            lr_adamw=args.lr_adamw,
+            ortho_mode=args.ortho_mode,
+            cautious_wd=args.cautious_wd,
+        )
         jepa_opt = torch.optim.AdamW(
             [p for p in jepa_head.parameters() if p.requires_grad],
             lr=args.lr_vision,

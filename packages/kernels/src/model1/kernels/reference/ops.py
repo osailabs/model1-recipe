@@ -324,3 +324,83 @@ def grouped_gemm_ref(
             out[prev:end] = x_sorted[prev:end].astype(np.float64) @ weights[e].astype(np.float64)
         prev = end
     return out.astype(orig_dtype)
+
+
+@register_kernel(
+    "fp8_linear",
+    backend=Backend.CPU,
+    framework=Framework.NUMPY,
+    priority=-100,
+    dtypes=("fp64", "fp32", "bf16"),
+    description="Reference float64-accumulated Linear projection (X @ W^T)",
+)
+def fp8_linear_ref(
+    x: np.ndarray,
+    weight: np.ndarray,
+    bias: np.ndarray | None = None,
+) -> np.ndarray:
+    """Reference linear projection `x @ weight.T (+ bias)` in float64."""
+    orig_dtype = x.dtype
+    out = x.astype(np.float64) @ weight.astype(np.float64).T
+    if bias is not None:
+        out = out + bias.astype(np.float64)
+    return out.astype(orig_dtype)
+
+
+@register_kernel(
+    "symm_xxt",
+    backend=Backend.CPU,
+    framework=Framework.NUMPY,
+    priority=-100,
+    dtypes=("fp64", "fp32", "bf16"),
+    description="Reference float64-accumulated batched symmetric Gram matrix (X @ X^T)",
+)
+def symm_xxt_ref(x: np.ndarray) -> np.ndarray:
+    """Compute batched symmetric Gram matrix `X @ X^T` for `X [B, M, K]`."""
+    orig_dtype = x.dtype
+    x64 = x.astype(np.float64)
+    out = np.matmul(x64, np.swapaxes(x64, -1, -2))
+    return out.astype(orig_dtype)
+
+
+@register_kernel(
+    "polar_express",
+    backend=Backend.CPU,
+    framework=Framework.NUMPY,
+    priority=-100,
+    dtypes=("fp64", "fp32", "bf16"),
+    description="Reference float64 Polar Express minimax polynomial matrix orthogonalization",
+)
+def polar_express_ref(
+    grad_batch: np.ndarray,
+    *,
+    n_steps: int = 5,
+    safety_factor: float = 1.01,
+) -> np.ndarray:
+    """Reference Polar Express (Amsel et al. 2025) orthogonalization on `[B, M, N]`."""
+    raw = (
+        (8.28721201814563, -23.595886519098837, 17.300387312530933),
+        (4.107059111542203, -2.9478499167379106, 0.5448431082926601),
+        (3.9486908534822946, -2.908902115962949, 0.5518191394370137),
+        (3.3184196573706015, -2.488488024314874, 0.51004894012372),
+        (2.300652019954817, -1.6689039845747493, 0.4188073119525673),
+        (1.891301407787398, -1.2679958271945868, 0.37680408948524835),
+        (1.8750014808534479, -1.2500016453999487, 0.3750001645474248),
+    )
+    orig_dtype = grad_batch.dtype
+    transpose = grad_batch.shape[1] > grad_batch.shape[2]
+    x = grad_batch.astype(np.float64)
+    if transpose:
+        x = np.swapaxes(x, 1, 2)
+    norms = np.maximum(np.sqrt(np.sum(x * x, axis=(1, 2), keepdims=True)), 1e-7)
+    x = x / (norms * float(safety_factor))
+    n = max(1, min(int(n_steps), len(raw)))
+    for i, (a_c, b_c, c_c) in enumerate(raw[:n]):
+        if i < n - 1 and safety_factor != 1.0:
+            a_c, b_c, c_c = a_c / safety_factor, b_c / (safety_factor**3), c_c / (safety_factor**5)
+        a = np.matmul(x, np.swapaxes(x, 1, 2))
+        b = b_c * a + c_c * np.matmul(a, a)
+        x = a_c * x + np.matmul(b, x)
+    if transpose:
+        x = np.swapaxes(x, 1, 2)
+    return x.astype(orig_dtype)
