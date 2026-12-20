@@ -547,10 +547,11 @@ class StreamingHFVisionLoader:
             cache_root = self.cache_dir.resolve()
 
             class _VisionSourceCursor:
-                def __init__(self, pool: VisionShardPool) -> None:
+                def __init__(self, pool: VisionShardPool, cur_seed: int) -> None:
                     self.pool = pool
+                    self._rng = random.Random(cur_seed)
                     self.shards = list(pool.train_shards)
-                    rng.shuffle(self.shards)
+                    self._rng.shuffle(self.shards)
                     self.shard_idx = 0
                     self._cur_lp: str | None = None
                     self._batch_iter: Any = None
@@ -573,7 +574,7 @@ class StreamingHFVisionLoader:
                 def _open_next(self) -> None:
                     self._evict_current()
                     if self.shard_idx >= len(self.shards):
-                        rng.shuffle(self.shards)
+                        self._rng.shuffle(self.shards)
                         self.shard_idx = 0
                     shard = self.shards[self.shard_idx]
                     self.shard_idx += 1
@@ -604,25 +605,28 @@ class StreamingHFVisionLoader:
                             if item is not None:
                                 parsed_chunk.append(item)
                         if parsed_chunk:
-                            rng.shuffle(parsed_chunk)
+                            self._rng.shuffle(parsed_chunk)
                             self._buf.extend(parsed_chunk)
                     out = self._buf[:n_need]
                     del self._buf[:n_need]
                     return out
 
-            cursors = [_VisionSourceCursor(p) for p in self.pools]
-            decoded_pools: list[list[tuple[np.ndarray, str, str]]] = [[] for _ in self.pools]
+            # Run one lightweight prefetch thread per source so HF shard downloads, Parquet I/O,
+            # and PIL decoding across all 7 sources happen fully in parallel (zero GPU stalls!).
+            per_src_workers = max(2, self.decode_workers // max(1, len(self.pools)))
+            src_queues: list[queue.Queue[list[tuple[np.ndarray, str, str]]]] = [
+                queue.Queue(maxsize=4) for _ in self.pools
+            ]
+            src_errs: list[BaseException | None] = [None for _ in self.pools]
 
-            with ThreadPoolExecutor(max_workers=self.decode_workers) as ex:
-                while not self._stop.is_set():
-                    batch_items: list[tuple[np.ndarray, str, str]] = []
-                    for si, (pool, cnt) in enumerate(zip(self.pools, base_counts, strict=True)):
-                        if cnt <= 0:
-                            continue
-                        dpool = decoded_pools[si]
-                        while len(dpool) < cnt and not self._stop.is_set():
+            def _source_producer(si: int, pool: VisionShardPool, cnt: int) -> None:
+                try:
+                    cur = _VisionSourceCursor(pool, self.seed + 101 * (si + 1))
+                    dpool: list[tuple[np.ndarray, str, str]] = []
+                    with ThreadPoolExecutor(max_workers=per_src_workers) as ex:
+                        while not self._stop.is_set():
                             pull = max(cnt * 2, 64)
-                            raw_chunk = cursors[si].take_pairs(pull, self._stop)
+                            raw_chunk = cur.take_pairs(pull, self._stop)
                             if not raw_chunk:
                                 break
                             imgs = list(
@@ -631,28 +635,61 @@ class StreamingHFVisionLoader:
                             for arr, (_, prm, tgt) in zip(imgs, raw_chunk, strict=True):
                                 if arr is not None:
                                     dpool.append((arr, prm, tgt))
-                        if self._stop.is_set():
-                            return
-                        take = dpool[:cnt]
-                        del dpool[:cnt]
-                        batch_items.extend(take)
-                        self._src_counts[pool.spec.name] += len(take)
+                            while len(dpool) >= cnt and not self._stop.is_set():
+                                take = dpool[:cnt]
+                                del dpool[:cnt]
+                                while not self._stop.is_set():
+                                    try:
+                                        src_queues[si].put(take, timeout=0.5)
+                                        break
+                                    except queue.Full:
+                                        continue
+                except BaseException as exc:
+                    src_errs[si] = exc
 
-                    if len(batch_items) < self.batch_size:
-                        continue
-                    rng.shuffle(batch_items)
-                    packed = _pack_multimodal_batch(
-                        batch_items[: self.batch_size],
-                        self.tokenizer,
-                        n_vis_tokens=self.n_vis_tokens,
-                        max_text_len=self.max_text_len,
+            producers: list[threading.Thread] = []
+            for si, (pool, cnt) in enumerate(zip(self.pools, base_counts, strict=True)):
+                if cnt > 0:
+                    th = threading.Thread(
+                        target=_source_producer, args=(si, pool, cnt), daemon=True
                     )
+                    th.start()
+                    producers.append(th)
+
+            while not self._stop.is_set():
+                batch_items: list[tuple[np.ndarray, str, str]] = []
+                for si, (pool, cnt) in enumerate(zip(self.pools, base_counts, strict=True)):
+                    if cnt <= 0:
+                        continue
                     while not self._stop.is_set():
+                        if src_errs[si] is not None:
+                            raise RuntimeError(
+                                f"Vision source producer [{pool.spec.name}] failed"
+                            ) from src_errs[si]
                         try:
-                            self._queue.put(packed, timeout=0.5)
+                            take = src_queues[si].get(timeout=0.5)
+                            batch_items.extend(take)
+                            self._src_counts[pool.spec.name] += len(take)
                             break
-                        except queue.Full:
+                        except queue.Empty:
                             continue
+                if self._stop.is_set():
+                    return
+                if len(batch_items) < self.batch_size:
+                    continue
+                rng.shuffle(batch_items)
+                packed = _pack_multimodal_batch(
+                    batch_items[: self.batch_size],
+                    self.tokenizer,
+                    n_vis_tokens=self.n_vis_tokens,
+                    max_text_len=self.max_text_len,
+                )
+                while not self._stop.is_set():
+                    try:
+                        self._queue.put(packed, timeout=0.5)
+                        break
+                    except queue.Full:
+                        continue
         except BaseException as exc:
             self._err = exc
 
