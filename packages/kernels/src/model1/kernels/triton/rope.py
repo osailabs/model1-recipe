@@ -122,104 +122,160 @@ if HAS_TRITON:
             mask=t_mask[:, None] & d_mask[None, :],
         )
 
-    class _RoPEQKInterleavedTritonFn(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx: Any, q: Any, k: Any, cos: Any, sin: Any) -> tuple[Any, Any]:
-            b, h_q, t_len, d_h = q.shape
-            h_kv = k.shape[1]
-            q_in = q if q.stride(-1) == 1 else q.contiguous()
-            k_in = k if k.stride(-1) == 1 else k.contiguous()
-            c_in = cos.contiguous()
-            s_in = sin.contiguous()
+    @torch.library.custom_op("model1::rope_qk_interleaved_fwd", mutates_args=())
+    def _rope_qk_fwd_op(
+        q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        b, h_q, t_len, d_h = q.shape
+        h_kv = k.shape[1]
+        q_in = q if q.stride(-1) == 1 else q.contiguous()
+        k_in = k if k.stride(-1) == 1 else k.contiguous()
+        c_in = cos.contiguous()
+        s_in = sin.contiguous()
 
-            qo = torch.empty((b, h_q, t_len, d_h), device=q.device, dtype=q.dtype)
-            ko = torch.empty((b, h_kv, t_len, d_h), device=k.device, dtype=k.dtype)
+        qo = torch.empty((b, h_q, t_len, d_h), device=q.device, dtype=q.dtype)
+        ko = torch.empty((b, h_kv, t_len, d_h), device=k.device, dtype=k.dtype)
 
-            d_half = d_h // 2
-            d_half_pad = max(16, triton.next_power_of_2(d_half))
-            d_pad = 2 * d_half_pad
-            block_t = 32 if d_pad <= 128 else 16
+        d_half = d_h // 2
+        d_half_pad = max(16, triton.next_power_of_2(d_half))
+        d_pad = 2 * d_half_pad
+        block_t = 32 if d_pad <= 128 else 16
 
-            grid = (triton.cdiv(t_len, block_t), b * (h_q + h_kv))
-            _rope_qk_interleaved_kernel[grid](
-                q_in,
-                k_in,
-                c_in,
-                s_in,
-                qo,
-                ko,
-                q_in.stride(0),
-                q_in.stride(1),
-                q_in.stride(2),
-                k_in.stride(0),
-                k_in.stride(1),
-                k_in.stride(2),
-                qo.stride(0),
-                qo.stride(1),
-                qo.stride(2),
-                ko.stride(0),
-                ko.stride(1),
-                ko.stride(2),
-                c_in.stride(0),
-                b,
-                h_q,
-                h_kv,
-                t_len,
-                D_H=d_h,
-                D_HALF=d_half,
-                D_PAD=d_pad,
-                D_HALF_PAD=d_half_pad,
-                BLOCK_T=block_t,
-                IS_BWD=False,
-                num_warps=4,
-            )
-            ctx.save_for_backward(c_in, s_in)
-            ctx.meta = (b, h_q, h_kv, t_len, d_h, d_half, d_pad, d_half_pad, block_t)
-            return qo, ko
+        grid = (triton.cdiv(t_len, block_t), b * (h_q + h_kv))
+        _rope_qk_interleaved_kernel[grid](
+            q_in,
+            k_in,
+            c_in,
+            s_in,
+            qo,
+            ko,
+            q_in.stride(0),
+            q_in.stride(1),
+            q_in.stride(2),
+            k_in.stride(0),
+            k_in.stride(1),
+            k_in.stride(2),
+            qo.stride(0),
+            qo.stride(1),
+            qo.stride(2),
+            ko.stride(0),
+            ko.stride(1),
+            ko.stride(2),
+            c_in.stride(0),
+            b,
+            h_q,
+            h_kv,
+            t_len,
+            D_H=d_h,
+            D_HALF=d_half,
+            D_PAD=d_pad,
+            D_HALF_PAD=d_half_pad,
+            BLOCK_T=block_t,
+            IS_BWD=False,
+            num_warps=4,
+        )
+        return qo, ko
 
-        @staticmethod
-        def backward(ctx: Any, grad_q: Any, grad_k: Any) -> tuple[Any, Any, None, None]:
-            c_in, s_in = ctx.saved_tensors
-            b, h_q, h_kv, t_len, d_h, d_half, d_pad, d_half_pad, block_t = ctx.meta
-            gq_in = grad_q if grad_q.stride(-1) == 1 else grad_q.contiguous()
-            gk_in = grad_k if grad_k.stride(-1) == 1 else grad_k.contiguous()
-            dq = torch.empty((b, h_q, t_len, d_h), device=grad_q.device, dtype=grad_q.dtype)
-            dk = torch.empty((b, h_kv, t_len, d_h), device=grad_k.device, dtype=grad_k.dtype)
+    @_rope_qk_fwd_op.register_fake
+    def _rope_qk_fwd_fake(
+        q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        _ = (cos, sin)
+        return (
+            torch.empty(q.shape, device=q.device, dtype=q.dtype),
+            torch.empty(k.shape, device=k.device, dtype=k.dtype),
+        )
 
-            grid = (triton.cdiv(t_len, block_t), b * (h_q + h_kv))
-            _rope_qk_interleaved_kernel[grid](
-                gq_in,
-                gk_in,
-                c_in,
-                s_in,
-                dq,
-                dk,
-                gq_in.stride(0),
-                gq_in.stride(1),
-                gq_in.stride(2),
-                gk_in.stride(0),
-                gk_in.stride(1),
-                gk_in.stride(2),
-                dq.stride(0),
-                dq.stride(1),
-                dq.stride(2),
-                dk.stride(0),
-                dk.stride(1),
-                dk.stride(2),
-                c_in.stride(0),
-                b,
-                h_q,
-                h_kv,
-                t_len,
-                D_H=d_h,
-                D_HALF=d_half,
-                D_PAD=d_pad,
-                D_HALF_PAD=d_half_pad,
-                BLOCK_T=block_t,
-                IS_BWD=True,
-                num_warps=4,
-            )
-            return dq, dk, None, None
+    @torch.library.custom_op("model1::rope_qk_interleaved_bwd", mutates_args=())
+    def _rope_qk_bwd_op(
+        grad_q: torch.Tensor, grad_k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        b, h_q, t_len, d_h = grad_q.shape
+        h_kv = grad_k.shape[1]
+        gq_in = grad_q if grad_q.stride(-1) == 1 else grad_q.contiguous()
+        gk_in = grad_k if grad_k.stride(-1) == 1 else grad_k.contiguous()
+        c_in = cos.contiguous()
+        s_in = sin.contiguous()
+        dq = torch.empty((b, h_q, t_len, d_h), device=grad_q.device, dtype=grad_q.dtype)
+        dk = torch.empty((b, h_kv, t_len, d_h), device=grad_k.device, dtype=grad_k.dtype)
+
+        d_half = d_h // 2
+        d_half_pad = max(16, triton.next_power_of_2(d_half))
+        d_pad = 2 * d_half_pad
+        block_t = 32 if d_pad <= 128 else 16
+
+        grid = (triton.cdiv(t_len, block_t), b * (h_q + h_kv))
+        _rope_qk_interleaved_kernel[grid](
+            gq_in,
+            gk_in,
+            c_in,
+            s_in,
+            dq,
+            dk,
+            gq_in.stride(0),
+            gq_in.stride(1),
+            gq_in.stride(2),
+            gk_in.stride(0),
+            gk_in.stride(1),
+            gk_in.stride(2),
+            dq.stride(0),
+            dq.stride(1),
+            dq.stride(2),
+            dk.stride(0),
+            dk.stride(1),
+            dk.stride(2),
+            c_in.stride(0),
+            b,
+            h_q,
+            h_kv,
+            t_len,
+            D_H=d_h,
+            D_HALF=d_half,
+            D_PAD=d_pad,
+            D_HALF_PAD=d_half_pad,
+            BLOCK_T=block_t,
+            IS_BWD=True,
+            num_warps=4,
+        )
+        return dq, dk
+
+    @_rope_qk_bwd_op.register_fake
+    def _rope_qk_bwd_fake(
+        grad_q: torch.Tensor, grad_k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        _ = (cos, sin)
+        return (
+            torch.empty(grad_q.shape, device=grad_q.device, dtype=grad_q.dtype),
+            torch.empty(grad_k.shape, device=grad_k.device, dtype=grad_k.dtype),
+        )
+
+    def _rope_qk_setup_ctx(ctx: Any, inputs: Any, output: Any) -> None:
+        q, k, cos, sin = inputs
+        _ = output
+        ctx.save_for_backward(cos, sin)
+        ctx.q_shape = q.shape
+        ctx.k_shape = k.shape
+        ctx.dtype = q.dtype
+        ctx.device = q.device
+
+    def _rope_qk_autograd_bwd(
+        ctx: Any, grad_q: Any, grad_k: Any
+    ) -> tuple[Any, Any, None, None]:
+        cos, sin = ctx.saved_tensors
+        gq = (
+            grad_q
+            if grad_q is not None
+            else torch.zeros(ctx.q_shape, device=ctx.device, dtype=ctx.dtype)
+        )
+        gk = (
+            grad_k
+            if grad_k is not None
+            else torch.zeros(ctx.k_shape, device=ctx.device, dtype=ctx.dtype)
+        )
+        dq, dk = _rope_qk_bwd_op(gq, gk, cos, sin)
+        return dq, dk, None, None
+
+    _rope_qk_fwd_op.register_autograd(_rope_qk_autograd_bwd, setup_context=_rope_qk_setup_ctx)
 
 
 def rope_qk_interleaved_triton(q: Any, k: Any, cos: Any, sin: Any) -> tuple[Any, Any]:
@@ -236,7 +292,7 @@ def rope_qk_interleaved_triton(q: Any, k: Any, cos: Any, sin: Any) -> tuple[Any,
         and q.dtype == k.dtype
         and q.dtype in (torch.bfloat16, torch.float16, torch.float32)
     ):
-        return _RoPEQKInterleavedTritonFn.apply(q, k, cos, sin)
+        return _rope_qk_fwd_op(q, k, cos, sin)
     return rope_qk_interleaved_torch_ref(q, k, cos, sin)
 
 

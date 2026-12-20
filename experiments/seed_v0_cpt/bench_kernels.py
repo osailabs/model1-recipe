@@ -19,10 +19,12 @@ import torch
 from model1.kernels.parity import assert_parity
 from model1.kernels.reference import (
     block_attn_res_ref,
+    grouped_gemm_ref,
     interleaved_rope_ref,
     linear_cross_entropy_ref,
     quat_swiglu_ref,
     ring_rms_norm_ref,
+    sigreg_char_fn_ref,
 )
 from model1.kernels.triton import (
     HAS_TRITON,
@@ -34,6 +36,8 @@ from model1.kernels.triton import (
     cut_linear_ce_triton,
     engram_dot_gate_torch_ref,
     engram_dot_gate_triton,
+    grouped_gemm_torch_ref,
+    grouped_gemm_triton,
     moe_scatter_scale_add_torch_ref,
     moe_scatter_scale_add_triton,
     quat_swiglu_packed_torch_ref,
@@ -44,6 +48,8 @@ from model1.kernels.triton import (
     rmsnorm_silu_mul_triton,
     rope_qk_interleaved_torch_ref,
     rope_qk_interleaved_triton,
+    sigreg_char_fn_torch_ref,
+    sigreg_char_fn_triton,
     swiglu_packed_torch_ref,
     swiglu_packed_triton,
 )
@@ -241,10 +247,66 @@ def verify_all_kernel_parity(device: torch.device) -> None:
     cos_dx = float(torch.nn.functional.cosine_similarity(xc8.grad.float().flatten(), xc_r.grad.float().flatten(), dim=0).item())
     cos_dw = float(torch.nn.functional.cosine_similarity(wc8.grad.float().flatten(), wc_r.grad.float().flatten(), dim=0).item())
     assert cos_dx > 0.995 and cos_dw > 0.995, f"FP8 CCE cosine too low: dx={cos_dx}, dw={cos_dw}"
-    print(f"Parity PASSED for all 8 Blackwell Triton kernel families (FP8 CCE grad cos={cos_dx:.5f}/{cos_dw:.5f}).")
+
+    # 8. SIGReg characteristic-function kernel (FP32 + Bwd + NumPy FP64)
+    u_sr = torch.randn(4, 128, 64, device=device, dtype=torch.float32, requires_grad=True)
+    u_sr_r = u_sr.detach().clone().requires_grad_(True)
+    t_sr = torch.linspace(0.0, 3.0, 17, device=device, dtype=torch.float32)
+    phi_sr = torch.exp(-t_sr.square() / 2.0)
+    w_sr = torch.full((17,), 3.0 / 8.0, device=device, dtype=torch.float32) * phi_sr
+    lsr_t = sigreg_char_fn_triton(u_sr, t_sr, phi_sr, w_sr)
+    lsr_t.backward()
+    lsr_r = sigreg_char_fn_torch_ref(u_sr_r, t_sr, phi_sr, w_sr)
+    lsr_r.backward()
+    assert_parity(lsr_t, lsr_r, atol=1e-4, rtol=1e-4, label="sigreg_fwd")
+    assert_parity(u_sr.grad, u_sr_r.grad, atol=1e-4, rtol=1e-4, label="sigreg_bwd")
+    assert_parity(
+        lsr_t,
+        sigreg_char_fn_ref(
+            u_sr.detach().cpu().numpy(),
+            t_sr.cpu().numpy(),
+            phi_sr.cpu().numpy(),
+            w_sr.cpu().numpy(),
+        ),
+        atol=1e-4,
+        rtol=1e-4,
+        label="sigreg_np",
+    )
+
+    # 9. Persistent Zero-Host-Sync Grouped GEMM (unaligned + empty expert + Fwd/dX/dW + NumPy FP64)
+    counts = [113, 0, 197, 89, 141, 77, 155, 128]
+    goffs = torch.tensor(counts, device=device, dtype=torch.int32).cumsum(0).to(torch.int32)
+    gx = (torch.randn(sum(counts), 256, device=device, dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+    gw = (torch.randn(8, 256, 512, device=device, dtype=torch.bfloat16) * 0.2).requires_grad_(True)
+    ggo = torch.randn(sum(counts), 512, device=device, dtype=torch.bfloat16) * 0.5
+    gx_r, gw_r = gx.detach().clone().requires_grad_(True), gw.detach().clone().requires_grad_(True)
+    gy_t = grouped_gemm_triton(gx, gw, goffs)
+    gy_t.backward(ggo)
+    gy_r = grouped_gemm_torch_ref(gx_r, gw_r, goffs)
+    gy_r.backward(ggo)
+    assert_parity(gy_t.float(), gy_r.float(), atol=5e-2, rtol=5e-2, label="gg_fwd_bf16")
+    assert_parity(gx.grad.float(), gx_r.grad.float(), atol=5e-2, rtol=5e-2, label="gg_dx_bf16")
+    assert_parity(gw.grad.float(), gw_r.grad.float(), atol=1e-1, rtol=5e-2, label="gg_dw_bf16")
+    assert_parity(
+        gy_t.float(),
+        grouped_gemm_ref(
+            gx.detach().float().cpu().numpy(),
+            gw.detach().float().cpu().numpy(),
+            goffs.cpu().numpy(),
+        ),
+        atol=5e-2,
+        rtol=5e-2,
+        label="gg_np",
+    )
+    print(f"Parity PASSED for all 10 Blackwell Triton kernel families (FP8 CCE grad cos={cos_dx:.5f}/{cos_dw:.5f}).")
 
 
-def benchmark_all(device: torch.device, *, run_profile: bool = False) -> None:
+def benchmark_all(
+    device: torch.device,
+    *,
+    run_profile: bool = False,
+    compile_mode: str = "eager",
+) -> None:
     """Benchmark micro-kernels and full text/multimodal SeedV0 training steps."""
     from experiments.seed_v0_cpt.engram import EngramBankSpec
     from experiments.seed_v0_cpt.jepa import MultiSpanJepaConfig, MultiSpanJepaHead
@@ -280,20 +342,21 @@ def benchmark_all(device: torch.device, *, run_profile: bool = False) -> None:
         )
         model.attach_ple_bank_(ple)
         opt = BatchedMuonAdamW(model)
+        run_m: Any = model if compile_mode == "eager" else torch.compile(model, mode=compile_mode)
         x = torch.randint(0, 65536, (b_sz, t_len), device=device)
         y = torch.randint(0, 65536, (b_sz, t_len), device=device)
 
-        def _step(m: Any = model, o: Any = opt, xb: Any = x, yb: Any = y, fp8: bool = use_fp8) -> None:
+        def _step(m: Any = run_m, o: Any = opt, xb: Any = x, yb: Any = y, fp8: bool = use_fp8) -> None:
             o.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 _, loss = m(xb, targets=yb, return_logits=False, n_loops=2, use_fp8_lm_head=fp8)
             loss.backward()
             o.step()
 
-        ms = _time_cuda_ms(_step, warmup=3, iters=10)
+        ms = _time_cuda_ms(_step, warmup=4, iters=12)
         vram = torch.cuda.max_memory_allocated() / 1e9
         tok_s = (b_sz * t_len) / (ms / 1000.0)
-        print(f"  {label:42s}: {ms:6.2f} ms | {tok_s:9,.0f} tok/s | Peak VRAM {vram:5.2f} GB")
+        print(f"  {label:42s} [{compile_mode:15s}]: {ms:6.2f} ms | {tok_s:9,.0f} tok/s | Peak VRAM {vram:5.2f} GB")
 
         if run_profile and label.startswith("Regime A") and use_fp8:
             from torch.profiler import ProfilerActivity, profile
@@ -367,12 +430,19 @@ def benchmark_all(device: torch.device, *, run_profile: bool = False) -> None:
 def main() -> int:
     p = argparse.ArgumentParser(description="Blackwell Triton kernel parity & throughput benchmark")
     p.add_argument("--profile", action="store_true", help="Print top CUDA ops profile table")
+    p.add_argument(
+        "--compile-mode",
+        type=str,
+        choices=["eager", "default", "reduce-overhead"],
+        default="eager",
+        help="Execution mode for text regimes (eager, default, or reduce-overhead CUDA Graphs)",
+    )
     args = p.parse_args()
     if not torch.cuda.is_available():
         raise SystemExit("CUDA device required to run Blackwell Triton benchmarks.")
     device = torch.device("cuda")
     verify_all_kernel_parity(device)
-    benchmark_all(device, run_profile=args.profile)
+    benchmark_all(device, run_profile=args.profile, compile_mode=args.compile_mode)
     return 0
 
 

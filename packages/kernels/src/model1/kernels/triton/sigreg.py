@@ -148,81 +148,138 @@ if HAS_TRITON:
             mask=mask,
         )
 
-    class _SigRegCharFnTriton(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx: Any, u: Any, t: Any, phi: Any, weights: Any) -> Any:
-            u_c = u.float().contiguous()
-            t_c = t.float().contiguous()
-            phi_c = phi.float().contiguous()
-            w_c = weights.float().contiguous()
-            g_sz, m_sz, p_sz = u_c.shape
-            k_sz = int(t_c.shape[0])
-            device = u_c.device
+    @torch.library.custom_op("model1::sigreg_char_fn_fwd", mutates_args=())
+    def _sigreg_fwd_op(
+        u: torch.Tensor,
+        t: torch.Tensor,
+        phi: torch.Tensor,
+        weights: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        u_c = u.float().contiguous()
+        t_c = t.float().contiguous()
+        phi_c = phi.float().contiguous()
+        w_c = weights.float().contiguous()
+        g_sz, m_sz, p_sz = u_c.shape
+        k_sz = int(t_c.shape[0])
+        device = u_c.device
 
-            block_p = min(64, max(16, triton.next_power_of_2(p_sz)))
-            block_m = 64 if m_sz >= 64 else max(16, triton.next_power_of_2(m_sz))
-            n_p_blks = triton.cdiv(p_sz, block_p)
+        block_p = min(64, max(16, triton.next_power_of_2(p_sz)))
+        block_m = 64 if m_sz >= 64 else max(16, triton.next_power_of_2(m_sz))
+        n_p_blks = triton.cdiv(p_sz, block_p)
 
-            c_err = torch.empty((g_sz, k_sz, p_sz), device=device, dtype=torch.float32)
-            s_mean = torch.empty((g_sz, k_sz, p_sz), device=device, dtype=torch.float32)
-            loss_part = torch.empty((g_sz, k_sz, n_p_blks), device=device, dtype=torch.float32)
+        c_err = torch.empty((g_sz, k_sz, p_sz), device=device, dtype=torch.float32)
+        s_mean = torch.empty((g_sz, k_sz, p_sz), device=device, dtype=torch.float32)
+        loss_part = torch.empty((g_sz, k_sz, n_p_blks), device=device, dtype=torch.float32)
 
-            _sigreg_fwd_kernel[(g_sz, k_sz, n_p_blks)](
-                u_c,
-                t_c,
-                phi_c,
-                w_c,
-                c_err,
-                s_mean,
-                loss_part,
-                u_c.stride(0),
-                u_c.stride(1),
-                g_sz,
-                m_sz,
-                p_sz,
-                k_sz,
-                1.0 / float(m_sz),
-                BLOCK_M=block_m,
-                BLOCK_P=block_p,
-                num_warps=4,
-            )
+        _sigreg_fwd_kernel[(g_sz, k_sz, n_p_blks)](
+            u_c,
+            t_c,
+            phi_c,
+            w_c,
+            c_err,
+            s_mean,
+            loss_part,
+            u_c.stride(0),
+            u_c.stride(1),
+            g_sz,
+            m_sz,
+            p_sz,
+            k_sz,
+            1.0 / float(m_sz),
+            BLOCK_M=block_m,
+            BLOCK_P=block_p,
+            num_warps=4,
+        )
 
-            loss = loss_part.sum() * (float(m_sz) / float(g_sz * p_sz))
-            ctx.save_for_backward(u_c, t_c, w_c, c_err, s_mean)
-            ctx.k_sz = k_sz
-            ctx.u_dtype = u.dtype
-            return loss
+        loss = loss_part.sum() * (float(m_sz) / float(g_sz * p_sz))
+        return loss, c_err, s_mean
 
-        @staticmethod
-        def backward(ctx: Any, grad_out: Any) -> tuple[Any, None, None, None]:
-            u_c, t_c, w_c, c_err, s_mean = ctx.saved_tensors
-            g_sz, m_sz, p_sz = u_c.shape
-            du = torch.empty_like(u_c)
-            block_m = 32
-            block_p = min(64, max(16, triton.next_power_of_2(p_sz)))
-            grid = (g_sz, triton.cdiv(m_sz, block_m), triton.cdiv(p_sz, block_p))
-            _sigreg_bwd_kernel[grid](
-                u_c,
-                t_c,
-                w_c,
-                c_err,
-                s_mean,
-                grad_out.contiguous(),
-                du,
-                u_c.stride(0),
-                u_c.stride(1),
-                du.stride(0),
-                du.stride(1),
-                g_sz,
-                m_sz,
-                p_sz,
-                K=ctx.k_sz,
-                inv_gp_2=2.0 / float(g_sz * p_sz),
-                BLOCK_M=block_m,
-                BLOCK_P=block_p,
-                num_warps=4,
-            )
-            return du.to(ctx.u_dtype), None, None, None
+    @_sigreg_fwd_op.register_fake
+    def _sigreg_fwd_fake(
+        u: torch.Tensor,
+        t: torch.Tensor,
+        phi: torch.Tensor,
+        weights: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        _ = (phi, weights)
+        g_sz, _m_sz, p_sz = u.shape
+        k_sz = t.shape[0]
+        dev = u.device
+        return (
+            torch.empty((), device=dev, dtype=torch.float32),
+            torch.empty((g_sz, k_sz, p_sz), device=dev, dtype=torch.float32),
+            torch.empty((g_sz, k_sz, p_sz), device=dev, dtype=torch.float32),
+        )
+
+    @torch.library.custom_op("model1::sigreg_char_fn_bwd", mutates_args=())
+    def _sigreg_bwd_op(
+        grad_out: torch.Tensor,
+        u: torch.Tensor,
+        t: torch.Tensor,
+        weights: torch.Tensor,
+        c_err: torch.Tensor,
+        s_mean: torch.Tensor,
+    ) -> torch.Tensor:
+        u_c = u.float().contiguous()
+        t_c = t.float().contiguous()
+        w_c = weights.float().contiguous()
+        ce_c = c_err.contiguous()
+        sm_c = s_mean.contiguous()
+        g_sz, m_sz, p_sz = u_c.shape
+        k_sz = int(t_c.shape[0])
+        du = torch.empty_like(u_c)
+        block_m = 32
+        block_p = min(64, max(16, triton.next_power_of_2(p_sz)))
+        grid = (g_sz, triton.cdiv(m_sz, block_m), triton.cdiv(p_sz, block_p))
+        _sigreg_bwd_kernel[grid](
+            u_c,
+            t_c,
+            w_c,
+            ce_c,
+            sm_c,
+            grad_out.contiguous(),
+            du,
+            u_c.stride(0),
+            u_c.stride(1),
+            du.stride(0),
+            du.stride(1),
+            g_sz,
+            m_sz,
+            p_sz,
+            K=k_sz,
+            inv_gp_2=2.0 / float(g_sz * p_sz),
+            BLOCK_M=block_m,
+            BLOCK_P=block_p,
+            num_warps=4,
+        )
+        return du.to(u.dtype)
+
+    @_sigreg_bwd_op.register_fake
+    def _sigreg_bwd_fake(
+        grad_out: torch.Tensor,
+        u: torch.Tensor,
+        t: torch.Tensor,
+        weights: torch.Tensor,
+        c_err: torch.Tensor,
+        s_mean: torch.Tensor,
+    ) -> torch.Tensor:
+        _ = (grad_out, t, weights, c_err, s_mean)
+        return torch.empty_like(u)
+
+    def _sigreg_setup_ctx(ctx: Any, inputs: Any, output: Any) -> None:
+        u, t, _phi, weights = inputs
+        _loss, c_err, s_mean = output
+        ctx.mark_non_differentiable(c_err, s_mean)
+        ctx.save_for_backward(u, t, weights, c_err, s_mean)
+
+    def _sigreg_autograd_bwd(
+        ctx: Any, grad_out: Any, _g_ce: Any, _g_sm: Any
+    ) -> tuple[Any, None, None, None]:
+        u, t, weights, c_err, s_mean = ctx.saved_tensors
+        du = _sigreg_bwd_op(grad_out, u, t, weights, c_err, s_mean)
+        return du, None, None, None
+
+    _sigreg_fwd_op.register_autograd(_sigreg_autograd_bwd, setup_context=_sigreg_setup_ctx)
 
 
 def sigreg_char_fn_triton(u: Any, t: Any, phi: Any, weights: Any) -> Any:
@@ -231,7 +288,8 @@ def sigreg_char_fn_triton(u: Any, t: Any, phi: Any, weights: Any) -> Any:
         raise ImportError("PyTorch is required for sigreg_char_fn_triton")
     k_sz = int(t.shape[0])
     if HAS_TRITON and u.is_cuda and u.ndim == 3 and 1 <= k_sz <= 32:
-        return _SigRegCharFnTriton.apply(u, t, phi, weights)
+        loss, _ce, _sm = _sigreg_fwd_op(u, t, phi, weights)
+        return loss
     return sigreg_char_fn_torch_ref(u, t, phi, weights)
 
 

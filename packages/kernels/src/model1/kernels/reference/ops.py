@@ -297,3 +297,30 @@ def sigreg_char_fn_ref(
     s_mean = np.mean(np.sin(x_t), axis=-3)
     err = c_err * c_err + s_mean * s_mean
     return np.asarray(np.mean((err @ weights.astype(np.float64)) * float(u64.shape[-2])), dtype=np.float32)
+
+
+@register_kernel(
+    "grouped_gemm",
+    backend=Backend.CPU,
+    framework=Framework.NUMPY,
+    priority=-100,
+    dtypes=("fp64", "fp32", "bf16"),
+    description="Reference float64-accumulated MoE grouped GEMM (X[s:e] @ W[e])",
+)
+def grouped_gemm_ref(
+    x_sorted: np.ndarray,
+    weights: np.ndarray,
+    offs: np.ndarray,
+) -> np.ndarray:
+    """Compute grouped matrix multiplication `out[s:e] = x_sorted[s:e] @ weights[e]`."""
+    orig_dtype = x_sorted.dtype
+    m_tot, _k = x_sorted.shape
+    e_cnt, _, n_dim = weights.shape
+    out = np.zeros((m_tot, n_dim), dtype=np.float64)
+    prev = 0
+    for e in range(e_cnt):
+        end = int(offs[e])
+        if end > prev:
+            out[prev:end] = x_sorted[prev:end].astype(np.float64) @ weights[e].astype(np.float64)
+        prev = end
+    return out.astype(orig_dtype)

@@ -433,174 +433,222 @@ if HAS_TRITON:
 
         tl.store(acc_a_part_ptr + (split_id * C_RINGS + c) * d_ring + offs_d, acc_a, mask=d_mask)
 
-    class _BlockAttnResDirectFn(torch.autograd.Function):
-        @staticmethod
-        def forward(
-            ctx: Any,
-            q_rings: Any,
-            gamma_rings: Any,
-            norm_w: Any,
-            eps: float,
-            *sources: Any,
-        ) -> Any:
-            n_src = len(sources)
-            orig_shape = sources[0].shape
-            dtype = sources[0].dtype
-            device = sources[0].device
-            c_rings, d_ring = norm_w.shape
-            n_rows = int(sources[0].numel()) // (c_rings * d_ring)
+    @torch.library.custom_op("model1::block_attn_res_fwd", mutates_args=())
+    def _block_attn_res_fwd_op(
+        sources: list[torch.Tensor],
+        q_rings: torch.Tensor,
+        gamma_rings: torch.Tensor,
+        norm_w: torch.Tensor,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        n_src = len(sources)
+        orig_shape = sources[0].shape
+        dtype = sources[0].dtype
+        device = sources[0].device
+        c_rings, d_ring = norm_w.shape
+        n_rows = int(sources[0].numel()) // (c_rings * d_ring)
 
-            src_flat = [s.reshape(n_rows, c_rings * d_ring).contiguous() for s in sources]
-            inv_sqrt_d = 1.0 / math.sqrt(float(d_ring))
-            q_f = q_rings.float().contiguous()
-            g_f = gamma_rings.float().reshape(c_rings).contiguous()
-            nw_f = norm_w.float().contiguous()
-            w_eff = (nw_f * q_f * (g_f.unsqueeze(-1) * inv_sqrt_d)).contiguous()
+        src_flat = [s.reshape(n_rows, c_rings * d_ring).contiguous() for s in sources]
+        inv_sqrt_d = 1.0 / math.sqrt(float(d_ring))
+        q_f = q_rings.float().contiguous()
+        g_f = gamma_rings.float().reshape(c_rings).contiguous()
+        nw_f = norm_w.float().contiguous()
+        w_eff = (nw_f * q_f * (g_f.unsqueeze(-1) * inv_sqrt_d)).contiguous()
 
-            out = torch.empty((n_rows, c_rings * d_ring), device=device, dtype=dtype)
-            probs = torch.empty((n_src, n_rows), device=device, dtype=torch.float32)
-            rstd = torch.empty((n_src, n_rows, c_rings), device=device, dtype=torch.float32)
+        out = torch.empty((n_rows, c_rings * d_ring), device=device, dtype=dtype)
+        probs = torch.empty((n_src, n_rows), device=device, dtype=torch.float32)
+        rstd = torch.empty((n_src, n_rows, c_rings), device=device, dtype=torch.float32)
 
-            block_d = triton.next_power_of_2(d_ring)
-            block_m, num_warps = _pick_bar_block_m(d_ring)
-            pad_srcs = [src_flat[i] if i < n_src else src_flat[0] for i in range(_MAX_DIRECT_SOURCES)]
+        block_d = triton.next_power_of_2(d_ring)
+        block_m, num_warps = _pick_bar_block_m(d_ring)
+        pad_srcs = [src_flat[i] if i < n_src else src_flat[0] for i in range(_MAX_DIRECT_SOURCES)]
 
-            _bar_fwd_direct_kernel[(triton.cdiv(n_rows, block_m),)](
-                pad_srcs[0],
-                pad_srcs[1],
-                pad_srcs[2],
-                pad_srcs[3],
-                pad_srcs[4],
-                pad_srcs[5],
-                pad_srcs[6],
-                pad_srcs[7],
-                w_eff,
-                out,
-                probs,
-                rstd,
-                n_rows,
-                d_ring,
-                1.0 / float(d_ring),
-                float(eps),
-                N_SRC=n_src,
-                C_RINGS=c_rings,
-                BLOCK_M=block_m,
-                BLOCK_D=block_d,
-                num_warps=num_warps,
-            )
+        _bar_fwd_direct_kernel[(triton.cdiv(n_rows, block_m),)](
+            pad_srcs[0],
+            pad_srcs[1],
+            pad_srcs[2],
+            pad_srcs[3],
+            pad_srcs[4],
+            pad_srcs[5],
+            pad_srcs[6],
+            pad_srcs[7],
+            w_eff,
+            out,
+            probs,
+            rstd,
+            n_rows,
+            d_ring,
+            1.0 / float(d_ring),
+            float(eps),
+            N_SRC=n_src,
+            C_RINGS=c_rings,
+            BLOCK_M=block_m,
+            BLOCK_D=block_d,
+            num_warps=num_warps,
+        )
+        return out.view(orig_shape), probs, rstd, w_eff
 
-            ctx.save_for_backward(q_f, g_f, nw_f, w_eff, probs, rstd, *src_flat)
-            ctx.orig_shape = orig_shape
-            ctx.q_dtype = q_rings.dtype
-            ctx.g_dtype = gamma_rings.dtype
-            ctx.g_shape = gamma_rings.shape
-            ctx.nw_dtype = norm_w.dtype
-            ctx.n_src = n_src
-            ctx.c_rings = c_rings
-            ctx.d_ring = d_ring
-            ctx.block_m = block_m
-            ctx.block_d = block_d
-            ctx.num_warps = num_warps
-            return out.view(orig_shape)
+    @_block_attn_res_fwd_op.register_fake
+    def _block_attn_res_fwd_fake(
+        sources: list[torch.Tensor],
+        q_rings: torch.Tensor,
+        gamma_rings: torch.Tensor,
+        norm_w: torch.Tensor,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        _ = (q_rings, gamma_rings, eps)
+        n_src = len(sources)
+        c_rings, d_ring = norm_w.shape
+        n_rows = sources[0].numel() // (c_rings * d_ring)
+        dev = sources[0].device
+        return (
+            torch.empty_like(sources[0]),
+            torch.empty((n_src, n_rows), device=dev, dtype=torch.float32),
+            torch.empty((n_src, n_rows, c_rings), device=dev, dtype=torch.float32),
+            torch.empty((c_rings, d_ring), device=dev, dtype=torch.float32),
+        )
 
-        @staticmethod
-        def backward(ctx: Any, grad_out: Any) -> tuple[Any, ...]:
-            q_f, g_f, nw_f, w_eff, probs, rstd, *src_flat = ctx.saved_tensors
-            n_src = ctx.n_src
-            c_rings = ctx.c_rings
-            d_ring = ctx.d_ring
-            n_rows = src_flat[0].shape[0]
-            device = grad_out.device
-            dtype = src_flat[0].dtype
+    @torch.library.custom_op("model1::block_attn_res_bwd", mutates_args=())
+    def _block_attn_res_bwd_op(
+        grad_out: torch.Tensor,
+        sources: list[torch.Tensor],
+        q_rings: torch.Tensor,
+        gamma_rings: torch.Tensor,
+        norm_w: torch.Tensor,
+        w_eff: torch.Tensor,
+        probs: torch.Tensor,
+        rstd: torch.Tensor,
+    ) -> tuple[list[torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor]:
+        n_src = len(sources)
+        orig_shape = sources[0].shape
+        c_rings, d_ring = norm_w.shape
+        n_rows = int(sources[0].numel()) // (c_rings * d_ring)
+        device = grad_out.device
+        dtype = sources[0].dtype
 
-            dy = grad_out.reshape(n_rows, c_rings * d_ring).contiguous()
-            dlogit = torch.empty((n_src, n_rows), device=device, dtype=torch.float32)
+        src_flat = [s.reshape(n_rows, c_rings * d_ring).contiguous() for s in sources]
+        q_f = q_rings.float().contiguous()
+        g_f = gamma_rings.float().reshape(c_rings).contiguous()
+        nw_f = norm_w.float().contiguous()
+        we_c = w_eff.contiguous()
+        probs_c = probs.contiguous()
+        rstd_c = rstd.contiguous()
+        dy = grad_out.reshape(n_rows, c_rings * d_ring).contiguous()
+        dlogit = torch.empty((n_src, n_rows), device=device, dtype=torch.float32)
 
-            pad_srcs = [src_flat[i] if i < n_src else src_flat[0] for i in range(_MAX_DIRECT_SOURCES)]
-            _bar_bwd_dlogit_kernel[(triton.cdiv(n_rows, ctx.block_m),)](
-                dy,
-                pad_srcs[0],
-                pad_srcs[1],
-                pad_srcs[2],
-                pad_srcs[3],
-                pad_srcs[4],
-                pad_srcs[5],
-                pad_srcs[6],
-                pad_srcs[7],
-                probs,
-                dlogit,
-                n_rows,
-                d_ring,
-                N_SRC=n_src,
-                C_RINGS=c_rings,
-                BLOCK_M=ctx.block_m,
-                BLOCK_D=ctx.block_d,
-                num_warps=ctx.num_warps,
-            )
+        block_d = triton.next_power_of_2(d_ring)
+        block_m, num_warps = _pick_bar_block_m(d_ring)
+        pad_srcs = [src_flat[i] if i < n_src else src_flat[0] for i in range(_MAX_DIRECT_SOURCES)]
+        _bar_bwd_dlogit_kernel[(triton.cdiv(n_rows, block_m),)](
+            dy,
+            pad_srcs[0],
+            pad_srcs[1],
+            pad_srcs[2],
+            pad_srcs[3],
+            pad_srcs[4],
+            pad_srcs[5],
+            pad_srcs[6],
+            pad_srcs[7],
+            probs_c,
+            dlogit,
+            n_rows,
+            d_ring,
+            N_SRC=n_src,
+            C_RINGS=c_rings,
+            BLOCK_M=block_m,
+            BLOCK_D=block_d,
+            num_warps=num_warps,
+        )
 
-            d_srcs = [torch.empty_like(s) for s in src_flat]
-            pad_dsrcs = [d_srcs[i] if i < n_src else d_srcs[0] for i in range(_MAX_DIRECT_SOURCES)]
+        d_srcs = [torch.empty_like(s) for s in src_flat]
+        pad_dsrcs = [d_srcs[i] if i < n_src else d_srcs[0] for i in range(_MAX_DIRECT_SOURCES)]
 
-            num_sms = get_num_sms(device)
-            n_splits = min(triton.cdiv(n_rows, ctx.block_m), max(16, (num_sms * 4) // max(1, c_rings)))
-            acc_a_part = torch.empty((n_splits, c_rings, d_ring), device=device, dtype=torch.float32)
+        num_sms = get_num_sms(device)
+        n_splits = min(triton.cdiv(n_rows, block_m), max(16, (num_sms * 4) // max(1, c_rings)))
+        acc_a_part = torch.empty((n_splits, c_rings, d_ring), device=device, dtype=torch.float32)
 
-            _bar_bwd_dv_da_kernel[(n_splits, c_rings)](
-                dy,
-                pad_srcs[0],
-                pad_srcs[1],
-                pad_srcs[2],
-                pad_srcs[3],
-                pad_srcs[4],
-                pad_srcs[5],
-                pad_srcs[6],
-                pad_srcs[7],
-                pad_dsrcs[0],
-                pad_dsrcs[1],
-                pad_dsrcs[2],
-                pad_dsrcs[3],
-                pad_dsrcs[4],
-                pad_dsrcs[5],
-                pad_dsrcs[6],
-                pad_dsrcs[7],
-                w_eff,
-                probs,
-                dlogit,
-                rstd,
-                acc_a_part,
-                n_rows,
-                d_ring,
-                1.0 / float(d_ring),
-                n_splits,
-                N_SRC=n_src,
-                C_RINGS=c_rings,
-                BLOCK_M=ctx.block_m,
-                BLOCK_D=ctx.block_d,
-                num_warps=ctx.num_warps,
-            )
+        _bar_bwd_dv_da_kernel[(n_splits, c_rings)](
+            dy,
+            pad_srcs[0],
+            pad_srcs[1],
+            pad_srcs[2],
+            pad_srcs[3],
+            pad_srcs[4],
+            pad_srcs[5],
+            pad_srcs[6],
+            pad_srcs[7],
+            pad_dsrcs[0],
+            pad_dsrcs[1],
+            pad_dsrcs[2],
+            pad_dsrcs[3],
+            pad_dsrcs[4],
+            pad_dsrcs[5],
+            pad_dsrcs[6],
+            pad_dsrcs[7],
+            we_c,
+            probs_c,
+            dlogit,
+            rstd_c,
+            acc_a_part,
+            n_rows,
+            d_ring,
+            1.0 / float(d_ring),
+            n_splits,
+            N_SRC=n_src,
+            C_RINGS=c_rings,
+            BLOCK_M=block_m,
+            BLOCK_D=block_d,
+            num_warps=num_warps,
+        )
 
-            acc_a = acc_a_part.sum(dim=0)  # [C_RINGS, D_RING]
-            inv_sqrt_d = 1.0 / math.sqrt(float(d_ring))
-            q_eff = q_f * (g_f.unsqueeze(-1) * inv_sqrt_d)
+        acc_a = acc_a_part.sum(dim=0)
+        inv_sqrt_d = 1.0 / math.sqrt(float(d_ring))
+        q_eff = q_f * (g_f.unsqueeze(-1) * inv_sqrt_d)
 
-            dnw = (acc_a * q_eff).to(ctx.nw_dtype) if ctx.needs_input_grad[2] else None
-            dq_eff = acc_a * nw_f
-            dq = (
-                (dq_eff * (g_f.unsqueeze(-1) * inv_sqrt_d)).to(ctx.q_dtype)
-                if ctx.needs_input_grad[0]
-                else None
-            )
-            dg = (
-                (dq_eff * q_f * inv_sqrt_d).sum(dim=-1).view(ctx.g_shape).to(ctx.g_dtype)
-                if ctx.needs_input_grad[1]
-                else None
-            )
+        dnw = (acc_a * q_eff).to(norm_w.dtype)
+        dq_eff = acc_a * nw_f
+        dq = (dq_eff * (g_f.unsqueeze(-1) * inv_sqrt_d)).to(q_rings.dtype)
+        dg = (dq_eff * q_f * inv_sqrt_d).sum(dim=-1).view(gamma_rings.shape).to(gamma_rings.dtype)
+        d_src_out = [d_srcs[i].view(orig_shape).to(dtype) for i in range(n_src)]
+        return d_src_out, dq, dg, dnw
 
-            d_src_out = [
-                d_srcs[i].view(ctx.orig_shape).to(dtype) if ctx.needs_input_grad[4 + i] else None
-                for i in range(n_src)
-            ]
-            return (dq, dg, dnw, None, *d_src_out)
+    @_block_attn_res_bwd_op.register_fake
+    def _block_attn_res_bwd_fake(
+        grad_out: torch.Tensor,
+        sources: list[torch.Tensor],
+        q_rings: torch.Tensor,
+        gamma_rings: torch.Tensor,
+        norm_w: torch.Tensor,
+        w_eff: torch.Tensor,
+        probs: torch.Tensor,
+        rstd: torch.Tensor,
+    ) -> tuple[list[torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor]:
+        _ = (grad_out, w_eff, probs, rstd)
+        return (
+            [torch.empty_like(s) for s in sources],
+            torch.empty_like(q_rings),
+            torch.empty_like(gamma_rings),
+            torch.empty_like(norm_w),
+        )
+
+    def _block_attn_res_setup_ctx(ctx: Any, inputs: Any, output: Any) -> None:
+        sources, q_rings, gamma_rings, norm_w, _eps = inputs
+        _out, probs, rstd, w_eff = output
+        ctx.mark_non_differentiable(probs, rstd, w_eff)
+        ctx.save_for_backward(q_rings, gamma_rings, norm_w, w_eff, probs, rstd, *sources)
+
+    def _block_attn_res_autograd_bwd(
+        ctx: Any, grad_out: Any, _g_probs: Any, _g_rstd: Any, _g_weff: Any
+    ) -> tuple[Any, Any, Any, Any, None]:
+        q_rings, gamma_rings, norm_w, w_eff, probs, rstd, *sources = ctx.saved_tensors
+        d_srcs, dq, dg, dnw = _block_attn_res_bwd_op(
+            grad_out, list(sources), q_rings, gamma_rings, norm_w, w_eff, probs, rstd
+        )
+        return d_srcs, dq, dg, dnw, None
+
+    _block_attn_res_fwd_op.register_autograd(
+        _block_attn_res_autograd_bwd, setup_context=_block_attn_res_setup_ctx
+    )
 
 
 def block_attn_res_triton(
@@ -626,7 +674,10 @@ def block_attn_res_triton(
         and norm_w.is_cuda
         and sources[0].dtype in (torch.bfloat16, torch.float16, torch.float32)
     ):
-        return _BlockAttnResDirectFn.apply(q_rings, gamma_rings, norm_w, float(eps), *sources)
+        out, _probs, _rstd, _weff = _block_attn_res_fwd_op(
+            list(sources), q_rings, gamma_rings, norm_w, float(eps)
+        )
+        return out
     return block_attn_res_torch_ref(sources, q_rings, gamma_rings, norm_w, eps=eps)
 
 

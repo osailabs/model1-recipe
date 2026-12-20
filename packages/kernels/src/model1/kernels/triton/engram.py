@@ -457,191 +457,372 @@ if HAS_TRITON:
             bucket = (z % prime_h) + offset_h
             tl.store(out_ptr + base_out + rt64 * stride_out_t + h, bucket, mask=t_mask)
 
-    class _EngramDotGateTritonFn(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx: Any, hn: Any, kn: Any, v_cat: Any, gk: Any, d_ring: int) -> Any:
-            orig_shape = v_cat.shape
-            d_tot = orig_shape[-1]
-            c_rings = d_tot // d_ring
-            n_rows = int(v_cat.numel()) // d_tot
-            hn2 = hn.reshape(n_rows, d_tot).contiguous()
-            kn2 = kn.reshape(n_rows, d_tot).contiguous()
-            v2 = v_cat.reshape(n_rows, d_tot).contiguous()
-            gk1 = gk.reshape(c_rings).contiguous()
+    @torch.library.custom_op("model1::engram_dot_gate_fwd", mutates_args=())
+    def _engram_dot_gate_fwd_op(
+        hn: torch.Tensor,
+        kn: torch.Tensor,
+        v_cat: torch.Tensor,
+        gk: torch.Tensor,
+        d_ring: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        orig_shape = v_cat.shape
+        d_tot = orig_shape[-1]
+        c_rings = d_tot // d_ring
+        n_rows = int(v_cat.numel()) // d_tot
+        hn2 = hn.reshape(n_rows, d_tot).contiguous()
+        kn2 = kn.reshape(n_rows, d_tot).contiguous()
+        v2 = v_cat.reshape(n_rows, d_tot).contiguous()
+        gk1 = gk.reshape(c_rings).contiguous()
 
-            u2 = torch.empty_like(v2)
-            g = torch.empty((n_rows,), device=v_cat.device, dtype=torch.float32)
-            block_d = triton.next_power_of_2(d_ring)
-            block_m = 16 if block_d <= 256 else 8
-            _engram_dot_gate_fwd_kernel[(triton.cdiv(n_rows, block_m),)](
-                hn2,
-                kn2,
-                v2,
-                gk1,
-                u2,
-                g,
-                n_rows,
-                d_ring,
-                1.0 / math.sqrt(float(d_ring)),
-                C_RINGS=c_rings,
-                BLOCK_M=block_m,
-                BLOCK_D=block_d,
-                num_warps=4,
-            )
-            ctx.save_for_backward(hn2, kn2, v2, gk1, g)
-            ctx.orig_shape = orig_shape
-            ctx.d_ring = d_ring
-            ctx.c_rings = c_rings
-            ctx.block_m = block_m
-            ctx.block_d = block_d
-            ctx.gk_shape = gk.shape
-            ctx.gk_dtype = gk.dtype
-            return u2.view(orig_shape)
+        u2 = torch.empty_like(v2)
+        g = torch.empty((n_rows,), device=v_cat.device, dtype=torch.float32)
+        block_d = triton.next_power_of_2(d_ring)
+        block_m = 16 if block_d <= 256 else 8
+        _engram_dot_gate_fwd_kernel[(triton.cdiv(n_rows, block_m),)](
+            hn2,
+            kn2,
+            v2,
+            gk1,
+            u2,
+            g,
+            n_rows,
+            d_ring,
+            1.0 / math.sqrt(float(d_ring)),
+            C_RINGS=c_rings,
+            BLOCK_M=block_m,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+        return u2.view(orig_shape), g
 
-        @staticmethod
-        def backward(ctx: Any, grad_u: Any) -> tuple[Any, Any, Any, Any, None]:
-            hn2, kn2, v2, gk1, g = ctx.saved_tensors
-            n_rows, d_tot = v2.shape
-            du2 = grad_u.reshape(n_rows, d_tot).contiguous()
-            dhn = torch.empty_like(hn2)
-            dkn = torch.empty_like(kn2)
-            dv = torch.empty_like(v2)
+    @_engram_dot_gate_fwd_op.register_fake
+    def _engram_dot_gate_fwd_fake(
+        hn: torch.Tensor,
+        kn: torch.Tensor,
+        v_cat: torch.Tensor,
+        gk: torch.Tensor,
+        d_ring: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        _ = (hn, kn, gk, d_ring)
+        n_rows = v_cat.numel() // v_cat.shape[-1]
+        return (
+            torch.empty_like(v_cat),
+            torch.empty((n_rows,), device=v_cat.device, dtype=torch.float32),
+        )
 
-            num_sms = get_num_sms(v2.device)
-            n_splits = min(triton.cdiv(n_rows, ctx.block_m), max(16, num_sms * 2))
-            dgk_part = torch.empty((n_splits, ctx.c_rings), device=v2.device, dtype=torch.float32)
-            _engram_dot_gate_bwd_kernel[(n_splits,)](
-                du2,
-                hn2,
-                kn2,
-                v2,
-                gk1,
-                g,
-                dhn,
-                dkn,
-                dv,
-                dgk_part,
-                n_rows,
-                ctx.d_ring,
-                1.0 / math.sqrt(float(ctx.d_ring)),
-                n_splits,
-                C_RINGS=ctx.c_rings,
-                BLOCK_M=ctx.block_m,
-                BLOCK_D=ctx.block_d,
-                num_warps=4,
-            )
-            dgk = dgk_part.sum(dim=0).view(ctx.gk_shape).to(ctx.gk_dtype)
-            return dhn.view(ctx.orig_shape), dkn.view(ctx.orig_shape), dv.view(ctx.orig_shape), dgk, None
+    @torch.library.custom_op("model1::engram_dot_gate_bwd", mutates_args=())
+    def _engram_dot_gate_bwd_op(
+        grad_u: torch.Tensor,
+        hn: torch.Tensor,
+        kn: torch.Tensor,
+        v_cat: torch.Tensor,
+        gk: torch.Tensor,
+        g: torch.Tensor,
+        d_ring: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        orig_shape = v_cat.shape
+        d_tot = orig_shape[-1]
+        c_rings = d_tot // d_ring
+        n_rows = int(v_cat.numel()) // d_tot
+        hn2 = hn.reshape(n_rows, d_tot).contiguous()
+        kn2 = kn.reshape(n_rows, d_tot).contiguous()
+        v2 = v_cat.reshape(n_rows, d_tot).contiguous()
+        gk1 = gk.reshape(c_rings).contiguous()
+        g_c = g.contiguous()
+        du2 = grad_u.reshape(n_rows, d_tot).contiguous()
+        dhn = torch.empty_like(hn2)
+        dkn = torch.empty_like(kn2)
+        dv = torch.empty_like(v2)
 
-    class _CausalDWConvSiLUAddTritonFn(torch.autograd.Function):
-        @staticmethod
-        def forward(
-            ctx: Any, un: Any, cw: Any, conv_alpha: Any, u: Any, scale: Any, d_ring: int
-        ) -> Any:
-            un_c = un.contiguous()
-            u_c = u.contiguous()
-            b_size, t_len, d_tot = un_c.shape
-            k_sz = cw.shape[-1]
-            c_rings = d_tot // d_ring
-            cw2 = cw.reshape(d_tot, k_sz).contiguous()
-            ca1 = conv_alpha.reshape(c_rings).contiguous()
-            sc0 = scale.reshape(()).contiguous()
+        block_d = triton.next_power_of_2(d_ring)
+        block_m = 16 if block_d <= 256 else 8
+        num_sms = get_num_sms(v2.device)
+        n_splits = min(triton.cdiv(n_rows, block_m), max(16, num_sms * 2))
+        dgk_part = torch.empty((n_splits, c_rings), device=v2.device, dtype=torch.float32)
+        _engram_dot_gate_bwd_kernel[(n_splits,)](
+            du2,
+            hn2,
+            kn2,
+            v2,
+            gk1,
+            g_c,
+            dhn,
+            dkn,
+            dv,
+            dgk_part,
+            n_rows,
+            d_ring,
+            1.0 / math.sqrt(float(d_ring)),
+            n_splits,
+            C_RINGS=c_rings,
+            BLOCK_M=block_m,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+        dgk = dgk_part.sum(dim=0).view(gk.shape).to(gk.dtype)
+        return dhn.view(orig_shape), dkn.view(orig_shape), dv.view(orig_shape), dgk
 
-            out = torch.empty_like(un_c)
-            block_d = min(128, max(64, triton.next_power_of_2(d_tot)))
-            block_t = 32
-            grid = (b_size, triton.cdiv(t_len, block_t), triton.cdiv(d_tot, block_d))
-            _causal_dwconv4_silu_add_fwd_kernel[grid](
-                un_c,
-                cw2,
-                ca1,
-                u_c,
-                sc0,
-                out,
-                b_size,
-                t_len,
-                d_tot,
-                d_ring,
-                K=k_sz,
-                BLOCK_T=block_t,
-                BLOCK_D=block_d,
-                num_warps=4,
-            )
-            ctx.save_for_backward(un_c, cw2, ca1, u_c, sc0)
-            ctx.cw_shape = cw.shape
-            ctx.cw_dtype = cw.dtype
-            ctx.ca_shape = conv_alpha.shape
-            ctx.ca_dtype = conv_alpha.dtype
-            ctx.sc_shape = scale.shape
-            ctx.sc_dtype = scale.dtype
-            ctx.d_ring = d_ring
-            ctx.c_rings = c_rings
-            ctx.k_sz = k_sz
-            ctx.block_t = block_t
-            ctx.block_d = block_d
-            return out
+    @_engram_dot_gate_bwd_op.register_fake
+    def _engram_dot_gate_bwd_fake(
+        grad_u: torch.Tensor,
+        hn: torch.Tensor,
+        kn: torch.Tensor,
+        v_cat: torch.Tensor,
+        gk: torch.Tensor,
+        g: torch.Tensor,
+        d_ring: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        _ = (grad_u, g, d_ring)
+        return (
+            torch.empty_like(hn),
+            torch.empty_like(kn),
+            torch.empty_like(v_cat),
+            torch.empty_like(gk),
+        )
 
-        @staticmethod
-        def backward(ctx: Any, grad_out: Any) -> tuple[Any, Any, Any, Any, Any, None]:
-            un_c, cw2, ca1, u_c, sc0 = ctx.saved_tensors
-            b_size, t_len, d_tot = un_c.shape
-            dout = grad_out.contiguous()
-            du = torch.empty_like(u_c)
-            dconv = torch.empty((b_size, t_len, d_tot), device=un_c.device, dtype=torch.float32)
+    def _engram_dot_gate_setup_ctx(ctx: Any, inputs: Any, output: Any) -> None:
+        hn, kn, v_cat, gk, d_ring = inputs
+        _u, g = output
+        ctx.mark_non_differentiable(g)
+        ctx.save_for_backward(hn, kn, v_cat, gk, g)
+        ctx.d_ring = int(d_ring)
 
-            n_d_blks = triton.cdiv(d_tot, ctx.block_d)
-            dcw_part = torch.empty((b_size, d_tot, ctx.k_sz), device=un_c.device, dtype=torch.float32)
-            dca_part = torch.empty((b_size, d_tot), device=un_c.device, dtype=torch.float32)
-            dscale_part = torch.empty((b_size, n_d_blks), device=un_c.device, dtype=torch.float32)
+    def _engram_dot_gate_autograd_bwd(
+        ctx: Any, grad_u: Any, _grad_g: Any
+    ) -> tuple[Any, Any, Any, Any, None]:
+        hn, kn, v_cat, gk, g = ctx.saved_tensors
+        dhn, dkn, dv, dgk = _engram_dot_gate_bwd_op(grad_u, hn, kn, v_cat, gk, g, ctx.d_ring)
+        return dhn, dkn, dv, dgk, None
 
-            _causal_dwconv_bwd_pass1_kernel[(b_size, n_d_blks)](
-                dout,
-                un_c,
-                cw2,
-                ca1,
-                u_c,
-                sc0,
-                du,
-                dconv,
-                dcw_part,
-                dca_part,
-                dscale_part,
-                b_size,
-                t_len,
-                d_tot,
-                ctx.d_ring,
-                C_RINGS=ctx.c_rings,
-                K=ctx.k_sz,
-                BLOCK_T=ctx.block_t,
-                BLOCK_D=ctx.block_d,
-                num_warps=4,
-            )
+    _engram_dot_gate_fwd_op.register_autograd(
+        _engram_dot_gate_autograd_bwd, setup_context=_engram_dot_gate_setup_ctx
+    )
 
-            dun = torch.empty_like(un_c)
-            grid2 = (b_size, triton.cdiv(t_len, ctx.block_t), n_d_blks)
-            _causal_dwconv_bwd_pass2_dun_kernel[grid2](
-                dconv,
-                cw2,
-                dun,
-                b_size,
-                t_len,
-                d_tot,
-                K=ctx.k_sz,
-                BLOCK_T=ctx.block_t,
-                BLOCK_D=ctx.block_d,
-                num_warps=4,
-            )
+    @torch.library.custom_op("model1::causal_dwconv1d_silu_add_fwd", mutates_args=())
+    def _causal_dwconv_fwd_op(
+        un: torch.Tensor,
+        cw: torch.Tensor,
+        conv_alpha: torch.Tensor,
+        u: torch.Tensor,
+        scale: torch.Tensor,
+        d_ring: int,
+    ) -> torch.Tensor:
+        un_c = un.contiguous()
+        u_c = u.contiguous()
+        b_size, t_len, d_tot = un_c.shape
+        k_sz = cw.shape[-1]
+        c_rings = d_tot // d_ring
+        cw2 = cw.reshape(d_tot, k_sz).contiguous()
+        ca1 = conv_alpha.reshape(c_rings).contiguous()
+        sc0 = scale.reshape(()).contiguous()
 
-            dcw = dcw_part.sum(dim=0).view(ctx.cw_shape).to(ctx.cw_dtype)
-            dca = (
-                dca_part.sum(dim=0)
-                .view(ctx.c_rings, ctx.d_ring)
-                .sum(dim=-1)
-                .view(ctx.ca_shape)
-                .to(ctx.ca_dtype)
-            )
-            dscale = dscale_part.sum().view(ctx.sc_shape).to(ctx.sc_dtype)
-            return dun, dcw, dca, du, dscale, None
+        out = torch.empty_like(un_c)
+        block_d = min(128, max(64, triton.next_power_of_2(d_tot)))
+        block_t = 32
+        grid = (b_size, triton.cdiv(t_len, block_t), triton.cdiv(d_tot, block_d))
+        _causal_dwconv4_silu_add_fwd_kernel[grid](
+            un_c,
+            cw2,
+            ca1,
+            u_c,
+            sc0,
+            out,
+            b_size,
+            t_len,
+            d_tot,
+            d_ring,
+            K=k_sz,
+            BLOCK_T=block_t,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+        return out
+
+    @_causal_dwconv_fwd_op.register_fake
+    def _causal_dwconv_fwd_fake(
+        un: torch.Tensor,
+        cw: torch.Tensor,
+        conv_alpha: torch.Tensor,
+        u: torch.Tensor,
+        scale: torch.Tensor,
+        d_ring: int,
+    ) -> torch.Tensor:
+        _ = (cw, conv_alpha, u, scale, d_ring)
+        return torch.empty_like(un)
+
+    @torch.library.custom_op("model1::causal_dwconv1d_silu_add_bwd", mutates_args=())
+    def _causal_dwconv_bwd_op(
+        grad_out: torch.Tensor,
+        un: torch.Tensor,
+        cw: torch.Tensor,
+        conv_alpha: torch.Tensor,
+        u: torch.Tensor,
+        scale: torch.Tensor,
+        d_ring: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        un_c = un.contiguous()
+        u_c = u.contiguous()
+        b_size, t_len, d_tot = un_c.shape
+        k_sz = cw.shape[-1]
+        c_rings = d_tot // d_ring
+        cw2 = cw.reshape(d_tot, k_sz).contiguous()
+        ca1 = conv_alpha.reshape(c_rings).contiguous()
+        sc0 = scale.reshape(()).contiguous()
+        dout = grad_out.contiguous()
+
+        du = torch.empty_like(u_c)
+        dconv = torch.empty((b_size, t_len, d_tot), device=un_c.device, dtype=torch.float32)
+
+        block_d = min(128, max(64, triton.next_power_of_2(d_tot)))
+        block_t = 32
+        n_d_blks = triton.cdiv(d_tot, block_d)
+        dcw_part = torch.empty((b_size, d_tot, k_sz), device=un_c.device, dtype=torch.float32)
+        dca_part = torch.empty((b_size, d_tot), device=un_c.device, dtype=torch.float32)
+        dscale_part = torch.empty((b_size, n_d_blks), device=un_c.device, dtype=torch.float32)
+
+        _causal_dwconv_bwd_pass1_kernel[(b_size, n_d_blks)](
+            dout,
+            un_c,
+            cw2,
+            ca1,
+            u_c,
+            sc0,
+            du,
+            dconv,
+            dcw_part,
+            dca_part,
+            dscale_part,
+            b_size,
+            t_len,
+            d_tot,
+            d_ring,
+            C_RINGS=c_rings,
+            K=k_sz,
+            BLOCK_T=block_t,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+
+        dun = torch.empty_like(un_c)
+        grid2 = (b_size, triton.cdiv(t_len, block_t), n_d_blks)
+        _causal_dwconv_bwd_pass2_dun_kernel[grid2](
+            dconv,
+            cw2,
+            dun,
+            b_size,
+            t_len,
+            d_tot,
+            K=k_sz,
+            BLOCK_T=block_t,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+
+        dcw = dcw_part.sum(dim=0).view(cw.shape).to(cw.dtype)
+        dca = (
+            dca_part.sum(dim=0)
+            .view(c_rings, d_ring)
+            .sum(dim=-1)
+            .view(conv_alpha.shape)
+            .to(conv_alpha.dtype)
+        )
+        dscale = dscale_part.sum().view(scale.shape).to(scale.dtype)
+        return dun, dcw, dca, du, dscale
+
+    @_causal_dwconv_bwd_op.register_fake
+    def _causal_dwconv_bwd_fake(
+        grad_out: torch.Tensor,
+        un: torch.Tensor,
+        cw: torch.Tensor,
+        conv_alpha: torch.Tensor,
+        u: torch.Tensor,
+        scale: torch.Tensor,
+        d_ring: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        _ = (grad_out, d_ring)
+        return (
+            torch.empty_like(un),
+            torch.empty_like(cw),
+            torch.empty_like(conv_alpha),
+            torch.empty_like(u),
+            torch.empty_like(scale),
+        )
+
+    def _causal_dwconv_setup_ctx(ctx: Any, inputs: Any, output: Any) -> None:
+        un, cw, conv_alpha, u, scale, d_ring = inputs
+        _ = output
+        ctx.save_for_backward(un, cw, conv_alpha, u, scale)
+        ctx.d_ring = int(d_ring)
+
+    def _causal_dwconv_autograd_bwd(
+        ctx: Any, grad_out: Any
+    ) -> tuple[Any, Any, Any, Any, Any, None]:
+        un, cw, conv_alpha, u, scale = ctx.saved_tensors
+        dun, dcw, dca, du, dscale = _causal_dwconv_bwd_op(
+            grad_out, un, cw, conv_alpha, u, scale, ctx.d_ring
+        )
+        return dun, dcw, dca, du, dscale, None
+
+    _causal_dwconv_fwd_op.register_autograd(
+        _causal_dwconv_autograd_bwd, setup_context=_causal_dwconv_setup_ctx
+    )
+
+    @torch.library.custom_op("model1::engram_hash", mutates_args=())
+    def _engram_hash_op(
+        idx: torch.Tensor,
+        pat_offs: torch.Tensor,
+        pat_lens: torch.Tensor,
+        pat_ids: torch.Tensor,
+        primes: torch.Tensor,
+        offsets: torch.Tensor,
+        head_seeds: torch.Tensor,
+        hash_mults: torch.Tensor,
+    ) -> torch.Tensor:
+        b_size, t_len = idx.shape
+        n_heads = int(primes.shape[0])
+        max_pat_len = int(pat_offs.shape[1])
+        out = torch.empty((b_size, t_len, n_heads), device=idx.device, dtype=torch.int64)
+        idx_c = idx.contiguous()
+        block_t = 64
+        _engram_hash_kernel[(b_size, triton.cdiv(t_len, block_t))](
+            idx_c,
+            pat_offs,
+            pat_lens,
+            pat_ids,
+            primes,
+            offsets,
+            head_seeds,
+            hash_mults,
+            out,
+            idx_c.stride(0),
+            out.stride(0),
+            out.stride(1),
+            b_size,
+            t_len,
+            N_HEADS=n_heads,
+            MAX_PAT_LEN=max_pat_len,
+            BLOCK_T=block_t,
+            num_warps=4,
+        )
+        return out
+
+    @_engram_hash_op.register_fake
+    def _engram_hash_fake(
+        idx: torch.Tensor,
+        pat_offs: torch.Tensor,
+        pat_lens: torch.Tensor,
+        pat_ids: torch.Tensor,
+        primes: torch.Tensor,
+        offsets: torch.Tensor,
+        head_seeds: torch.Tensor,
+        hash_mults: torch.Tensor,
+    ) -> torch.Tensor:
+        _ = (pat_offs, pat_lens, pat_ids, offsets, head_seeds, hash_mults)
+        return torch.empty(
+            (idx.shape[0], idx.shape[1], primes.shape[0]),
+            device=idx.device,
+            dtype=torch.int64,
+        )
 
 
 def engram_dot_gate_triton(hn: Any, kn: Any, v_cat: Any, gk: Any, d_ring: int) -> Any:
@@ -656,7 +837,8 @@ def engram_dot_gate_triton(hn: Any, kn: Any, v_cat: Any, gk: Any, d_ring: int) -
         and d_ring <= 1024
         and v_cat.dtype in (torch.bfloat16, torch.float16, torch.float32)
     ):
-        return _EngramDotGateTritonFn.apply(hn, kn, v_cat, gk, int(d_ring))
+        u, _g = _engram_dot_gate_fwd_op(hn, kn, v_cat, gk, int(d_ring))
+        return u
     return engram_dot_gate_torch_ref(hn, kn, v_cat, gk, d_ring)
 
 
@@ -678,7 +860,7 @@ def causal_dwconv1d_silu_add_triton(
         and 1 <= k_sz <= 4
         and un.dtype in (torch.bfloat16, torch.float16, torch.float32)
     ):
-        return _CausalDWConvSiLUAddTritonFn.apply(un, cw, conv_alpha, u, scale, int(d_ring))
+        return _causal_dwconv_fwd_op(un, cw, conv_alpha, u, scale, int(d_ring))
     return causal_dwconv1d_silu_add_torch_ref(un, cw, conv_alpha, u, scale, d_ring)
 
 
@@ -695,30 +877,6 @@ def engram_hash_triton(
     """Single-launch bit-exact 63-bit causal multi-head prime hashing on CUDA."""
     if not HAS_TORCH:
         raise ImportError("PyTorch is required for engram_hash_triton")
-    b_size, t_len = idx.shape
-    n_heads = int(primes.shape[0])
-    max_pat_len = int(pat_offs.shape[1])
-    out = torch.empty((b_size, t_len, n_heads), device=idx.device, dtype=torch.int64)
-    idx_c = idx.contiguous()
-    block_t = 64
-    _engram_hash_kernel[(b_size, triton.cdiv(t_len, block_t))](
-        idx_c,
-        pat_offs,
-        pat_lens,
-        pat_ids,
-        primes,
-        offsets,
-        head_seeds,
-        hash_mults,
-        out,
-        idx_c.stride(0),
-        out.stride(0),
-        out.stride(1),
-        b_size,
-        t_len,
-        N_HEADS=n_heads,
-        MAX_PAT_LEN=max_pat_len,
-        BLOCK_T=block_t,
-        num_warps=4,
+    return _engram_hash_op(
+        idx, pat_offs, pat_lens, pat_ids, primes, offsets, head_seeds, hash_mults
     )
-    return out

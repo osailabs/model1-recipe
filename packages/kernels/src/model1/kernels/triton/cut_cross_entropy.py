@@ -552,229 +552,516 @@ if HAS_TRITON:
         q = (t.float() / scale).clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(torch.float8_e4m3fn)
         return q.contiguous(), scale
 
-    class _CutLinearCETritonFn(torch.autograd.Function):
-        @staticmethod
-        def forward(
-            ctx: Any,
-            x_2d: Any,
-            weight: Any,
-            targets_1d: Any,
-            ignore_index: int,
-            use_fp8: bool,
-        ) -> Any:
-            x_c = x_2d.contiguous()
-            w_c = weight.to(x_c.dtype).contiguous()
-            y_l = targets_1d.to(torch.int64).contiguous()
-            n_tok, d_in = x_c.shape
-            v_size = w_c.shape[0]
-            device = x_c.device
+    def _cce_bwd_impl(
+        grad_out: torch.Tensor,
+        x_2d: torch.Tensor,
+        weight: torch.Tensor,
+        targets_1d: torch.Tensor,
+        x_q: torch.Tensor,
+        w_q: torch.Tensor,
+        x_scale: torch.Tensor,
+        w_scale: torch.Tensor,
+        logit_scale: torch.Tensor,
+        lse: torch.Tensor,
+        inv_n: torch.Tensor,
+        ignore_index: int,
+        fp8_active: bool,
+        need_dx: bool,
+        need_dw: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        x_c = x_2d.contiguous()
+        w_c = weight.to(x_c.dtype).contiguous()
+        y_l = targets_1d.to(torch.int64).contiguous()
+        n_tok, d_in = x_c.shape
+        v_size = w_c.shape[0]
+        device = x_c.device
 
-            lse = torch.empty((n_tok,), device=device, dtype=torch.float32)
-            n_bkt = _size_bucket(n_tok)
-            v_bkt = _size_bucket(v_size)
+        g_scale = grad_out.to(torch.float32) * inv_n
+        n_bkt = _size_bucket(n_tok)
+        v_bkt = _size_bucket(v_size)
 
-            fp8_active = bool(use_fp8 and d_in <= 256 and hasattr(torch, "float8_e4m3fn"))
-            if fp8_active:
-                x_q, x_scale = _quantize_fp8_tensor(x_c)
-                w_q, w_scale = _quantize_fp8_tensor(w_c)
-                logit_scale = x_scale * w_scale
-            else:
-                x_q, w_q = x_c, w_c
-                x_scale = torch.ones((), device=device, dtype=torch.float32)
-                w_scale = x_scale
-                logit_scale = x_scale
-
+        if need_dx:
+            dx = torch.empty_like(x_c)
             if d_in <= 256:
                 d_pad = max(16, triton.next_power_of_2(d_in))
-                _cce_fwd_lse_hoisted_kernel[lambda meta: (triton.cdiv(n_tok, meta["BLOCK_M"]),)](
+                _cce_bwd_dx_hoisted_kernel[lambda meta: (triton.cdiv(n_tok, meta["BLOCK_M"]),)](
                     x_q,
                     w_q,
-                    logit_scale,
+                    w_c,
+                    y_l,
                     lse,
+                    g_scale,
+                    logit_scale,
+                    w_scale,
+                    dx,
                     x_q.stride(0),
                     w_q.stride(0),
+                    w_c.stride(0),
+                    dx.stride(0),
                     n_tok,
                     v_size,
                     D=d_in,
                     D_PAD=d_pad,
+                    ignore_index=ignore_index,
                     N_BUCKET=n_bkt,
                     V_BUCKET=v_bkt,
                     IS_FP8=fp8_active,
                 )
             else:
-                _cce_fwd_lse_tiled_kernel[(triton.cdiv(n_tok, 128),)](
+                block_d = 128
+                _cce_bwd_dx_tiled_d_kernel[(triton.cdiv(n_tok, 64), triton.cdiv(d_in, block_d))](
                     x_c,
                     w_c,
+                    y_l,
                     lse,
+                    g_scale,
+                    dx,
                     x_c.stride(0),
                     w_c.stride(0),
+                    dx.stride(0),
                     n_tok,
                     v_size,
                     D=d_in,
-                    BLOCK_M=128,
-                    BLOCK_N=128,
+                    ignore_index=ignore_index,
+                    BLOCK_M=64,
+                    BLOCK_N=64,
                     BLOCK_K=64,
+                    BLOCK_D=block_d,
                     num_warps=4,
                     num_stages=3,
                 )
+            dx_out = dx.to(x_2d.dtype)
+        else:
+            dx_out = torch.empty((0,), device=device, dtype=x_2d.dtype)
 
-            # Target logit always computed in exact FP32 from original BF16/FP16 tensors
-            tok_loss = torch.empty((n_tok,), device=device, dtype=torch.float32)
-            blk_k = min(128, max(32, triton.next_power_of_2(d_in)))
-            _cce_tgt_loss_kernel[(triton.cdiv(n_tok, 64),)](
+        if need_dw:
+            dw_f32 = torch.empty((v_size, d_in), device=device, dtype=torch.float32)
+            if d_in <= 256:
+                d_pad = max(16, triton.next_power_of_2(d_in))
+                _cce_bwd_dw_hoisted_kernel[lambda meta: (triton.cdiv(v_size, meta["BLOCK_N"]),)](
+                    x_q,
+                    w_q,
+                    y_l,
+                    lse,
+                    g_scale,
+                    logit_scale,
+                    x_scale,
+                    dw_f32,
+                    x_q.stride(0),
+                    w_q.stride(0),
+                    dw_f32.stride(0),
+                    n_tok,
+                    v_size,
+                    D=d_in,
+                    D_PAD=d_pad,
+                    ignore_index=ignore_index,
+                    N_BUCKET=n_bkt,
+                    V_BUCKET=v_bkt,
+                    IS_FP8=fp8_active,
+                )
+            else:
+                block_d = 128
+                _cce_bwd_dw_tiled_d_kernel[(triton.cdiv(v_size, 64), triton.cdiv(d_in, block_d))](
+                    x_c,
+                    w_c,
+                    y_l,
+                    lse,
+                    g_scale,
+                    dw_f32,
+                    x_c.stride(0),
+                    w_c.stride(0),
+                    dw_f32.stride(0),
+                    n_tok,
+                    v_size,
+                    D=d_in,
+                    ignore_index=ignore_index,
+                    BLOCK_M=64,
+                    BLOCK_N=64,
+                    BLOCK_K=64,
+                    BLOCK_D=block_d,
+                    num_warps=4,
+                    num_stages=3,
+                )
+            valid = y_l != ignore_index
+            safe_y = torch.where(valid, y_l, torch.zeros_like(y_l))
+            src_x = torch.where(
+                valid.unsqueeze(-1),
+                x_c.float() * (-g_scale),
+                torch.zeros(1, device=device, dtype=torch.float32),
+            )
+            dw_f32.index_add_(0, safe_y, src_x)
+            dw_out = dw_f32.to(weight.dtype)
+        else:
+            dw_out = torch.empty((0,), device=device, dtype=weight.dtype)
+
+        return dx_out, dw_out
+
+    def _cce_tgt_and_loss(
+        x_c: torch.Tensor,
+        w_c: torch.Tensor,
+        y_l: torch.Tensor,
+        lse: torch.Tensor,
+        ignore_index: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        n_tok, d_in = x_c.shape
+        tok_loss = torch.empty((n_tok,), device=x_c.device, dtype=torch.float32)
+        blk_k = min(128, max(32, triton.next_power_of_2(d_in)))
+        _cce_tgt_loss_kernel[(triton.cdiv(n_tok, 64),)](
+            x_c,
+            w_c,
+            y_l,
+            lse,
+            tok_loss,
+            x_c.stride(0),
+            w_c.stride(0),
+            n_tok,
+            D=d_in,
+            ignore_index=int(ignore_index),
+            BLOCK_M=64,
+            BLOCK_K=blk_k,
+            num_warps=4,
+        )
+        valid = y_l != ignore_index
+        n_valid = valid.sum().to(torch.float32)
+        inv_n = torch.where(n_valid > 0, 1.0 / n_valid.clamp_min(1.0), torch.zeros_like(n_valid))
+        loss = tok_loss.sum() * inv_n
+        return loss, inv_n
+
+    @torch.library.custom_op("model1::cut_linear_ce_bf16_fwd", mutates_args=())
+    def _cut_linear_ce_bf16_fwd_op(
+        x_2d: torch.Tensor,
+        weight: torch.Tensor,
+        targets_1d: torch.Tensor,
+        ignore_index: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        x_c = x_2d.contiguous()
+        w_c = weight.to(x_c.dtype).contiguous()
+        y_l = targets_1d.to(torch.int64).contiguous()
+        n_tok, d_in = x_c.shape
+        v_size = w_c.shape[0]
+        device = x_c.device
+
+        lse = torch.empty((n_tok,), device=device, dtype=torch.float32)
+        if d_in <= 256:
+            d_pad = max(16, triton.next_power_of_2(d_in))
+            unit = torch.ones((), device=device, dtype=torch.float32)
+            _cce_fwd_lse_hoisted_kernel[lambda meta: (triton.cdiv(n_tok, meta["BLOCK_M"]),)](
                 x_c,
                 w_c,
-                y_l,
+                unit,
                 lse,
-                tok_loss,
                 x_c.stride(0),
                 w_c.stride(0),
                 n_tok,
+                v_size,
                 D=d_in,
-                ignore_index=int(ignore_index),
-                BLOCK_M=64,
-                BLOCK_K=blk_k,
-                num_warps=4,
+                D_PAD=d_pad,
+                N_BUCKET=_size_bucket(n_tok),
+                V_BUCKET=_size_bucket(v_size),
+                IS_FP8=False,
             )
+        else:
+            _cce_fwd_lse_tiled_kernel[(triton.cdiv(n_tok, 128),)](
+                x_c,
+                w_c,
+                lse,
+                x_c.stride(0),
+                w_c.stride(0),
+                n_tok,
+                v_size,
+                D=d_in,
+                BLOCK_M=128,
+                BLOCK_N=128,
+                BLOCK_K=64,
+                num_warps=4,
+                num_stages=3,
+            )
+        loss, inv_n = _cce_tgt_and_loss(x_c, w_c, y_l, lse, ignore_index)
+        return loss, lse, inv_n
 
-            valid = y_l != ignore_index
-            n_valid = valid.sum().to(torch.float32)
-            inv_n = torch.where(n_valid > 0, 1.0 / n_valid.clamp_min(1.0), torch.zeros_like(n_valid))
-            loss = tok_loss.sum() * inv_n
+    @_cut_linear_ce_bf16_fwd_op.register_fake
+    def _cut_linear_ce_bf16_fwd_fake(
+        x_2d: torch.Tensor,
+        weight: torch.Tensor,
+        targets_1d: torch.Tensor,
+        ignore_index: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        _ = (weight, targets_1d, ignore_index)
+        dev = x_2d.device
+        return (
+            torch.empty((), device=dev, dtype=torch.float32),
+            torch.empty((x_2d.shape[0],), device=dev, dtype=torch.float32),
+            torch.empty((), device=dev, dtype=torch.float32),
+        )
 
-            ctx.save_for_backward(x_c, w_c, x_q, w_q, x_scale, w_scale, logit_scale, y_l, lse, inv_n)
-            ctx.ignore_index = int(ignore_index)
-            ctx.fp8_active = fp8_active
-            ctx.x_dtype = x_2d.dtype
-            ctx.w_dtype = weight.dtype
-            return loss
+    @torch.library.custom_op("model1::cut_linear_ce_bf16_bwd", mutates_args=())
+    def _cut_linear_ce_bf16_bwd_op(
+        grad_out: torch.Tensor,
+        x_2d: torch.Tensor,
+        weight: torch.Tensor,
+        targets_1d: torch.Tensor,
+        lse: torch.Tensor,
+        inv_n: torch.Tensor,
+        ignore_index: int,
+        need_dx: bool,
+        need_dw: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        x_c = x_2d.contiguous()
+        w_c = weight.to(x_c.dtype).contiguous()
+        unit = torch.ones((), device=x_c.device, dtype=torch.float32)
+        return _cce_bwd_impl(
+            grad_out,
+            x_c,
+            weight,
+            targets_1d,
+            x_c,
+            w_c,
+            unit,
+            unit,
+            unit,
+            lse,
+            inv_n,
+            ignore_index,
+            False,
+            need_dx,
+            need_dw,
+        )
 
-        @staticmethod
-        def backward(ctx: Any, grad_out: Any) -> tuple[Any, Any, None, None, None]:
-            x_c, w_c, x_q, w_q, x_scale, w_scale, logit_scale, y_l, lse, inv_n = ctx.saved_tensors
-            n_tok, d_in = x_c.shape
-            v_size = w_c.shape[0]
-            device = x_c.device
-            ignore_index = ctx.ignore_index
-            fp8_active = ctx.fp8_active
+    @_cut_linear_ce_bf16_bwd_op.register_fake
+    def _cut_linear_ce_bf16_bwd_fake(
+        grad_out: torch.Tensor,
+        x_2d: torch.Tensor,
+        weight: torch.Tensor,
+        targets_1d: torch.Tensor,
+        lse: torch.Tensor,
+        inv_n: torch.Tensor,
+        ignore_index: int,
+        need_dx: bool,
+        need_dw: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        _ = (grad_out, targets_1d, lse, inv_n, ignore_index)
+        dx = (
+            torch.empty_like(x_2d)
+            if need_dx
+            else torch.empty((0,), device=x_2d.device, dtype=x_2d.dtype)
+        )
+        dw = (
+            torch.empty_like(weight)
+            if need_dw
+            else torch.empty((0,), device=weight.device, dtype=weight.dtype)
+        )
+        return dx, dw
 
-            g_scale = grad_out.to(torch.float32) * inv_n
-            n_bkt = _size_bucket(n_tok)
-            v_bkt = _size_bucket(v_size)
+    def _cut_linear_ce_bf16_setup_ctx(ctx: Any, inputs: Any, output: Any) -> None:
+        x_2d, weight, targets_1d, ignore_index = inputs
+        _loss, lse, inv_n = output
+        ctx.mark_non_differentiable(lse, inv_n)
+        ctx.save_for_backward(x_2d, weight, targets_1d, lse, inv_n)
+        ctx.ignore_index = int(ignore_index)
 
-            dx = None
-            if ctx.needs_input_grad[0]:
-                dx = torch.empty_like(x_c)
-                if d_in <= 256:
-                    d_pad = max(16, triton.next_power_of_2(d_in))
-                    _cce_bwd_dx_hoisted_kernel[lambda meta: (triton.cdiv(n_tok, meta["BLOCK_M"]),)](
-                        x_q,
-                        w_q,
-                        w_c,
-                        y_l,
-                        lse,
-                        g_scale,
-                        logit_scale,
-                        w_scale,
-                        dx,
-                        x_q.stride(0),
-                        w_q.stride(0),
-                        w_c.stride(0),
-                        dx.stride(0),
-                        n_tok,
-                        v_size,
-                        D=d_in,
-                        D_PAD=d_pad,
-                        ignore_index=ignore_index,
-                        N_BUCKET=n_bkt,
-                        V_BUCKET=v_bkt,
-                        IS_FP8=fp8_active,
-                    )
-                else:
-                    block_d = 128
-                    _cce_bwd_dx_tiled_d_kernel[(triton.cdiv(n_tok, 64), triton.cdiv(d_in, block_d))](
-                        x_c,
-                        w_c,
-                        y_l,
-                        lse,
-                        g_scale,
-                        dx,
-                        x_c.stride(0),
-                        w_c.stride(0),
-                        dx.stride(0),
-                        n_tok,
-                        v_size,
-                        D=d_in,
-                        ignore_index=ignore_index,
-                        BLOCK_M=64,
-                        BLOCK_N=64,
-                        BLOCK_K=64,
-                        BLOCK_D=block_d,
-                        num_warps=4,
-                        num_stages=3,
-                    )
-                dx = dx.to(ctx.x_dtype)
+    def _cut_linear_ce_bf16_autograd_bwd(
+        ctx: Any, grad_out: Any, _g_lse: Any, _g_inv_n: Any
+    ) -> tuple[Any, Any, None, None]:
+        x_2d, weight, targets_1d, lse, inv_n = ctx.saved_tensors
+        need_dx = bool(ctx.needs_input_grad[0])
+        need_dw = bool(ctx.needs_input_grad[1])
+        dx, dw = _cut_linear_ce_bf16_bwd_op(
+            grad_out, x_2d, weight, targets_1d, lse, inv_n, ctx.ignore_index, need_dx, need_dw
+        )
+        return (dx if need_dx else None), (dw if need_dw else None), None, None
 
-            dw = None
-            if ctx.needs_input_grad[1]:
-                dw_f32 = torch.empty((v_size, d_in), device=device, dtype=torch.float32)
-                if d_in <= 256:
-                    d_pad = max(16, triton.next_power_of_2(d_in))
-                    _cce_bwd_dw_hoisted_kernel[lambda meta: (triton.cdiv(v_size, meta["BLOCK_N"]),)](
-                        x_q,
-                        w_q,
-                        y_l,
-                        lse,
-                        g_scale,
-                        logit_scale,
-                        x_scale,
-                        dw_f32,
-                        x_q.stride(0),
-                        w_q.stride(0),
-                        dw_f32.stride(0),
-                        n_tok,
-                        v_size,
-                        D=d_in,
-                        D_PAD=d_pad,
-                        ignore_index=ignore_index,
-                        N_BUCKET=n_bkt,
-                        V_BUCKET=v_bkt,
-                        IS_FP8=fp8_active,
-                    )
-                else:
-                    block_d = 128
-                    _cce_bwd_dw_tiled_d_kernel[(triton.cdiv(v_size, 64), triton.cdiv(d_in, block_d))](
-                        x_c,
-                        w_c,
-                        y_l,
-                        lse,
-                        g_scale,
-                        dw_f32,
-                        x_c.stride(0),
-                        w_c.stride(0),
-                        dw_f32.stride(0),
-                        n_tok,
-                        v_size,
-                        D=d_in,
-                        ignore_index=ignore_index,
-                        BLOCK_M=64,
-                        BLOCK_N=64,
-                        BLOCK_K=64,
-                        BLOCK_D=block_d,
-                        num_warps=4,
-                        num_stages=3,
-                    )
-                valid = y_l != ignore_index
-                safe_y = torch.where(valid, y_l, torch.zeros_like(y_l))
-                src_x = torch.where(
-                    valid.unsqueeze(-1),
-                    x_c.float() * (-g_scale),
-                    torch.zeros(1, device=device, dtype=torch.float32),
-                )
-                dw_f32.index_add_(0, safe_y, src_x)
-                dw = dw_f32.to(ctx.w_dtype)
+    _cut_linear_ce_bf16_fwd_op.register_autograd(
+        _cut_linear_ce_bf16_autograd_bwd, setup_context=_cut_linear_ce_bf16_setup_ctx
+    )
 
-            return dx, dw, None, None, None
+    @torch.library.custom_op("model1::cut_linear_ce_fp8_fwd", mutates_args=())
+    def _cut_linear_ce_fp8_fwd_op(
+        x_2d: torch.Tensor,
+        weight: torch.Tensor,
+        targets_1d: torch.Tensor,
+        ignore_index: int,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        x_c = x_2d.contiguous()
+        w_c = weight.to(x_c.dtype).contiguous()
+        y_l = targets_1d.to(torch.int64).contiguous()
+        n_tok, d_in = x_c.shape
+        v_size = w_c.shape[0]
+        device = x_c.device
+
+        x_q, x_scale = _quantize_fp8_tensor(x_c)
+        w_q, w_scale = _quantize_fp8_tensor(w_c)
+        logit_scale = x_scale * w_scale
+
+        lse = torch.empty((n_tok,), device=device, dtype=torch.float32)
+        d_pad = max(16, triton.next_power_of_2(d_in))
+        _cce_fwd_lse_hoisted_kernel[lambda meta: (triton.cdiv(n_tok, meta["BLOCK_M"]),)](
+            x_q,
+            w_q,
+            logit_scale,
+            lse,
+            x_q.stride(0),
+            w_q.stride(0),
+            n_tok,
+            v_size,
+            D=d_in,
+            D_PAD=d_pad,
+            N_BUCKET=_size_bucket(n_tok),
+            V_BUCKET=_size_bucket(v_size),
+            IS_FP8=True,
+        )
+        loss, inv_n = _cce_tgt_and_loss(x_c, w_c, y_l, lse, ignore_index)
+        return loss, lse, inv_n, x_q, w_q, x_scale, w_scale, logit_scale
+
+    @_cut_linear_ce_fp8_fwd_op.register_fake
+    def _cut_linear_ce_fp8_fwd_fake(
+        x_2d: torch.Tensor,
+        weight: torch.Tensor,
+        targets_1d: torch.Tensor,
+        ignore_index: int,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        _ = (targets_1d, ignore_index)
+        dev = x_2d.device
+        fp8_dt = torch.float8_e4m3fn
+        return (
+            torch.empty((), device=dev, dtype=torch.float32),
+            torch.empty((x_2d.shape[0],), device=dev, dtype=torch.float32),
+            torch.empty((), device=dev, dtype=torch.float32),
+            torch.empty(x_2d.shape, device=dev, dtype=fp8_dt),
+            torch.empty(weight.shape, device=dev, dtype=fp8_dt),
+            torch.empty((), device=dev, dtype=torch.float32),
+            torch.empty((), device=dev, dtype=torch.float32),
+            torch.empty((), device=dev, dtype=torch.float32),
+        )
+
+    @torch.library.custom_op("model1::cut_linear_ce_fp8_bwd", mutates_args=())
+    def _cut_linear_ce_fp8_bwd_op(
+        grad_out: torch.Tensor,
+        x_2d: torch.Tensor,
+        weight: torch.Tensor,
+        targets_1d: torch.Tensor,
+        x_q: torch.Tensor,
+        w_q: torch.Tensor,
+        x_scale: torch.Tensor,
+        w_scale: torch.Tensor,
+        logit_scale: torch.Tensor,
+        lse: torch.Tensor,
+        inv_n: torch.Tensor,
+        ignore_index: int,
+        need_dx: bool,
+        need_dw: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return _cce_bwd_impl(
+            grad_out,
+            x_2d,
+            weight,
+            targets_1d,
+            x_q,
+            w_q,
+            x_scale,
+            w_scale,
+            logit_scale,
+            lse,
+            inv_n,
+            ignore_index,
+            True,
+            need_dx,
+            need_dw,
+        )
+
+    @_cut_linear_ce_fp8_bwd_op.register_fake
+    def _cut_linear_ce_fp8_bwd_fake(
+        grad_out: torch.Tensor,
+        x_2d: torch.Tensor,
+        weight: torch.Tensor,
+        targets_1d: torch.Tensor,
+        x_q: torch.Tensor,
+        w_q: torch.Tensor,
+        x_scale: torch.Tensor,
+        w_scale: torch.Tensor,
+        logit_scale: torch.Tensor,
+        lse: torch.Tensor,
+        inv_n: torch.Tensor,
+        ignore_index: int,
+        need_dx: bool,
+        need_dw: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        _ = (grad_out, targets_1d, x_q, w_q, x_scale, w_scale, logit_scale, lse, inv_n, ignore_index)
+        dx = (
+            torch.empty_like(x_2d)
+            if need_dx
+            else torch.empty((0,), device=x_2d.device, dtype=x_2d.dtype)
+        )
+        dw = (
+            torch.empty_like(weight)
+            if need_dw
+            else torch.empty((0,), device=weight.device, dtype=weight.dtype)
+        )
+        return dx, dw
+
+    def _cut_linear_ce_fp8_setup_ctx(ctx: Any, inputs: Any, output: Any) -> None:
+        x_2d, weight, targets_1d, ignore_index = inputs
+        _loss, lse, inv_n, x_q, w_q, x_scale, w_scale, logit_scale = output
+        ctx.mark_non_differentiable(lse, inv_n, x_q, w_q, x_scale, w_scale, logit_scale)
+        ctx.save_for_backward(
+            x_2d, weight, targets_1d, x_q, w_q, x_scale, w_scale, logit_scale, lse, inv_n
+        )
+        ctx.ignore_index = int(ignore_index)
+
+    def _cut_linear_ce_fp8_autograd_bwd(
+        ctx: Any,
+        grad_out: Any,
+        _g1: Any,
+        _g2: Any,
+        _g3: Any,
+        _g4: Any,
+        _g5: Any,
+        _g6: Any,
+        _g7: Any,
+    ) -> tuple[Any, Any, None, None]:
+        x_2d, weight, targets_1d, x_q, w_q, x_scale, w_scale, logit_scale, lse, inv_n = (
+            ctx.saved_tensors
+        )
+        need_dx = bool(ctx.needs_input_grad[0])
+        need_dw = bool(ctx.needs_input_grad[1])
+        dx, dw = _cut_linear_ce_fp8_bwd_op(
+            grad_out,
+            x_2d,
+            weight,
+            targets_1d,
+            x_q,
+            w_q,
+            x_scale,
+            w_scale,
+            logit_scale,
+            lse,
+            inv_n,
+            ctx.ignore_index,
+            need_dx,
+            need_dw,
+        )
+        return (dx if need_dx else None), (dw if need_dw else None), None, None
+
+    _cut_linear_ce_fp8_fwd_op.register_autograd(
+        _cut_linear_ce_fp8_autograd_bwd, setup_context=_cut_linear_ce_fp8_setup_ctx
+    )
 
 
 def cut_linear_ce_triton(
@@ -799,7 +1086,11 @@ def cut_linear_ce_triton(
         and d_in >= 16
         and x_2d.dtype in (torch.bfloat16, torch.float16)
     ):
-        return _CutLinearCETritonFn.apply(x_2d, weight, y_1d, int(ignore_index), bool(use_fp8))
+        if use_fp8 and d_in <= 256 and hasattr(torch, "float8_e4m3fn"):
+            loss, *_ = _cut_linear_ce_fp8_fwd_op(x_2d, weight, y_1d, int(ignore_index))
+            return loss
+        loss, _lse, _inv_n = _cut_linear_ce_bf16_fwd_op(x_2d, weight, y_1d, int(ignore_index))
+        return loss
     return cut_linear_ce_torch_ref(x_2d, weight, y_1d, ignore_index=ignore_index)
 
 

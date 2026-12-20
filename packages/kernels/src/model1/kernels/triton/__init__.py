@@ -24,6 +24,10 @@ from model1.kernels.triton.engram import (
     engram_dot_gate_triton,
     engram_hash_triton,
 )
+from model1.kernels.triton.grouped_gemm import (
+    grouped_gemm_torch_ref,
+    grouped_gemm_triton,
+)
 from model1.kernels.triton.moe import (
     moe_scatter_scale_add_torch_ref,
     moe_scatter_scale_add_triton,
@@ -52,6 +56,8 @@ __all__ = [
     "engram_dot_gate_triton",
     "engram_hash_triton",
     "get_num_sms",
+    "grouped_gemm_torch_ref",
+    "grouped_gemm_triton",
     "interleaved_rope_torch_ref",
     "moe_scatter_scale_add_torch_ref",
     "moe_scatter_scale_add_triton",

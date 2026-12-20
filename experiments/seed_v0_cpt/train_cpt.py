@@ -393,6 +393,18 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Use Blackwell sm_120 FP8 Cut Cross-Entropy for LM head (~5x vs chunked CE, 0.99999 grad cos)",
     )
+    p.add_argument(
+        "--compile",
+        action="store_true",
+        help="Enable zero-graph-break torch.compile over the training forward/backward graph",
+    )
+    p.add_argument(
+        "--compile-mode",
+        type=str,
+        choices=["default", "reduce-overhead", "max-autotune-no-cudagraphs"],
+        default="default",
+        help="torch.compile Inductor mode when --compile is enabled",
+    )
     p.add_argument("--eval-only", action="store_true", help="Only evaluate seed checkpoint on HF val splits")
     p.add_argument("--tok-threads", type=int, default=16)
     p.add_argument("--seed", type=int, default=42)
@@ -590,6 +602,34 @@ def main() -> int:
         jepa_head.train()
 
     use_bf16 = device.type == "cuda"
+
+    def _run_train_microbatch(
+        xb: torch.Tensor, yb: torch.Tensor, cur_r: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            h_vocab, trunk_partial = model.run_trunk(xb, n_loops=cur_r)
+            ce_loss = chunked_linear_ce(
+                h_vocab, model._lm_head_weight(), yb, use_fp8=args.fp8_lm_head
+            )
+            if jepa_head is not None:
+                j_loss, _ = jepa_head.compute_jepa_losses(
+                    model,
+                    xb,
+                    yb,
+                    trunk_partial,
+                    use_fp8_lm_head=args.fp8_lm_head,
+                    return_stats=False,
+                )
+                return ce_loss + j_loss, ce_loss.detach().float(), j_loss.detach().float()
+            zero_j = torch.zeros((), device=xb.device, dtype=torch.float32)
+            return ce_loss, ce_loss.detach().float(), zero_j
+
+    train_microbatch_fn: Any = (
+        torch.compile(_run_train_microbatch, mode=args.compile_mode)
+        if (args.compile and device.type == "cuda")
+        else _run_train_microbatch
+    )
+
     t_start = time.perf_counter()
     new_tokens = 0
     ce_ema = 0.0
@@ -615,24 +655,10 @@ def main() -> int:
 
             for _ in range(args.grad_accum):
                 xb, yb = loader.next_batch(device)
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                    h_vocab, trunk_partial = model.run_trunk(xb, n_loops=cur_r)
-                    ce_loss = chunked_linear_ce(
-                        h_vocab, model._lm_head_weight(), yb, use_fp8=args.fp8_lm_head
-                    )
-                    total_loss = ce_loss
-                    if jepa_head is not None:
-                        j_loss, _ = jepa_head.compute_jepa_losses(
-                            model,
-                            xb,
-                            yb,
-                            trunk_partial,
-                            use_fp8_lm_head=args.fp8_lm_head,
-                            return_stats=False,
-                        )
-                        total_loss = total_loss + j_loss
-                        step_jepa_t = step_jepa_t + j_loss.detach().float() / float(args.grad_accum)
-                    step_ce_t = step_ce_t + ce_loss.detach().float() / float(args.grad_accum)
+                total_loss, ce_val, j_val = train_microbatch_fn(xb, yb, cur_r)
+                step_ce_t = step_ce_t + ce_val / float(args.grad_accum)
+                if jepa_head is not None:
+                    step_jepa_t = step_jepa_t + j_val / float(args.grad_accum)
                 (total_loss / args.grad_accum).backward()
                 new_tokens += int(yb.numel())
 

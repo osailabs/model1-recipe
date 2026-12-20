@@ -14,6 +14,7 @@ from model1.kernels import (
     causal_sdpa_ref,
     check_parity,
     dispatch_kernel,
+    grouped_gemm_ref,
     interleaved_rope_ref,
     linear_cross_entropy_ref,
     quat_swiglu_ref,
@@ -174,6 +175,15 @@ def test_frontier_reference_ops_and_lazy_triton_import() -> None:
     w_sr = np.full((17,), 3.0 / 8.0, dtype=np.float32) * phi_sr
     sr_loss = sigreg_char_fn_ref(u_sr, t_sr, phi_sr, w_sr)
     assert float(sr_loss) > 0.0 and np.isfinite(float(sr_loss))
+
+    # Grouped GEMM ref: handles empty expert slices cleanly
+    gx = rng.normal(size=(10, 16)).astype(np.float32)
+    gw = rng.normal(size=(4, 16, 12)).astype(np.float32)
+    goffs = np.array([3, 3, 7, 10], dtype=np.int32)
+    gy = grouped_gemm_ref(gx, gw, goffs)
+    assert_parity(gy[:3], gx[:3] @ gw[0], atol=1e-5, rtol=1e-5, label="gg_e0")
+    assert_parity(gy[3:7], gx[3:7] @ gw[2], atol=1e-5, rtol=1e-5, label="gg_e2")
+    assert_parity(gy[7:10], gx[7:10] @ gw[3], atol=1e-5, rtol=1e-5, label="gg_e3")
 
     # Lazy triton subpackage imports cleanly even on CPU-only dev boxes
     import model1.kernels.triton as triton_kernels

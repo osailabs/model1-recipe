@@ -35,6 +35,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -733,6 +734,18 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Use Blackwell sm_120 FP8 Cut Cross-Entropy for LM head (~5x vs chunked CE, 0.99999 grad cos)",
     )
+    p.add_argument(
+        "--compile",
+        action="store_true",
+        help="Enable zero-graph-break torch.compile over the model trunk & Vision-JEPA bridge",
+    )
+    p.add_argument(
+        "--compile-mode",
+        type=str,
+        choices=["default", "reduce-overhead", "max-autotune-no-cudagraphs"],
+        default="default",
+        help="torch.compile Inductor mode when --compile is enabled",
+    )
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args()
 
@@ -860,6 +873,7 @@ def main() -> int:
             lr=args.lr_vision,
             betas=(0.9, 0.95),
             weight_decay=0.01,
+            fused=(device.type == "cuda"),
         )
         if args.text_interleave_every > 0 and text_loader is None:
             t_pools = discover_domain_pools(DEFAULT_DOMAIN_REPOS)
@@ -970,6 +984,11 @@ def main() -> int:
 
     vbridge.train()
     use_bf16 = device.type == "cuda"
+    run_trunk_fn: Any = (
+        torch.compile(model.run_trunk, mode=args.compile_mode)
+        if (args.compile and device.type == "cuda")
+        else model.run_trunk
+    )
     t0 = time.perf_counter()
     images_seen = 0
     text_tokens_seen = 0
@@ -1016,7 +1035,7 @@ def main() -> int:
                 # 1. Leak-free pure-text JEPA anchor latents
                 if not backbone_unfrozen:
                     with torch.no_grad():
-                        _, txt_partial = model.run_trunk(b["txt_ids"], n_loops=2)
+                        _, txt_partial = run_trunk_fn(b["txt_ids"], n_loops=2)
                         z_txt_on = jepa_head.state_proj(txt_partial)
                         z_txt_tgt = (
                             jepa_head.target_proj(txt_partial)
@@ -1024,7 +1043,7 @@ def main() -> int:
                             else z_txt_on
                         )
                 else:
-                    _, txt_partial = model.run_trunk(b["txt_ids"], n_loops=2)
+                    _, txt_partial = run_trunk_fn(b["txt_ids"], n_loops=2)
                     z_txt_on = jepa_head.state_proj(txt_partial)
                     with torch.no_grad():
                         z_txt_tgt = (
@@ -1052,7 +1071,7 @@ def main() -> int:
                 # 3. Multimodal Caption/QA CE + Scale-Invariant JEPA Isometry (prevents soft-prompt collapse!)
                 loss_cvar = connector_variance_loss(vis_embeds, target_std=0.25)
                 loss_iso, post_off_cos = connector_isometry_loss(vis_embeds, z_vis_m, pred_t_m)
-                h_vocab, _ = model.run_trunk(
+                h_vocab, _ = run_trunk_fn(
                     b["mm_ids"],
                     n_loops=2,
                     visual_embeds=vis_embeds,

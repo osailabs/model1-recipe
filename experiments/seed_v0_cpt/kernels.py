@@ -10,7 +10,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from model1.kernels.triton import HAS_TRITON
+from model1.kernels.triton import HAS_TRITON, grouped_gemm_triton
 from model1.kernels.triton import block_attn_res_torch_ref as block_attn_res_ref
 from model1.kernels.triton import block_attn_res_triton as block_attn_res
 from model1.kernels.triton import (
@@ -195,21 +195,21 @@ def grouped_expert_mm(
 ) -> torch.Tensor:
     """Grouped GEMM for sorted MoE tokens (`x_sorted [M, K]`, `weights [E, K, N]`, `offs [E]`).
 
-    Uses native `torch._grouped_mm` on CUDA BF16/FP16 when available (Blackwell sm_120),
-    falling back to clean per-expert slices otherwise.
+    Dispatches to the zero-host-sync persistent Blackwell Triton Grouped GEMM (`grouped_gemm_triton`)
+    on CUDA BF16/FP16 (100% CUDA-Graph & `torch.compile(mode="reduce-overhead")` safe),
+    falling back to clean per-expert slices on CPU/FP32.
     """
-    n_experts = weights.shape[0]
     if (
-        x_sorted.is_cuda
+        HAS_TRITON
+        and x_sorted.is_cuda
         and x_sorted.dtype in (torch.bfloat16, torch.float16)
-        and hasattr(torch, "_grouped_mm")
         and x_sorted.shape[0] > 0
+        and x_sorted.shape[-1] >= 16
+        and weights.shape[-1] >= 16
     ):
-        try:
-            return torch._grouped_mm(x_sorted, weights, offs=offs.to(torch.int32))
-        except Exception:
-            pass
+        return grouped_gemm_triton(x_sorted, weights, offs)
 
+    n_experts = weights.shape[0]
     out = torch.empty(
         (x_sorted.shape[0], weights.shape[2]), device=x_sorted.device, dtype=x_sorted.dtype
     )

@@ -10,7 +10,6 @@ from __future__ import annotations
 import copy
 import json
 import math
-import random
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -278,24 +277,23 @@ class _RingGQAGroup(nn.Module):
 
         inv_f = 1.0 / (10000.0 ** (torch.arange(0, self.d_head, 2, dtype=torch.float32) / self.d_head))
         self.register_buffer("rope_inv_f", inv_f, persistent=False)
-        self._rope_cache_len: int = 0
-        self._rope_cos: torch.Tensor | None = None
-        self._rope_sin: torch.Tensor | None = None
+        t_init = torch.arange(max(1, max_seq_len), dtype=torch.float32)
+        ang_init = torch.outer(t_init, inv_f)
+        self.register_buffer("_rope_cos", torch.cos(ang_init).contiguous(), persistent=False)
+        self.register_buffer("_rope_sin", torch.sin(ang_init).contiguous(), persistent=False)
 
     def _get_rope_cos_sin(self, t_len: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-        if (
-            self._rope_cos is None
-            or self._rope_sin is None
-            or self._rope_cache_len < t_len
-            or self._rope_cos.device != device
-        ):
-            alloc_len = max(t_len, self.max_seq_len)
-            t = torch.arange(alloc_len, device=device, dtype=torch.float32)
-            ang = torch.outer(t, self.rope_inv_f.to(device))
-            self._rope_cos = torch.cos(ang).contiguous()
-            self._rope_sin = torch.sin(ang).contiguous()
-            self._rope_cache_len = alloc_len
-        return self._rope_cos[:t_len], self._rope_sin[:t_len]
+        if t_len <= self._rope_cos.shape[0] and self._rope_cos.device == device:
+            return self._rope_cos[:t_len], self._rope_sin[:t_len]
+        alloc_len = max(t_len, self.max_seq_len)
+        t = torch.arange(alloc_len, device=device, dtype=torch.float32)
+        ang = torch.outer(t, self.rope_inv_f.to(device))
+        cos = torch.cos(ang).contiguous()
+        sin = torch.sin(ang).contiguous()
+        if not torch.compiler.is_compiling():
+            self._rope_cos = cos
+            self._rope_sin = sin
+        return cos[:t_len], sin[:t_len]
 
     def grow_rings_(self, delta_c: int, optimizer: torch.optim.Optimizer | None = None) -> None:
         dev = self.wqkv_rings[0].weight.device
@@ -788,7 +786,7 @@ class SparseQuatMoE(nn.Module):
                 if not accum_counts:
                     self._last_expert_counts.zero_()
                 self._last_expert_counts.scatter_add_(
-                    0, flat_s, torch.ones_like(flat_s, dtype=torch.float32)
+                    0, flat_s, torch.ones_like(flat_s, dtype=self._last_expert_counts.dtype)
                 )
         if self.active_k == 1 and scores.size(1) > 1:
             p_sel = F.softmax(scores, dim=-1).gather(1, sel)
@@ -1070,10 +1068,24 @@ class SeedV0Model(nn.Module):
             n_sites = max(1, len(cfg.engram_sites))
             for sp in engram_specs:
                 self.engram_banks.append(EngramBank(sp, cfg.n_rings, cfg.d_ring, n_sites=n_sites))
+        self.register_buffer("_engram_drop_probs", torch.empty(0, dtype=torch.float32), persistent=False)
+        self.register_buffer("_engram_inv_keep", torch.empty(0, dtype=torch.float32), persistent=False)
+        self._sync_engram_drop_buffers_()
 
         # Separable Ring-Isolated Per-Layer Embeddings (attached zero-shock via attach_ple_bank_)
         self.ple_bank: PerLayerEmbeddingBank | None = None
         self._max_trained_loops: int = 0
+
+    def _sync_engram_drop_buffers_(self) -> None:
+        dev = self.tok_emb_rings[0].weight.device
+        if len(self.engram_banks) == 0:
+            self._engram_drop_probs = torch.empty(0, device=dev, dtype=torch.float32)
+            self._engram_inv_keep = torch.empty(0, device=dev, dtype=torch.float32)
+            return
+        probs = [float(bank.spec.dropout_p) for bank in self.engram_banks]
+        inv_k = [1.0 / max(1e-6, 1.0 - p) for p in probs]
+        self._engram_drop_probs = torch.tensor(probs, device=dev, dtype=torch.float32)
+        self._engram_inv_keep = torch.tensor(inv_k, device=dev, dtype=torch.float32)
 
     @property
     def d_vocab(self) -> int:
@@ -1165,6 +1177,7 @@ class SeedV0Model(nn.Module):
         if zero_init:
             bank.zero_init_gates_()
         self.engram_banks.append(bank)
+        self._sync_engram_drop_buffers_()
         if optimizer is not None:
             added: list[tuple[nn.Parameter, str]] = [(bank.table.weight, "engram_table")]
             for nm, p in bank.site_gates.named_parameters():
@@ -1208,20 +1221,19 @@ class SeedV0Model(nn.Module):
         active_names: Sequence[str] | None = None,
         apply_dropout: bool = False,
     ) -> torch.Tensor | None:
-        if len(self.engram_banks) == 0:
+        n_banks = len(self.engram_banks)
+        if n_banks == 0:
             return None
-        name_set = None if active_names is None else set(active_names)
-        vals: list[float] = []
-        for bank in self.engram_banks:
-            if name_set is not None:
-                vals.append(1.0 if bank.spec.name in name_set else 0.0)
-            elif apply_dropout and bank.spec.dropout_p > 0.0:
-                p = float(bank.spec.dropout_p)
-                keep = random.random() >= p
-                vals.append((1.0 / (1.0 - p)) if keep else 0.0)
-            else:
-                vals.append(1.0)
-        return torch.tensor(vals, device=device, dtype=torch.float32)
+        if active_names is not None:
+            name_set = set(active_names)
+            vals = [1.0 if bank.spec.name in name_set else 0.0 for bank in self.engram_banks]
+            return torch.tensor(vals, device=device, dtype=torch.float32)
+        if not apply_dropout:
+            return torch.ones((n_banks,), device=device, dtype=torch.float32)
+        p_t = self._engram_drop_probs.to(device)
+        inv_k = self._engram_inv_keep.to(device)
+        keep = torch.rand_like(p_t) >= p_t
+        return torch.where(keep, inv_k, torch.zeros_like(p_t))
 
     def grow_width_(self, delta_c: int = 1, optimizer: torch.optim.Optimizer | None = None) -> bool:
         """Zero-shock trunk width expansion (`n_rings -> n_rings + delta_c`)."""
@@ -1356,9 +1368,9 @@ class SeedV0Model(nn.Module):
         """
         cur_loops = self.cfg.n_loops if n_loops is None else int(n_loops)
         if self.is_looped and self.training and len(self.loop_adapters) > 0:
-            self._max_trained_loops = max(
-                self._max_trained_loops, min(cur_loops, len(self.loop_adapters))
-            )
+            target_mtl = min(cur_loops, len(self.loop_adapters))
+            if target_mtl > self._max_trained_loops and not torch.compiler.is_compiling():
+                self._max_trained_loops = target_mtl
 
         x = self._embed_tokens(idx)
         if visual_embeds is not None and visual_mask is not None:
@@ -1376,7 +1388,7 @@ class SeedV0Model(nn.Module):
             )
 
         ple_all: torch.Tensor | None = None
-        ple_drop_scale = 1.0
+        ple_drop_scale: float | torch.Tensor = 1.0
         if enable_ple and self.ple_bank is not None:
             ple_all = self.ple_bank.lookup_all(idx, visual_mask=visual_mask)
             ple_drop_scale = self.ple_bank.sample_dropout_scale(
@@ -1394,7 +1406,7 @@ class SeedV0Model(nn.Module):
                 partial, v_raws = ly(partial, block_hist, v0_list=v0_list)
                 if self.cfg.use_value_residual and v0_list is None:
                     v0_list = v_raws
-                if ple_all is not None and self.ple_bank is not None and ple_drop_scale > 0.0:
+                if ple_all is not None and self.ple_bank is not None:
                     partial = self.ple_bank.apply_layer(
                         pi, partial, ple_all, gate_scale=ple_drop_scale, visual_mask=visual_mask
                     )
@@ -1415,7 +1427,7 @@ class SeedV0Model(nn.Module):
                 if not (is_extrap and self.cfg.loop_extrap_skip_step_bias):
                     sb = ad.step_bias(partial.dtype)
                     partial = partial + (sb * scale if scale != 1.0 else sb)
-                ple_r_scale = ple_drop_scale * (ple_loop_gamma**r) * scale
+                ple_r_scale = ple_drop_scale * ((ple_loop_gamma**r) * scale)
                 for i, ly in enumerate(self.block_layers[1]):
                     a_sc = ad.attn_scales[i] * scale if scale != 1.0 else ad.attn_scales[i]
                     m_sc = ad.moe_scales[i] * scale if scale != 1.0 else ad.moe_scales[i]
@@ -1431,7 +1443,7 @@ class SeedV0Model(nn.Module):
                     )
                     if self.cfg.use_value_residual and v0_list is None:
                         v0_list = v_raws
-                    if ple_all is not None and self.ple_bank is not None and ple_r_scale > 0.0:
+                    if ple_all is not None and self.ple_bank is not None:
                         partial = self.ple_bank.apply_layer(
                             n_pre + i,
                             partial,
@@ -1456,7 +1468,7 @@ class SeedV0Model(nn.Module):
 
             for ci, ly in enumerate(self.block_layers[2]):
                 partial, _ = ly(partial, block_hist, v0_list=v0_list)
-                if ple_all is not None and self.ple_bank is not None and ple_drop_scale > 0.0:
+                if ple_all is not None and self.ple_bank is not None:
                     partial = self.ple_bank.apply_layer(
                         n_pre + n_core + ci,
                         partial,
@@ -1473,7 +1485,7 @@ class SeedV0Model(nn.Module):
                     partial, v_raws = ly(partial, block_hist, v0_list=v0_list)
                     if self.cfg.use_value_residual and v0_list is None:
                         v0_list = v_raws
-                    if ple_all is not None and self.ple_bank is not None and ple_drop_scale > 0.0:
+                    if ple_all is not None and self.ple_bank is not None:
                         partial = self.ple_bank.apply_layer(
                             phys_idx,
                             partial,

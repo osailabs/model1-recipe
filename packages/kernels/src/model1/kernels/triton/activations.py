@@ -352,198 +352,286 @@ if HAS_TRITON:
 
         tl.store(dw_part_ptr + split_id * d_dim + offs_d, acc_dw, mask=d_mask)
 
-    class _QuatSwiGLUPackedTritonFn(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx: Any, uv: Any) -> Any:
-            orig_shape = uv.shape
-            d2 = orig_shape[-1]
-            d_dim = d2 // 2
-            q_groups = d_dim // 4
-            uv2d = uv.reshape(-1, d2).contiguous()
-            n_rows = uv2d.shape[0]
-            out = torch.empty((n_rows, d_dim), device=uv.device, dtype=uv.dtype)
+    @torch.library.custom_op("model1::quat_swiglu_packed_fwd", mutates_args=())
+    def _quat_swiglu_fwd_op(uv: torch.Tensor) -> torch.Tensor:
+        orig_shape = uv.shape
+        d2 = orig_shape[-1]
+        d_dim = d2 // 2
+        q_groups = d_dim // 4
+        uv2d = uv.reshape(-1, d2).contiguous()
+        n_rows = uv2d.shape[0]
+        out = torch.empty((n_rows, d_dim), device=uv.device, dtype=uv.dtype)
 
-            block_q = min(64, max(16, triton.next_power_of_2(q_groups)))
-            block_d = 4 * block_q
-            block_m = 16 if block_d <= 256 else 8
-            u_view, v_view = uv2d[:, :d_dim], uv2d[:, d_dim:]
-            grid = (triton.cdiv(n_rows, block_m), triton.cdiv(q_groups, block_q))
-            _quat_swiglu_coalesced_fwd_kernel[grid](
-                u_view,
-                v_view,
-                out,
-                u_view.stride(0),
-                v_view.stride(0),
-                out.stride(0),
-                n_rows,
-                d_dim,
-                BLOCK_M=block_m,
-                BLOCK_Q=block_q,
-                BLOCK_D=block_d,
-                num_warps=4,
-            )
-            ctx.save_for_backward(uv2d)
-            ctx.orig_shape = orig_shape
-            ctx.d_dim = d_dim
-            ctx.q_groups = q_groups
-            ctx.block_m = block_m
-            ctx.block_q = block_q
-            ctx.block_d = block_d
-            return out.view(*orig_shape[:-1], d_dim)
+        block_q = min(64, max(16, triton.next_power_of_2(q_groups)))
+        block_d = 4 * block_q
+        block_m = 16 if block_d <= 256 else 8
+        u_view, v_view = uv2d[:, :d_dim], uv2d[:, d_dim:]
+        grid = (triton.cdiv(n_rows, block_m), triton.cdiv(q_groups, block_q))
+        _quat_swiglu_coalesced_fwd_kernel[grid](
+            u_view,
+            v_view,
+            out,
+            u_view.stride(0),
+            v_view.stride(0),
+            out.stride(0),
+            n_rows,
+            d_dim,
+            BLOCK_M=block_m,
+            BLOCK_Q=block_q,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+        return out.view(*orig_shape[:-1], d_dim)
 
-        @staticmethod
-        def backward(ctx: Any, grad_out: Any) -> Any:
-            (uv2d,) = ctx.saved_tensors
-            d_dim, q_groups = ctx.d_dim, ctx.q_groups
-            go2d = grad_out.reshape(-1, d_dim).contiguous()
-            n_rows = uv2d.shape[0]
-            duv = torch.empty_like(uv2d)
-            grid = (triton.cdiv(n_rows, ctx.block_m), triton.cdiv(q_groups, ctx.block_q))
-            _quat_swiglu_coalesced_bwd_kernel[grid](
-                go2d,
-                uv2d[:, :d_dim],
-                uv2d[:, d_dim:],
-                duv[:, :d_dim],
-                duv[:, d_dim:],
-                go2d.stride(0),
-                uv2d.stride(0),
-                uv2d.stride(0),
-                duv.stride(0),
-                duv.stride(0),
-                n_rows,
-                d_dim,
-                BLOCK_M=ctx.block_m,
-                BLOCK_Q=ctx.block_q,
-                BLOCK_D=ctx.block_d,
-                num_warps=4,
-            )
-            return duv.view(ctx.orig_shape)
+    @_quat_swiglu_fwd_op.register_fake
+    def _quat_swiglu_fwd_fake(uv: torch.Tensor) -> torch.Tensor:
+        d_dim = uv.shape[-1] // 2
+        return torch.empty((*uv.shape[:-1], d_dim), device=uv.device, dtype=uv.dtype)
 
-    class _SwiGLUPackedTritonFn(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx: Any, uv: Any) -> Any:
-            orig_shape = uv.shape
-            d2 = orig_shape[-1]
-            d_dim = d2 // 2
-            uv2d = uv.reshape(-1, d2).contiguous()
-            n_rows = uv2d.shape[0]
-            out = torch.empty((n_rows, d_dim), device=uv.device, dtype=uv.dtype)
-            block_d = min(256, max(64, triton.next_power_of_2(d_dim)))
-            block_m = 16 if block_d <= 256 else 8
-            grid = (triton.cdiv(n_rows, block_m), triton.cdiv(d_dim, block_d))
-            _swiglu_coalesced_fwd_kernel[grid](
-                uv2d,
-                out,
-                uv2d.stride(0),
-                out.stride(0),
-                n_rows,
-                d_dim,
-                BLOCK_M=block_m,
-                BLOCK_D=block_d,
-                num_warps=4,
-            )
-            ctx.save_for_backward(uv2d)
-            ctx.orig_shape = orig_shape
-            ctx.d_dim = d_dim
-            ctx.block_m = block_m
-            ctx.block_d = block_d
-            return out.view(*orig_shape[:-1], d_dim)
+    @torch.library.custom_op("model1::quat_swiglu_packed_bwd", mutates_args=())
+    def _quat_swiglu_bwd_op(grad_out: torch.Tensor, uv: torch.Tensor) -> torch.Tensor:
+        orig_shape = uv.shape
+        d2 = orig_shape[-1]
+        d_dim = d2 // 2
+        q_groups = d_dim // 4
+        uv2d = uv.reshape(-1, d2).contiguous()
+        go2d = grad_out.reshape(-1, d_dim).contiguous()
+        n_rows = uv2d.shape[0]
+        duv = torch.empty_like(uv2d)
+        block_q = min(64, max(16, triton.next_power_of_2(q_groups)))
+        block_d = 4 * block_q
+        block_m = 16 if block_d <= 256 else 8
+        grid = (triton.cdiv(n_rows, block_m), triton.cdiv(q_groups, block_q))
+        _quat_swiglu_coalesced_bwd_kernel[grid](
+            go2d,
+            uv2d[:, :d_dim],
+            uv2d[:, d_dim:],
+            duv[:, :d_dim],
+            duv[:, d_dim:],
+            go2d.stride(0),
+            uv2d.stride(0),
+            uv2d.stride(0),
+            duv.stride(0),
+            duv.stride(0),
+            n_rows,
+            d_dim,
+            BLOCK_M=block_m,
+            BLOCK_Q=block_q,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+        return duv.view(orig_shape)
 
-        @staticmethod
-        def backward(ctx: Any, grad_out: Any) -> Any:
-            (uv2d,) = ctx.saved_tensors
-            d_dim = ctx.d_dim
-            go2d = grad_out.reshape(-1, d_dim).contiguous()
-            n_rows = uv2d.shape[0]
-            duv = torch.empty_like(uv2d)
-            grid = (triton.cdiv(n_rows, ctx.block_m), triton.cdiv(d_dim, ctx.block_d))
-            _swiglu_coalesced_bwd_kernel[grid](
-                go2d,
-                uv2d,
-                duv,
-                go2d.stride(0),
-                uv2d.stride(0),
-                duv.stride(0),
-                n_rows,
-                d_dim,
-                BLOCK_M=ctx.block_m,
-                BLOCK_D=ctx.block_d,
-                num_warps=4,
-            )
-            return duv.view(ctx.orig_shape)
+    @_quat_swiglu_bwd_op.register_fake
+    def _quat_swiglu_bwd_fake(grad_out: torch.Tensor, uv: torch.Tensor) -> torch.Tensor:
+        _ = grad_out
+        return torch.empty_like(uv)
 
-    class _RMSNormSiLUMulTritonFn(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx: Any, g_in: Any, e: Any, e_norm_w: Any, eps: float) -> Any:
-            orig_shape = g_in.shape
-            d_dim = orig_shape[-1]
-            g2 = g_in.reshape(-1, d_dim).contiguous()
-            e2 = e.reshape(-1, d_dim).contiguous()
-            w1 = e_norm_w.contiguous()
-            n_rows = g2.shape[0]
-            out = torch.empty_like(g2)
-            rstd = torch.empty((n_rows,), device=g_in.device, dtype=torch.float32)
+    def _quat_swiglu_setup_ctx(ctx: Any, inputs: Any, output: Any) -> None:
+        (uv,) = inputs
+        _ = output
+        ctx.save_for_backward(uv)
 
-            block_d = triton.next_power_of_2(d_dim)
-            block_m = 32 if block_d <= 64 else (16 if block_d <= 256 else 8)
-            _rmsnorm_silu_mul_fwd_kernel[(triton.cdiv(n_rows, block_m),)](
-                g2,
-                e2,
-                w1,
-                out,
-                rstd,
-                g2.stride(0),
-                e2.stride(0),
-                out.stride(0),
-                n_rows,
-                d_dim,
-                1.0 / float(d_dim),
-                float(eps),
-                BLOCK_M=block_m,
-                BLOCK_D=block_d,
-                num_warps=4,
-            )
-            ctx.save_for_backward(g2, e2, w1, rstd)
-            ctx.orig_shape = orig_shape
-            ctx.block_m = block_m
-            ctx.block_d = block_d
-            ctx.w_dtype = e_norm_w.dtype
-            return out.view(orig_shape)
+    def _quat_swiglu_autograd_bwd(ctx: Any, grad_out: Any) -> Any:
+        (uv,) = ctx.saved_tensors
+        return _quat_swiglu_bwd_op(grad_out, uv)
 
-        @staticmethod
-        def backward(ctx: Any, grad_out: Any) -> tuple[Any, Any, Any, None]:
-            g2, e2, w1, rstd = ctx.saved_tensors
-            n_rows, d_dim = g2.shape
-            do2 = grad_out.reshape(n_rows, d_dim).contiguous()
-            dg = torch.empty_like(g2)
-            de = torch.empty_like(e2)
-            num_sms = get_num_sms(g2.device)
-            n_splits = min(triton.cdiv(n_rows, ctx.block_m), max(16, num_sms * 4))
-            dw_part = torch.empty((n_splits, d_dim), device=g2.device, dtype=torch.float32)
-            _rmsnorm_silu_mul_bwd_kernel[(n_splits,)](
-                do2,
-                g2,
-                e2,
-                w1,
-                rstd,
-                dg,
-                de,
-                dw_part,
-                do2.stride(0),
-                g2.stride(0),
-                e2.stride(0),
-                dg.stride(0),
-                de.stride(0),
-                n_rows,
-                d_dim,
-                1.0 / float(d_dim),
-                n_splits,
-                BLOCK_M=ctx.block_m,
-                BLOCK_D=ctx.block_d,
-                num_warps=4,
-            )
-            dw = dw_part.sum(dim=0).to(ctx.w_dtype)
-            return dg.view(ctx.orig_shape), de.view(ctx.orig_shape), dw, None
+    _quat_swiglu_fwd_op.register_autograd(
+        _quat_swiglu_autograd_bwd, setup_context=_quat_swiglu_setup_ctx
+    )
+
+    @torch.library.custom_op("model1::swiglu_packed_fwd", mutates_args=())
+    def _swiglu_fwd_op(uv: torch.Tensor) -> torch.Tensor:
+        orig_shape = uv.shape
+        d2 = orig_shape[-1]
+        d_dim = d2 // 2
+        uv2d = uv.reshape(-1, d2).contiguous()
+        n_rows = uv2d.shape[0]
+        out = torch.empty((n_rows, d_dim), device=uv.device, dtype=uv.dtype)
+        block_d = min(256, max(64, triton.next_power_of_2(d_dim)))
+        block_m = 16 if block_d <= 256 else 8
+        grid = (triton.cdiv(n_rows, block_m), triton.cdiv(d_dim, block_d))
+        _swiglu_coalesced_fwd_kernel[grid](
+            uv2d,
+            out,
+            uv2d.stride(0),
+            out.stride(0),
+            n_rows,
+            d_dim,
+            BLOCK_M=block_m,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+        return out.view(*orig_shape[:-1], d_dim)
+
+    @_swiglu_fwd_op.register_fake
+    def _swiglu_fwd_fake(uv: torch.Tensor) -> torch.Tensor:
+        d_dim = uv.shape[-1] // 2
+        return torch.empty((*uv.shape[:-1], d_dim), device=uv.device, dtype=uv.dtype)
+
+    @torch.library.custom_op("model1::swiglu_packed_bwd", mutates_args=())
+    def _swiglu_bwd_op(grad_out: torch.Tensor, uv: torch.Tensor) -> torch.Tensor:
+        orig_shape = uv.shape
+        d2 = orig_shape[-1]
+        d_dim = d2 // 2
+        uv2d = uv.reshape(-1, d2).contiguous()
+        go2d = grad_out.reshape(-1, d_dim).contiguous()
+        n_rows = uv2d.shape[0]
+        duv = torch.empty_like(uv2d)
+        block_d = min(256, max(64, triton.next_power_of_2(d_dim)))
+        block_m = 16 if block_d <= 256 else 8
+        grid = (triton.cdiv(n_rows, block_m), triton.cdiv(d_dim, block_d))
+        _swiglu_coalesced_bwd_kernel[grid](
+            go2d,
+            uv2d,
+            duv,
+            go2d.stride(0),
+            uv2d.stride(0),
+            duv.stride(0),
+            n_rows,
+            d_dim,
+            BLOCK_M=block_m,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+        return duv.view(orig_shape)
+
+    @_swiglu_bwd_op.register_fake
+    def _swiglu_bwd_fake(grad_out: torch.Tensor, uv: torch.Tensor) -> torch.Tensor:
+        _ = grad_out
+        return torch.empty_like(uv)
+
+    def _swiglu_setup_ctx(ctx: Any, inputs: Any, output: Any) -> None:
+        (uv,) = inputs
+        _ = output
+        ctx.save_for_backward(uv)
+
+    def _swiglu_autograd_bwd(ctx: Any, grad_out: Any) -> Any:
+        (uv,) = ctx.saved_tensors
+        return _swiglu_bwd_op(grad_out, uv)
+
+    _swiglu_fwd_op.register_autograd(_swiglu_autograd_bwd, setup_context=_swiglu_setup_ctx)
+
+    @torch.library.custom_op("model1::rmsnorm_silu_mul_fwd", mutates_args=())
+    def _rmsnorm_silu_mul_fwd_op(
+        g_in: torch.Tensor, e: torch.Tensor, e_norm_w: torch.Tensor, eps: float
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        orig_shape = g_in.shape
+        d_dim = orig_shape[-1]
+        g2 = g_in.reshape(-1, d_dim).contiguous()
+        e2 = e.reshape(-1, d_dim).contiguous()
+        w1 = e_norm_w.contiguous()
+        n_rows = g2.shape[0]
+        out = torch.empty_like(g2)
+        rstd = torch.empty((n_rows,), device=g_in.device, dtype=torch.float32)
+
+        block_d = triton.next_power_of_2(d_dim)
+        block_m = 32 if block_d <= 64 else (16 if block_d <= 256 else 8)
+        _rmsnorm_silu_mul_fwd_kernel[(triton.cdiv(n_rows, block_m),)](
+            g2,
+            e2,
+            w1,
+            out,
+            rstd,
+            g2.stride(0),
+            e2.stride(0),
+            out.stride(0),
+            n_rows,
+            d_dim,
+            1.0 / float(d_dim),
+            float(eps),
+            BLOCK_M=block_m,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+        return out.view(orig_shape), rstd
+
+    @_rmsnorm_silu_mul_fwd_op.register_fake
+    def _rmsnorm_silu_mul_fwd_fake(
+        g_in: torch.Tensor, e: torch.Tensor, e_norm_w: torch.Tensor, eps: float
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        _ = (e, e_norm_w, eps)
+        n_rows = g_in.numel() // g_in.shape[-1]
+        return (
+            torch.empty_like(g_in),
+            torch.empty((n_rows,), device=g_in.device, dtype=torch.float32),
+        )
+
+    @torch.library.custom_op("model1::rmsnorm_silu_mul_bwd", mutates_args=())
+    def _rmsnorm_silu_mul_bwd_op(
+        grad_out: torch.Tensor,
+        g_in: torch.Tensor,
+        e: torch.Tensor,
+        e_norm_w: torch.Tensor,
+        rstd: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        orig_shape = g_in.shape
+        d_dim = orig_shape[-1]
+        g2 = g_in.reshape(-1, d_dim).contiguous()
+        e2 = e.reshape(-1, d_dim).contiguous()
+        w1 = e_norm_w.contiguous()
+        rstd_c = rstd.contiguous()
+        n_rows = g2.shape[0]
+        do2 = grad_out.reshape(n_rows, d_dim).contiguous()
+        dg = torch.empty_like(g2)
+        de = torch.empty_like(e2)
+        block_d = triton.next_power_of_2(d_dim)
+        block_m = 32 if block_d <= 64 else (16 if block_d <= 256 else 8)
+        num_sms = get_num_sms(g2.device)
+        n_splits = min(triton.cdiv(n_rows, block_m), max(16, num_sms * 4))
+        dw_part = torch.empty((n_splits, d_dim), device=g2.device, dtype=torch.float32)
+        _rmsnorm_silu_mul_bwd_kernel[(n_splits,)](
+            do2,
+            g2,
+            e2,
+            w1,
+            rstd_c,
+            dg,
+            de,
+            dw_part,
+            do2.stride(0),
+            g2.stride(0),
+            e2.stride(0),
+            dg.stride(0),
+            de.stride(0),
+            n_rows,
+            d_dim,
+            1.0 / float(d_dim),
+            n_splits,
+            BLOCK_M=block_m,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+        dw = dw_part.sum(dim=0).to(e_norm_w.dtype)
+        return dg.view(orig_shape), de.view(orig_shape), dw
+
+    @_rmsnorm_silu_mul_bwd_op.register_fake
+    def _rmsnorm_silu_mul_bwd_fake(
+        grad_out: torch.Tensor,
+        g_in: torch.Tensor,
+        e: torch.Tensor,
+        e_norm_w: torch.Tensor,
+        rstd: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        _ = (grad_out, rstd)
+        return torch.empty_like(g_in), torch.empty_like(e), torch.empty_like(e_norm_w)
+
+    def _rmsnorm_silu_mul_setup_ctx(ctx: Any, inputs: Any, output: Any) -> None:
+        g_in, e, e_norm_w, _eps = inputs
+        _out, rstd = output
+        ctx.mark_non_differentiable(rstd)
+        ctx.save_for_backward(g_in, e, e_norm_w, rstd)
+
+    def _rmsnorm_silu_mul_autograd_bwd(
+        ctx: Any, grad_out: Any, _grad_rstd: Any
+    ) -> tuple[Any, Any, Any, None]:
+        g_in, e, e_norm_w, rstd = ctx.saved_tensors
+        dg, de, dw = _rmsnorm_silu_mul_bwd_op(grad_out, g_in, e, e_norm_w, rstd)
+        return dg, de, dw, None
+
+    _rmsnorm_silu_mul_fwd_op.register_autograd(
+        _rmsnorm_silu_mul_autograd_bwd, setup_context=_rmsnorm_silu_mul_setup_ctx
+    )
 
 
 def quat_swiglu_packed_triton(uv: Any) -> Any:
@@ -557,7 +645,7 @@ def quat_swiglu_packed_triton(uv: Any) -> Any:
         and d_dim % 4 == 0
         and uv.dtype in (torch.bfloat16, torch.float16, torch.float32)
     ):
-        return _QuatSwiGLUPackedTritonFn.apply(uv)
+        return _quat_swiglu_fwd_op(uv)
     return quat_swiglu_packed_torch_ref(uv)
 
 
@@ -566,7 +654,7 @@ def swiglu_packed_triton(uv: Any) -> Any:
     if not HAS_TORCH:
         raise ImportError("PyTorch is required for swiglu_packed_triton")
     if HAS_TRITON and uv.is_cuda and uv.dtype in (torch.bfloat16, torch.float16, torch.float32):
-        return _SwiGLUPackedTritonFn.apply(uv)
+        return _swiglu_fwd_op(uv)
     return swiglu_packed_torch_ref(uv)
 
 
@@ -582,7 +670,8 @@ def rmsnorm_silu_mul_triton(g_in: Any, e: Any, e_norm_w: Any, eps: float = 1e-6)
         and d_dim <= 1024
         and g_in.dtype in (torch.bfloat16, torch.float16, torch.float32)
     ):
-        return _RMSNormSiLUMulTritonFn.apply(g_in, e, e_norm_w, float(eps))
+        out, _rstd = _rmsnorm_silu_mul_fwd_op(g_in, e, e_norm_w, float(eps))
+        return out
     return rmsnorm_silu_mul_torch_ref(g_in, e, e_norm_w, eps=eps)
 
 

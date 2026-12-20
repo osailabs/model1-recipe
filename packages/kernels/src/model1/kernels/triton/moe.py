@@ -103,67 +103,112 @@ if HAS_TRITON:
         dsw = tl.sum(go * y, axis=1)
         tl.store(dsw_ptr + rm64, dsw, mask=m_mask)
 
-    class _MoEScatterScaleAddTritonFn(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx: Any, shared_out: Any, y_s: Any, sw: Any, st: Any) -> Any:
-            sh_c = shared_out.contiguous()
-            ys_c = y_s.contiguous()
-            sw_c = sw.contiguous()
-            st_c = st.contiguous()
-            n_tok, d_dim = sh_c.shape
-            out = torch.empty_like(sh_c)
+    @torch.library.custom_op("model1::moe_scatter_scale_add_fwd", mutates_args=())
+    def _moe_scatter_scale_add_fwd_op(
+        shared_out: torch.Tensor,
+        y_s: torch.Tensor,
+        sw: torch.Tensor,
+        st: torch.Tensor,
+    ) -> torch.Tensor:
+        sh_c = shared_out.contiguous()
+        ys_c = y_s.contiguous()
+        sw_c = sw.contiguous()
+        st_c = st.contiguous()
+        n_tok, d_dim = sh_c.shape
+        out = torch.empty_like(sh_c)
 
-            block_d = min(256, max(64, triton.next_power_of_2(d_dim)))
-            block_m = 16 if block_d <= 256 else 8
-            grid = (triton.cdiv(n_tok, block_m), triton.cdiv(d_dim, block_d))
-            _moe_scatter_scale_add_fwd_kernel[grid](
-                sh_c,
-                ys_c,
-                sw_c,
-                st_c,
-                out,
-                sh_c.stride(0),
-                ys_c.stride(0),
-                out.stride(0),
-                n_tok,
-                d_dim,
-                BLOCK_M=block_m,
-                BLOCK_D=block_d,
-                num_warps=4,
-            )
-            ctx.save_for_backward(ys_c, sw_c, st_c)
-            ctx.d_dim = d_dim
-            ctx.sw_dtype = sw.dtype
-            return out
+        block_d = min(256, max(64, triton.next_power_of_2(d_dim)))
+        block_m = 16 if block_d <= 256 else 8
+        grid = (triton.cdiv(n_tok, block_m), triton.cdiv(d_dim, block_d))
+        _moe_scatter_scale_add_fwd_kernel[grid](
+            sh_c,
+            ys_c,
+            sw_c,
+            st_c,
+            out,
+            sh_c.stride(0),
+            ys_c.stride(0),
+            out.stride(0),
+            n_tok,
+            d_dim,
+            BLOCK_M=block_m,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+        return out
 
-        @staticmethod
-        def backward(ctx: Any, grad_out: Any) -> tuple[Any, Any, Any, None]:
-            ys_c, sw_c, st_c = ctx.saved_tensors
-            n_tok, d_dim = ys_c.shape
-            go_c = grad_out.contiguous()
-            dy_s = torch.empty_like(ys_c)
-            dsw = torch.empty((n_tok,), device=ys_c.device, dtype=torch.float32)
+    @_moe_scatter_scale_add_fwd_op.register_fake
+    def _moe_scatter_scale_add_fwd_fake(
+        shared_out: torch.Tensor,
+        y_s: torch.Tensor,
+        sw: torch.Tensor,
+        st: torch.Tensor,
+    ) -> torch.Tensor:
+        _ = (y_s, sw, st)
+        return torch.empty_like(shared_out)
 
-            block_d = max(64, triton.next_power_of_2(d_dim))
-            block_m = 16 if block_d <= 256 else (8 if block_d <= 512 else 4)
-            _moe_scatter_scale_add_bwd_kernel[(triton.cdiv(n_tok, block_m),)](
-                go_c,
-                ys_c,
-                sw_c,
-                st_c,
-                dy_s,
-                dsw,
-                go_c.stride(0),
-                ys_c.stride(0),
-                dy_s.stride(0),
-                n_tok,
-                d_dim,
-                BLOCK_M=block_m,
-                BLOCK_D=block_d,
-                num_warps=4,
-            )
-            # d_shared_out is identically grad_out (zero copy!)
-            return grad_out, dy_s, dsw.to(ctx.sw_dtype), None
+    @torch.library.custom_op("model1::moe_scatter_scale_add_bwd", mutates_args=())
+    def _moe_scatter_scale_add_bwd_op(
+        grad_out: torch.Tensor,
+        y_s: torch.Tensor,
+        sw: torch.Tensor,
+        st: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ys_c = y_s.contiguous()
+        sw_c = sw.contiguous()
+        st_c = st.contiguous()
+        n_tok, d_dim = ys_c.shape
+        go_c = grad_out.contiguous()
+        dy_s = torch.empty_like(ys_c)
+        dsw = torch.empty((n_tok,), device=ys_c.device, dtype=torch.float32)
+
+        block_d = max(64, triton.next_power_of_2(d_dim))
+        block_m = 16 if block_d <= 256 else (8 if block_d <= 512 else 4)
+        _moe_scatter_scale_add_bwd_kernel[(triton.cdiv(n_tok, block_m),)](
+            go_c,
+            ys_c,
+            sw_c,
+            st_c,
+            dy_s,
+            dsw,
+            go_c.stride(0),
+            ys_c.stride(0),
+            dy_s.stride(0),
+            n_tok,
+            d_dim,
+            BLOCK_M=block_m,
+            BLOCK_D=block_d,
+            num_warps=4,
+        )
+        return dy_s, dsw.to(sw.dtype)
+
+    @_moe_scatter_scale_add_bwd_op.register_fake
+    def _moe_scatter_scale_add_bwd_fake(
+        grad_out: torch.Tensor,
+        y_s: torch.Tensor,
+        sw: torch.Tensor,
+        st: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        _ = (grad_out, st)
+        return torch.empty_like(y_s), torch.empty_like(sw)
+
+    def _moe_scatter_scale_add_setup_ctx(ctx: Any, inputs: Any, output: Any) -> None:
+        _shared_out, y_s, sw, st = inputs
+        _ = output
+        ctx.save_for_backward(y_s, sw, st)
+
+    def _moe_scatter_scale_add_autograd_bwd(
+        ctx: Any, grad_out: Any
+    ) -> tuple[Any, Any, Any, None]:
+        y_s, sw, st = ctx.saved_tensors
+        dy_s, dsw = _moe_scatter_scale_add_bwd_op(grad_out, y_s, sw, st)
+        # d_shared_out is identically grad_out (zero copy!)
+        return grad_out, dy_s, dsw, None
+
+    _moe_scatter_scale_add_fwd_op.register_autograd(
+        _moe_scatter_scale_add_autograd_bwd,
+        setup_context=_moe_scatter_scale_add_setup_ctx,
+    )
 
 
 def moe_scatter_scale_add_triton(
@@ -185,5 +230,5 @@ def moe_scatter_scale_add_triton(
         and d_dim <= 2048
         and shared_out.dtype in (torch.bfloat16, torch.float16, torch.float32)
     ):
-        return _MoEScatterScaleAddTritonFn.apply(shared_out, y_s, sw, st)
+        return _moe_scatter_scale_add_fwd_op(shared_out, y_s, sw, st)
     return moe_scatter_scale_add_torch_ref(shared_out, y_s, sw, st)

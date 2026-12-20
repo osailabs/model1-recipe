@@ -149,87 +149,122 @@ if HAS_TRITON:
         dw_base = (split_id * c_rings + c) * d_ring
         tl.store(dw_part_ptr + dw_base + offs_d, acc_dw, mask=d_mask)
 
-    class _RingRMSNormTritonFn(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx: Any, x: Any, w: Any, eps: float) -> Any:
-            orig_shape = x.shape
-            c_rings, d_ring = w.shape
-            x3 = x.reshape(-1, c_rings, d_ring).contiguous()
-            w2 = w.contiguous()
-            n_rows = x3.shape[0]
-            y3 = torch.empty_like(x3)
-            rstd = torch.empty((n_rows, c_rings), device=x.device, dtype=torch.float32)
+    @torch.library.custom_op("model1::ring_rmsnorm_fwd", mutates_args=())
+    def _ring_rmsnorm_fwd_op(
+        x: torch.Tensor, w: torch.Tensor, eps: float
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        orig_shape = x.shape
+        c_rings, d_ring = w.shape
+        x3 = x.reshape(-1, c_rings, d_ring).contiguous()
+        w2 = w.contiguous()
+        n_rows = x3.shape[0]
+        y3 = torch.empty_like(x3)
+        rstd = torch.empty((n_rows, c_rings), device=x.device, dtype=torch.float32)
 
-            block_d = triton.next_power_of_2(d_ring)
-            block_m, num_warps = _pick_block_m(d_ring)
-            grid = (triton.cdiv(n_rows, block_m), c_rings)
-            _ring_rmsnorm_fwd_2d_kernel[grid](
-                x3,
-                w2,
-                y3,
-                rstd,
-                x3.stride(0),
-                x3.stride(1),
-                w2.stride(0),
-                y3.stride(0),
-                y3.stride(1),
-                n_rows,
-                c_rings,
-                d_ring,
-                1.0 / float(d_ring),
-                float(eps),
-                BLOCK_M=block_m,
-                BLOCK_D=block_d,
-                num_warps=num_warps,
-            )
-            ctx.save_for_backward(x3, w2, rstd)
-            ctx.orig_shape = orig_shape
-            ctx.block_d = block_d
-            ctx.block_m = block_m
-            ctx.num_warps = num_warps
-            ctx.w_dtype = w.dtype
-            return y3.view(orig_shape)
+        block_d = triton.next_power_of_2(d_ring)
+        block_m, num_warps = _pick_block_m(d_ring)
+        grid = (triton.cdiv(n_rows, block_m), c_rings)
+        _ring_rmsnorm_fwd_2d_kernel[grid](
+            x3,
+            w2,
+            y3,
+            rstd,
+            x3.stride(0),
+            x3.stride(1),
+            w2.stride(0),
+            y3.stride(0),
+            y3.stride(1),
+            n_rows,
+            c_rings,
+            d_ring,
+            1.0 / float(d_ring),
+            float(eps),
+            BLOCK_M=block_m,
+            BLOCK_D=block_d,
+            num_warps=num_warps,
+        )
+        return y3.view(orig_shape), rstd
 
-        @staticmethod
-        def backward(ctx: Any, grad_y: Any) -> tuple[Any, Any, None]:
-            x3, w2, rstd = ctx.saved_tensors
-            n_rows, c_rings, d_ring = x3.shape
-            dy3 = grad_y.reshape(n_rows, c_rings, d_ring).contiguous()
-            dx3 = torch.empty_like(x3)
+    @_ring_rmsnorm_fwd_op.register_fake
+    def _ring_rmsnorm_fwd_fake(
+        x: torch.Tensor, w: torch.Tensor, eps: float
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        _ = eps
+        c_rings, d_ring = w.shape
+        n_rows = x.numel() // (c_rings * d_ring)
+        return (
+            torch.empty_like(x),
+            torch.empty((n_rows, c_rings), device=x.device, dtype=torch.float32),
+        )
 
-            block_m = ctx.block_m
-            num_sms = get_num_sms(x3.device)
-            n_row_tiles = triton.cdiv(n_rows, block_m)
-            # Saturate every SM with up to 4 concurrent persistent CTAs across rings
-            target_splits = max(16, (num_sms * 4) // max(1, c_rings))
-            n_splits = min(n_row_tiles, target_splits)
-            dw_part = torch.empty((n_splits, c_rings, d_ring), device=x3.device, dtype=torch.float32)
+    @torch.library.custom_op("model1::ring_rmsnorm_bwd", mutates_args=())
+    def _ring_rmsnorm_bwd_op(
+        grad_y: torch.Tensor, x: torch.Tensor, w: torch.Tensor, rstd: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        orig_shape = x.shape
+        c_rings, d_ring = w.shape
+        x3 = x.reshape(-1, c_rings, d_ring).contiguous()
+        w2 = w.contiguous()
+        n_rows = x3.shape[0]
+        dy3 = grad_y.reshape(n_rows, c_rings, d_ring).contiguous()
+        rstd_c = rstd.contiguous()
+        dx3 = torch.empty_like(x3)
 
-            _ring_rmsnorm_bwd_2d_kernel[(n_splits, c_rings)](
-                dy3,
-                x3,
-                w2,
-                rstd,
-                dx3,
-                dw_part,
-                dy3.stride(0),
-                dy3.stride(1),
-                x3.stride(0),
-                x3.stride(1),
-                w2.stride(0),
-                dx3.stride(0),
-                dx3.stride(1),
-                n_rows,
-                c_rings,
-                d_ring,
-                1.0 / float(d_ring),
-                n_splits,
-                BLOCK_M=block_m,
-                BLOCK_D=ctx.block_d,
-                num_warps=ctx.num_warps,
-            )
-            dw = dw_part.sum(dim=0).to(ctx.w_dtype)
-            return dx3.view(ctx.orig_shape), dw, None
+        block_d = triton.next_power_of_2(d_ring)
+        block_m, num_warps = _pick_block_m(d_ring)
+        num_sms = get_num_sms(x3.device)
+        n_row_tiles = triton.cdiv(n_rows, block_m)
+        target_splits = max(16, (num_sms * 4) // max(1, c_rings))
+        n_splits = min(n_row_tiles, target_splits)
+        dw_part = torch.empty((n_splits, c_rings, d_ring), device=x3.device, dtype=torch.float32)
+
+        _ring_rmsnorm_bwd_2d_kernel[(n_splits, c_rings)](
+            dy3,
+            x3,
+            w2,
+            rstd_c,
+            dx3,
+            dw_part,
+            dy3.stride(0),
+            dy3.stride(1),
+            x3.stride(0),
+            x3.stride(1),
+            w2.stride(0),
+            dx3.stride(0),
+            dx3.stride(1),
+            n_rows,
+            c_rings,
+            d_ring,
+            1.0 / float(d_ring),
+            n_splits,
+            BLOCK_M=block_m,
+            BLOCK_D=block_d,
+            num_warps=num_warps,
+        )
+        dw = dw_part.sum(dim=0).to(w.dtype)
+        return dx3.view(orig_shape), dw
+
+    @_ring_rmsnorm_bwd_op.register_fake
+    def _ring_rmsnorm_bwd_fake(
+        grad_y: torch.Tensor, x: torch.Tensor, w: torch.Tensor, rstd: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        _ = (grad_y, rstd)
+        return torch.empty_like(x), torch.empty_like(w)
+
+    def _ring_rmsnorm_setup_ctx(ctx: Any, inputs: Any, output: Any) -> None:
+        x, w, _eps = inputs
+        _y, rstd = output
+        ctx.mark_non_differentiable(rstd)
+        ctx.save_for_backward(x, w, rstd)
+
+    def _ring_rmsnorm_autograd_bwd(ctx: Any, grad_y: Any, _grad_rstd: Any) -> tuple[Any, Any, None]:
+        x, w, rstd = ctx.saved_tensors
+        dx, dw = _ring_rmsnorm_bwd_op(grad_y, x, w, rstd)
+        return dx, dw, None
+
+    _ring_rmsnorm_fwd_op.register_autograd(
+        _ring_rmsnorm_autograd_bwd, setup_context=_ring_rmsnorm_setup_ctx
+    )
 
 
 def ring_rmsnorm_triton(x: Any, w: Any, eps: float = 1e-6) -> Any:
@@ -244,7 +279,8 @@ def ring_rmsnorm_triton(x: Any, w: Any, eps: float = 1e-6) -> Any:
         and d_ring <= 2048
         and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
     ):
-        return _RingRMSNormTritonFn.apply(x, w, float(eps))
+        y, _rstd = _ring_rmsnorm_fwd_op(x, w, float(eps))
+        return y
     return ring_rmsnorm_torch_ref(x, w, eps=eps)
 
 

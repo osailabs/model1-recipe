@@ -12,7 +12,6 @@ Provides collision-free per-token unigram lookup memory injected into every phys
 from __future__ import annotations
 
 import json
-import random
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -201,13 +200,14 @@ class PerLayerEmbeddingBank(nn.Module):
             raw = raw * text_mask
         return raw
 
-    def sample_dropout_scale(self, device: torch.device, *, apply_dropout: bool) -> float:
-        _ = device
+    def sample_dropout_scale(
+        self, device: torch.device, *, apply_dropout: bool
+    ) -> float | torch.Tensor:
         p = float(self.cfg.dropout_p)
         if not apply_dropout or p <= 0.0:
             return 1.0
-        keep = random.random() >= p
-        return (1.0 / (1.0 - p)) if keep else 0.0
+        keep = (torch.rand((), device=device, dtype=torch.float32) >= p).to(torch.float32)
+        return keep * (1.0 / (1.0 - p))
 
     def apply_layer(
         self,
@@ -215,7 +215,7 @@ class PerLayerEmbeddingBank(nn.Module):
         h: torch.Tensor,
         ple_all: torch.Tensor,
         *,
-        gate_scale: float = 1.0,
+        gate_scale: float | torch.Tensor = 1.0,
         visual_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if layer_idx >= len(self.site_gates):
