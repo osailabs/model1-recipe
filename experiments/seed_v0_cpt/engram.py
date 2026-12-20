@@ -8,7 +8,6 @@ and host-CPU offloaded execution.
 from __future__ import annotations
 
 import json
-import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -17,7 +16,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from experiments.seed_v0_cpt.kernels import ring_rmsnorm
+from experiments.seed_v0_cpt.kernels import (
+    causal_dwconv1d_silu_add,
+    engram_dot_gate,
+    ring_rmsnorm,
+)
 
 _HASH_MULTS = (
     0x9E3779B97F4A7C15 & 0x7FFFFFFFFFFFFFFF,
@@ -190,7 +193,7 @@ class EngramSiteGate(nn.Module):
             if self.n_rings == 1
             else torch.stack(list(self.h_norm_w), dim=0)
         )
-        hn = ring_rmsnorm(h, hw, self.eps).view(b_size, t_len, self.n_rings, self.d_ring)
+        hn = ring_rmsnorm(h, hw, self.eps)
 
         if self.n_rings == 1:
             k_cat = self.wk_rings[0](e_in)
@@ -209,16 +212,14 @@ class EngramSiteGate(nn.Module):
             if self.n_rings == 1
             else torch.stack(list(self.k_norm_w), dim=0)
         )
-        kn = ring_rmsnorm(k_cat, kw, self.eps).view(b_size, t_len, self.n_rings, self.d_ring)
+        kn = ring_rmsnorm(k_cat, kw, self.eps)
 
         gk = (
-            self.gamma_k[0].float().view(1, 1, 1, 1)
+            self.gamma_k[0]
             if self.n_rings == 1
-            else torch.cat(list(self.gamma_k), dim=0).float().view(1, 1, self.n_rings, 1)
+            else torch.cat(list(self.gamma_k), dim=0)
         )
-        dot = ((hn.float() * kn.float()) * gk).sum(dim=(-2, -1)) / math.sqrt(float(self.d_ring))
-        g = torch.sigmoid(dot).to(h.dtype).unsqueeze(-1)
-        u = g * v_cat
+        u = engram_dot_gate(hn, kn, v_cat, gk, self.d_ring)
 
         uw = (
             self.u_norm_w[0].unsqueeze(0)
@@ -226,21 +227,18 @@ class EngramSiteGate(nn.Module):
             else torch.stack(list(self.u_norm_w), dim=0)
         )
         un = ring_rmsnorm(u, uw, self.eps)
-        un_pad = F.pad(un.transpose(1, 2), (self.conv_kernel - 1, 0))
-        if self.n_rings == 1:
-            cw = self.dwconv_rings[0].weight.to(un_pad.dtype)
-            c_out = F.conv1d(un_pad, cw, groups=self.d_ring).transpose(1, 2)
-            c_out = F.silu(c_out) * self.conv_alpha[0].to(h.dtype)
-        else:
-            cw = torch.cat([m.weight for m in self.dwconv_rings], dim=0).to(un_pad.dtype)
-            c_out = F.conv1d(un_pad, cw, groups=self.n_rings * self.d_ring).transpose(1, 2)
-            ca = torch.cat(list(self.conv_alpha), dim=0).to(h.dtype).view(1, 1, self.n_rings, 1)
-            c_out = (
-                F.silu(c_out).view(b_size, t_len, self.n_rings, self.d_ring) * ca
-            ).reshape(b_size, t_len, -1)
-
-        scale = (self.site_alpha.to(h.dtype) * gate_scale.to(h.dtype)).view(1, 1, 1)
-        return (u + c_out) * scale
+        cw = (
+            self.dwconv_rings[0].weight
+            if self.n_rings == 1
+            else torch.cat([m.weight for m in self.dwconv_rings], dim=0)
+        )
+        ca = (
+            self.conv_alpha[0]
+            if self.n_rings == 1
+            else torch.cat(list(self.conv_alpha), dim=0)
+        )
+        scale = self.site_alpha.float() * gate_scale.float()
+        return causal_dwconv1d_silu_add(un, cw, ca, u, scale, self.d_ring)
 
 
 class EngramBank(nn.Module):

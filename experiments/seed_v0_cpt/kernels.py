@@ -13,14 +13,24 @@ import torch.nn.functional as F
 from model1.kernels.triton import HAS_TRITON
 from model1.kernels.triton import block_attn_res_torch_ref as block_attn_res_ref
 from model1.kernels.triton import block_attn_res_triton as block_attn_res
+from model1.kernels.triton import (
+    causal_dwconv1d_silu_add_torch_ref as causal_dwconv1d_silu_add_ref,
+)
+from model1.kernels.triton import causal_dwconv1d_silu_add_triton as causal_dwconv1d_silu_add
 from model1.kernels.triton import cut_linear_ce_torch_ref as cut_linear_ce_ref
 from model1.kernels.triton import cut_linear_ce_triton as cut_linear_ce
+from model1.kernels.triton import engram_dot_gate_torch_ref as engram_dot_gate_ref
+from model1.kernels.triton import engram_dot_gate_triton as engram_dot_gate
+from model1.kernels.triton import moe_scatter_scale_add_torch_ref as moe_scatter_scale_add_ref
+from model1.kernels.triton import moe_scatter_scale_add_triton as moe_scatter_scale_add
 from model1.kernels.triton import quat_swiglu_packed_torch_ref as quat_swiglu_packed_ref
 from model1.kernels.triton import quat_swiglu_packed_triton as quat_swiglu_packed
 from model1.kernels.triton import ring_rmsnorm_torch_ref as ring_rmsnorm_ref
 from model1.kernels.triton import ring_rmsnorm_triton as ring_rmsnorm
 from model1.kernels.triton import rmsnorm_silu_mul_torch_ref as rmsnorm_silu_mul_ref
 from model1.kernels.triton import rmsnorm_silu_mul_triton as rmsnorm_silu_mul
+from model1.kernels.triton import rope_qk_interleaved_torch_ref as rope_qk_interleaved_ref
+from model1.kernels.triton import rope_qk_interleaved_triton as rope_qk_interleaved
 from model1.kernels.triton import swiglu_packed_torch_ref as swiglu_packed_ref
 from model1.kernels.triton import swiglu_packed_triton as swiglu_packed
 
@@ -28,17 +38,25 @@ __all__ = [
     "HAS_TRITON",
     "block_attn_res",
     "block_attn_res_ref",
+    "causal_dwconv1d_silu_add",
+    "causal_dwconv1d_silu_add_ref",
     "chunked_linear_ce",
     "cut_linear_ce",
     "cut_linear_ce_ref",
+    "engram_dot_gate",
+    "engram_dot_gate_ref",
     "fast_sdpa",
     "grouped_expert_mm",
+    "moe_scatter_scale_add",
+    "moe_scatter_scale_add_ref",
     "quat_swiglu_packed",
     "quat_swiglu_packed_ref",
     "ring_rmsnorm",
     "ring_rmsnorm_ref",
     "rmsnorm_silu_mul",
     "rmsnorm_silu_mul_ref",
+    "rope_qk_interleaved",
+    "rope_qk_interleaved_ref",
     "swiglu_packed",
     "swiglu_packed_ref",
 ]
@@ -139,6 +157,7 @@ def chunked_linear_ce(
     *,
     ignore_index: int = -100,
     chunk_size: int = 2048,
+    use_fp8: bool = False,
 ) -> torch.Tensor:
     """Memory-efficient exact Linear + Cross-Entropy (`[N, D] x [V, D] -> scalar`).
 
@@ -156,7 +175,7 @@ def chunked_linear_ce(
         and x_2d.shape[-1] >= 16
         and weight.shape[0] >= 1024
     ):
-        return cut_linear_ce(x_2d, weight, y_1d, ignore_index=ignore_index)
+        return cut_linear_ce(x_2d, weight, y_1d, ignore_index=ignore_index, use_fp8=use_fp8)
     if x_2d.shape[0] <= chunk_size and weight.shape[0] < 8192:
         logits = F.linear(x_2d, weight.to(x_2d.dtype)).float()
         return F.cross_entropy(logits, y_1d.long(), ignore_index=ignore_index)

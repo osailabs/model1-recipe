@@ -11,7 +11,7 @@ from experiments.seed_v0_cpt.model import SeedV0Model
 
 
 def _batched_newton_schulz_5(grad_batch: torch.Tensor) -> torch.Tensor:
-    """Batched 5-step quintic Newton-Schulz orthogonalization for `[K, M, N]` 2D Muon weights."""
+    """Batched 5-step quintic Newton-Schulz orthogonalization using fused `baddbmm` epilogues."""
     transpose = grad_batch.shape[1] > grad_batch.shape[2]
     x = grad_batch.bfloat16() if grad_batch.is_cuda else grad_batch.float()
     if transpose:
@@ -20,8 +20,8 @@ def _batched_newton_schulz_5(grad_batch: torch.Tensor) -> torch.Tensor:
     x = x / norms
     for _ in range(5):
         a = torch.bmm(x, x.transpose(1, 2))
-        b = -4.7750 * a + 2.0315 * torch.bmm(a, a)
-        x = 3.4445 * x + torch.bmm(b, x)
+        b = torch.baddbmm(a, a, a, beta=-4.7750, alpha=2.0315)
+        x = torch.baddbmm(x, b, x, beta=3.4445, alpha=1.0)
     if transpose:
         x = x.transpose(1, 2).contiguous()
     return x.to(grad_batch.dtype)
@@ -206,9 +206,49 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
             else:
                 b1, b2 = pg["betas"]
                 eps = float(pg["eps"])
+                cuda_buckets: dict[
+                    tuple[torch.device, torch.dtype],
+                    tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]],
+                ] = {}
+                cpu_items: list[torch.Tensor] = []
                 for p in pg["params"]:
                     if p.grad is None:
                         continue
+                    if p.is_cuda and hasattr(torch, "_fused_adamw_"):
+                        st = self.state[p]
+                        if "step_t" not in st:
+                            st["step_t"] = torch.zeros((), device=p.device, dtype=torch.float32)
+                            st["exp_avg"] = torch.zeros_like(p)
+                            st["exp_avg_sq"] = torch.zeros_like(p)
+                        key = (p.device, p.dtype)
+                        bkt = cuda_buckets.setdefault(key, ([], [], [], [], []))
+                        bkt[0].append(p)
+                        bkt[1].append(p.grad.to(p.dtype))
+                        bkt[2].append(st["exp_avg"])
+                        bkt[3].append(st["exp_avg_sq"])
+                        bkt[4].append(st["step_t"])
+                    else:
+                        cpu_items.append(p)
+
+                for ps_b, gs_b, ms_b, vs_b, steps_b in cuda_buckets.values():
+                    torch._fused_adamw_(
+                        ps_b,
+                        gs_b,
+                        ms_b,
+                        vs_b,
+                        [],
+                        steps_b,
+                        amsgrad=False,
+                        lr=lr,
+                        beta1=b1,
+                        beta2=b2,
+                        weight_decay=wd,
+                        eps=eps,
+                        maximize=False,
+                    )
+
+                for p in cpu_items:
+                    assert p.grad is not None
                     g = p.grad.float()
                     st = self.state[p]
                     if "step" not in st:

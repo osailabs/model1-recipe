@@ -12,6 +12,7 @@ Provides collision-free per-token unigram lookup memory injected into every phys
 from __future__ import annotations
 
 import json
+import random
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -144,9 +145,10 @@ class PLESiteGate(nn.Module):
                 F.linear(gated, w_out_cat).view(b_size, t_len, self.n_rings, self.d_ring) * ao
             ).reshape(b_size, t_len, -1)
 
-        scale = self.site_alpha.to(h.dtype) * torch.as_tensor(
-            gate_scale, device=h.device, dtype=h.dtype
-        )
+        if isinstance(gate_scale, torch.Tensor):
+            scale = self.site_alpha.to(h.dtype) * gate_scale.to(device=h.device, dtype=h.dtype)
+        else:
+            scale = self.site_alpha.to(h.dtype) * float(gate_scale)
         delta = out * scale.view(1, 1, 1)
         if token_mask is not None:
             delta = delta * token_mask.to(delta.dtype).unsqueeze(-1)
@@ -200,10 +202,11 @@ class PerLayerEmbeddingBank(nn.Module):
         return raw
 
     def sample_dropout_scale(self, device: torch.device, *, apply_dropout: bool) -> float:
+        _ = device
         p = float(self.cfg.dropout_p)
         if not apply_dropout or p <= 0.0:
             return 1.0
-        keep = float(torch.rand(1, device=device).item()) >= p
+        keep = random.random() >= p
         return (1.0 / (1.0 - p)) if keep else 0.0
 
     def apply_layer(

@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import random
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -25,8 +26,10 @@ from experiments.seed_v0_cpt.kernels import (
     chunked_linear_ce,
     fast_sdpa,
     grouped_expert_mm,
+    moe_scatter_scale_add,
     quat_swiglu_packed,
     ring_rmsnorm,
+    rope_qk_interleaved,
     swiglu_packed,
 )
 from experiments.seed_v0_cpt.ple import PerLayerEmbeddingBank
@@ -275,6 +278,24 @@ class _RingGQAGroup(nn.Module):
 
         inv_f = 1.0 / (10000.0 ** (torch.arange(0, self.d_head, 2, dtype=torch.float32) / self.d_head))
         self.register_buffer("rope_inv_f", inv_f, persistent=False)
+        self._rope_cache_len: int = 0
+        self._rope_cos: torch.Tensor | None = None
+        self._rope_sin: torch.Tensor | None = None
+
+    def _get_rope_cos_sin(self, t_len: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            self._rope_cos is None
+            or self._rope_sin is None
+            or self._rope_cache_len < t_len
+            or self._rope_cos.device != device
+        ):
+            alloc_len = max(t_len, self.max_seq_len)
+            t = torch.arange(alloc_len, device=device, dtype=torch.float32)
+            ang = torch.outer(t, self.rope_inv_f.to(device))
+            self._rope_cos = torch.cos(ang).contiguous()
+            self._rope_sin = torch.sin(ang).contiguous()
+            self._rope_cache_len = alloc_len
+        return self._rope_cos[:t_len], self._rope_sin[:t_len]
 
     def grow_rings_(self, delta_c: int, optimizer: torch.optim.Optimizer | None = None) -> None:
         dev = self.wqkv_rings[0].weight.device
@@ -321,8 +342,10 @@ class _RingGQAGroup(nn.Module):
             qkv = F.linear(x_sc, w_cat)
 
         q, k, v = qkv.split((self.d_attn, self.d_kv, self.d_kv), dim=-1)
-        q = self._rope(q.view(b_size, t_len, self.n_heads, self.d_head).transpose(1, 2))
-        k = self._rope(k.view(b_size, t_len, self.n_kv_heads, self.d_head).transpose(1, 2))
+        q_v = q.view(b_size, t_len, self.n_heads, self.d_head).transpose(1, 2)
+        k_v = k.view(b_size, t_len, self.n_kv_heads, self.d_head).transpose(1, 2)
+        cos, sin = self._get_rope_cos_sin(t_len, x.device)
+        q, k = rope_qk_interleaved(q_v, k_v, cos, sin)
         v = v.view(b_size, t_len, self.n_kv_heads, self.d_head).transpose(1, 2)
         v_raw = v
         if self.use_value_residual and v0 is not None and self.v_res_logit is not None:
@@ -694,17 +717,22 @@ class SparseQuatMoE(nn.Module):
 
     def _compute_scores(self, xf: torch.Tensor) -> torch.Tensor:
         n_tok = xf.shape[0]
-        x3 = xf.view(n_tok, self.n_rings, self.d_ring).float()
+        x3 = xf.view(n_tok, self.n_rings, self.d_ring)
         betas = [self.router_beta[c].float() for c in range(self.n_rings)]
         beta_sum = betas[0].abs()
         for c in range(1, self.n_rings):
             beta_sum = beta_sum + betas[c].abs()
         temp_scale = 4.0 / beta_sum.clamp_min(4.0)
-        scores = torch.zeros((n_tok, self.router_bias.numel()), device=xf.device, dtype=torch.float32)
+        scores: torch.Tensor | None = None
         for c in range(self.n_rings):
-            xn = F.normalize(x3[:, c, :], dim=-1, eps=1e-6)
+            xc = x3[:, c, :]
             wn = F.normalize(self.router_rings[c].float(), dim=-1, eps=1e-6)
-            scores = scores + (xn @ wn.t()) * (betas[c] * temp_scale)
+            # Norm-scaled Tensor Core matmul avoids materializing [N, d_ring] FP32 normalized copy
+            x_inv_norm = torch.rsqrt(xc.float().pow(2).sum(dim=-1, keepdim=True).clamp_min(1e-12))
+            dot = F.linear(xc, wn.to(xc.dtype)).float() * x_inv_norm
+            term = dot * (betas[c] * temp_scale)
+            scores = term if scores is None else (scores + term)
+        assert scores is not None
         return scores
 
     def _run_leaf_bucket(
@@ -714,28 +742,33 @@ class SparseQuatMoE(nn.Module):
         flat_local_e: torch.Tensor,
         flat_tok: torch.Tensor,
         flat_w: torch.Tensor,
-        routed_out: torch.Tensor,
+        routed_out: torch.Tensor | None,
         in_rings: int,
-    ) -> None:
+        *,
+        shared_out: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
         if flat_local_e.numel() == 0:
-            return
+            return shared_out
         e_b = len(leaves)
         d_in = in_rings * self.d_ring
-        order = torch.argsort(flat_local_e, stable=True)
-        se = flat_local_e.index_select(0, order)
+        se, order = torch.sort(flat_local_e.to(torch.int32), stable=False)
         st = flat_tok.index_select(0, order)
         sw = flat_w.index_select(0, order)
-        x_s = xf[:, :d_in].index_select(0, st).contiguous()
+        x_s = (xf if d_in == xf.shape[1] else xf[:, :d_in]).index_select(0, st).contiguous()
 
-        ids = torch.arange(e_b, device=se.device, dtype=se.dtype)
+        ids = torch.arange(e_b, device=se.device, dtype=torch.int32)
         offs = torch.searchsorted(se, ids, right=True, out_int32=True)
         dt = x_s.dtype
         w_uv = torch.stack([lf.w_uv for lf in leaves], dim=0).to(dt)
         w_o = torch.stack([lf.w_o for lf in leaves], dim=0).to(dt)
         uv = grouped_expert_mm(x_s, w_uv, offs)
         h = _act_packed(uv, self.mlp_mode)
-        y_s = grouped_expert_mm(h, w_o, offs) * sw.unsqueeze(-1)
-        routed_out[:, :d_in].index_add_(0, st, y_s.to(routed_out.dtype))
+        y_s = grouped_expert_mm(h, w_o, offs)
+        if shared_out is not None and d_in == xf.shape[1]:
+            return moe_scatter_scale_add(shared_out, y_s, sw, st)
+        assert routed_out is not None
+        routed_out[:, :d_in].index_add_(0, st, (y_s * sw.unsqueeze(-1)).to(routed_out.dtype))
+        return None
 
     def forward(self, x: torch.Tensor, accum_counts: bool = False) -> torch.Tensor:
         b_size, t_len, d_model = x.shape
@@ -744,9 +777,11 @@ class SparseQuatMoE(nn.Module):
         out = self.shared_hub(x).reshape(n_tok, d_model)
 
         scores = self._compute_scores(xf)
-        sel = torch.sort(scores + self.router_bias, dim=-1, descending=True, stable=True).indices[
-            :, : self.active_k
-        ]
+        biased = scores + self.router_bias
+        if self.active_k == 1:
+            sel = biased.argmax(dim=-1, keepdim=True)
+        else:
+            sel = torch.topk(biased, k=self.active_k, dim=-1, largest=True, sorted=True).indices
         if self.training and self._last_expert_counts.numel() == scores.size(1):
             with torch.no_grad():
                 flat_s = sel.reshape(-1)
@@ -764,7 +799,6 @@ class SparseQuatMoE(nn.Module):
         flat_e = sel.reshape(-1)
         flat_tok = torch.arange(n_tok, device=x.device).unsqueeze(1).expand(n_tok, self.active_k).reshape(-1)
         flat_w = w.reshape(-1).to(xf.dtype)
-        routed = torch.zeros_like(xf)
 
         buckets: dict[int, list[tuple[int, ExpertLeaf]]] = {}
         for ei, mod in enumerate(self.experts):
@@ -773,10 +807,18 @@ class SparseQuatMoE(nn.Module):
 
         if len(buckets) == 1:
             in_r, items = next(iter(buckets.items()))
+            if self.active_k == 1 and in_r == self.n_rings and len(self.gated_experts) == 0:
+                fused = self._run_leaf_bucket(
+                    [lf for _, lf in items], xf, flat_e, flat_tok, flat_w, None, in_r, shared_out=out
+                )
+                assert fused is not None
+                return fused.view(b_size, t_len, d_model)
+            routed = torch.zeros_like(xf)
             self._run_leaf_bucket(
                 [lf for _, lf in items], xf, flat_e, flat_tok, flat_w, routed, in_r
             )
         else:
+            routed = torch.zeros_like(xf)
             for in_r, items in buckets.items():
                 leaves = [lf for _, lf in items]
                 g2l = torch.full((len(self.experts),), -1, device=x.device, dtype=torch.long)
@@ -1175,7 +1217,7 @@ class SeedV0Model(nn.Module):
                 vals.append(1.0 if bank.spec.name in name_set else 0.0)
             elif apply_dropout and bank.spec.dropout_p > 0.0:
                 p = float(bank.spec.dropout_p)
-                keep = float(torch.rand(1).item()) >= p
+                keep = random.random() >= p
                 vals.append((1.0 / (1.0 - p)) if keep else 0.0)
             else:
                 vals.append(1.0)
@@ -1462,6 +1504,7 @@ class SeedV0Model(nn.Module):
         visual_mask: torch.Tensor | None = None,
         enable_ple: bool = True,
         ignore_index: int = -100,
+        use_fp8_lm_head: bool = False,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         h_vocab, _ = self.run_trunk(
             idx,
@@ -1474,7 +1517,13 @@ class SeedV0Model(nn.Module):
         )
         w_lm = self._lm_head_weight()
         if targets is not None and not return_logits:
-            loss = chunked_linear_ce(h_vocab, w_lm, targets, ignore_index=ignore_index)
+            loss = chunked_linear_ce(
+                h_vocab,
+                w_lm,
+                targets,
+                ignore_index=ignore_index,
+                use_fp8=use_fp8_lm_head,
+            )
             return None, loss
         logits = F.linear(h_vocab, w_lm.to(h_vocab.dtype))
         loss = None

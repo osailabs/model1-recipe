@@ -17,22 +17,46 @@ from model1.kernels.triton.cut_cross_entropy import (
     cut_linear_ce_torch_ref,
     cut_linear_ce_triton,
 )
+from model1.kernels.triton.engram import (
+    causal_dwconv1d_silu_add_torch_ref,
+    causal_dwconv1d_silu_add_triton,
+    engram_dot_gate_torch_ref,
+    engram_dot_gate_triton,
+)
+from model1.kernels.triton.moe import (
+    moe_scatter_scale_add_torch_ref,
+    moe_scatter_scale_add_triton,
+)
 from model1.kernels.triton.ring_rmsnorm import ring_rmsnorm_torch_ref, ring_rmsnorm_triton
+from model1.kernels.triton.rope import (
+    interleaved_rope_torch_ref,
+    rope_qk_interleaved_torch_ref,
+    rope_qk_interleaved_triton,
+)
 
 __all__ = [
     "HAS_TORCH",
     "HAS_TRITON",
     "block_attn_res_torch_ref",
     "block_attn_res_triton",
+    "causal_dwconv1d_silu_add_torch_ref",
+    "causal_dwconv1d_silu_add_triton",
     "cut_linear_ce_torch_ref",
     "cut_linear_ce_triton",
+    "engram_dot_gate_torch_ref",
+    "engram_dot_gate_triton",
     "get_num_sms",
+    "interleaved_rope_torch_ref",
+    "moe_scatter_scale_add_torch_ref",
+    "moe_scatter_scale_add_triton",
     "quat_swiglu_packed_torch_ref",
     "quat_swiglu_packed_triton",
     "ring_rmsnorm_torch_ref",
     "ring_rmsnorm_triton",
     "rmsnorm_silu_mul_torch_ref",
     "rmsnorm_silu_mul_triton",
+    "rope_qk_interleaved_torch_ref",
+    "rope_qk_interleaved_triton",
     "swiglu_packed_torch_ref",
     "swiglu_packed_triton",
 ]
