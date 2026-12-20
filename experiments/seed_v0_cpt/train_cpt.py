@@ -166,24 +166,125 @@ class StreamingHFMixLoader:
         self._thread.start()
 
     def _worker(self) -> None:
+        from collections import defaultdict
+
+        import pyarrow.parquet as pq  # type: ignore[import-not-found]
         from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
 
         try:
             rng = random.Random(self.seed)
-            weights = [p.weight for p in self.pools]
-            cursors: dict[str, int] = {p.name: 0 for p in self.pools}
-            shuffled: dict[str, list[str]] = {}
-            for p in self.pools:
-                s = list(p.train_shards)
-                rng.shuffle(s)
-                shuffled[p.name] = s
-
             eod = self.tokenizer.eod_id
             chunk_len = self.seq_len + 1
-            need_per_batch = self.batch_size * chunk_len
-            buf: list[int] = []
-            pack_pool: list[list[int]] = []
-            ready_seqs: list[list[int]] = []
+            weights = [p.weight for p in self.pools]
+            w_sum = sum(weights)
+            norm_weights = [w / w_sum for w in weights]
+
+            class _SubCorpusCursor:
+                def __init__(self, repo_id: str, shards: list[str], cache_dir: Path) -> None:
+                    self.repo_id = repo_id
+                    self.shards = list(shards)
+                    rng.shuffle(self.shards)
+                    self.cache_dir = cache_dir
+                    self.shard_idx = 0
+                    self._batch_iter: Any = None
+                    self._doc_buf: list[str] = []
+
+                def _open_next_shard(self) -> None:
+                    if self.shard_idx >= len(self.shards):
+                        rng.shuffle(self.shards)
+                        self.shard_idx = 0
+                    shard = self.shards[self.shard_idx]
+                    self.shard_idx += 1
+                    local_path = hf_hub_download(
+                        repo_id=self.repo_id,
+                        repo_type="dataset",
+                        filename=shard,
+                        cache_dir=str(self.cache_dir),
+                    )
+                    pf = pq.ParquetFile(local_path)
+                    cols = pf.schema_arrow.names
+                    text_col = "text" if "text" in cols else cols[0]
+                    self._batch_iter = pf.iter_batches(batch_size=1024, columns=[text_col])
+
+                def take_docs(self, n_docs: int) -> list[str]:
+                    while len(self._doc_buf) < n_docs:
+                        if self._batch_iter is None:
+                            self._open_next_shard()
+                        try:
+                            batch = next(self._batch_iter)
+                        except StopIteration:
+                            self._batch_iter = None
+                            continue
+                        col = [v for v in batch.column(0).to_pylist() if isinstance(v, str) and v]
+                        if col:
+                            rng.shuffle(col)
+                            self._doc_buf.extend(col)
+                    out = self._doc_buf[:n_docs]
+                    del self._doc_buf[:n_docs]
+                    return out
+
+            # Per-domain interleaved sub-corpus streams so every batch matches exact token weights
+            # across all domains & sub-corpora (preventing 30M-186M-token single-shard drift).
+            domain_substreams: dict[str, list[_SubCorpusCursor]] = {}
+            domain_sub_idx: dict[str, int] = {}
+            domain_pack_pools: dict[str, list[list[int]]] = {}
+            domain_tok_bufs: dict[str, list[int]] = {}
+            domain_ready_seqs: dict[str, list[list[int]]] = {}
+
+            for p in self.pools:
+                grouped: dict[str, list[str]] = defaultdict(list)
+                for s in p.train_shards:
+                    parts = s.split("/")
+                    prefix = "/".join(parts[:2]) if len(parts) >= 2 else parts[0]
+                    grouped[prefix].append(s)
+                streams = [
+                    _SubCorpusCursor(p.repo_id, sh_list, self.cache_dir)
+                    for _, sh_list in sorted(grouped.items())
+                ]
+                domain_substreams[p.name] = streams
+                domain_sub_idx[p.name] = 0
+                domain_pack_pools[p.name] = []
+                domain_tok_bufs[p.name] = []
+                domain_ready_seqs[p.name] = []
+
+            def _refill_domain(name: str, min_seqs: int) -> None:
+                streams = domain_substreams[name]
+                ready = domain_ready_seqs[name]
+                per_sub_docs = max(32, 192 // max(1, len(streams)))
+                while len(ready) < min_seqs and not self._stop.is_set():
+                    docs: list[str] = []
+                    for _ in range(len(streams)):
+                        s_i = domain_sub_idx[name] % len(streams)
+                        domain_sub_idx[name] = s_i + 1
+                        docs.extend(streams[s_i].take_docs(per_sub_docs))
+                    rng.shuffle(docs)
+                    encoded = self.tokenizer.encode_ordinary_batch(docs, num_threads=self.tok_threads)
+                    if self.pack_docs:
+                        pp = domain_pack_pools[name]
+                        for ids in encoded:
+                            if ids:
+                                pp.append(ids)
+                        packed, leftovers = build_best_fit_packed_sequences(
+                            pp, seq_len=self.seq_len, eod_id=eod
+                        )
+                        domain_pack_pools[name] = leftovers
+                        if packed:
+                            rng.shuffle(packed)
+                            ready.extend(packed)
+                    else:
+                        buf = domain_tok_bufs[name]
+                        for ids in encoded:
+                            if ids:
+                                buf.extend(ids)
+                                buf.append(eod)
+                        n_full = len(buf) // chunk_len
+                        if n_full > 0:
+                            seqs = [
+                                buf[k * chunk_len : (k + 1) * chunk_len] for k in range(n_full)
+                            ]
+                            del buf[: n_full * chunk_len]
+                            rng.shuffle(seqs)
+                            ready.extend(seqs)
 
             def _emit_batch(arr: np.ndarray) -> None:
                 xb = arr[:, :-1].copy()
@@ -197,59 +298,31 @@ class StreamingHFMixLoader:
                     except queue.Full:
                         continue
 
+            # Compute deterministic integer per-batch quotas matching exact token weights
+            raw_counts = [w * self.batch_size for w in norm_weights]
+            base_counts = [math.floor(c) for c in raw_counts]
+            rem_slots = self.batch_size - sum(base_counts)
+            fracs = sorted(
+                range(len(self.pools)), key=lambda idx: raw_counts[idx] - base_counts[idx], reverse=True
+            )
+            for idx in fracs[:rem_slots]:
+                base_counts[idx] += 1
+
             while not self._stop.is_set():
-                pool = rng.choices(self.pools, weights=weights, k=1)[0]
-                idx = cursors[pool.name]
-                if idx >= len(shuffled[pool.name]):
-                    rng.shuffle(shuffled[pool.name])
-                    idx = 0
-                shard = shuffled[pool.name][idx]
-                cursors[pool.name] = idx + 1
-
-                local_path = hf_hub_download(
-                    repo_id=pool.repo_id,
-                    repo_type="dataset",
-                    filename=shard,
-                    cache_dir=str(self.cache_dir),
-                )
-                texts = _read_parquet_texts(local_path)
-                rng.shuffle(texts)
-
-                for i in range(0, len(texts), 2048):
+                batch_rows: list[list[int]] = []
+                for p, cnt in zip(self.pools, base_counts, strict=True):
+                    if cnt <= 0:
+                        continue
+                    _refill_domain(p.name, cnt)
                     if self._stop.is_set():
                         return
-                    sub = texts[i : i + 2048]
-                    encoded = self.tokenizer.encode_ordinary_batch(sub, num_threads=self.tok_threads)
-                    if self.pack_docs:
-                        for ids in encoded:
-                            if not ids:
-                                continue
-                            pack_pool.append(ids)
-                            self._domain_tokens[pool.name] += len(ids) + 1
-                        if len(pack_pool) >= 256:
-                            packed, pack_pool = build_best_fit_packed_sequences(
-                                pack_pool, seq_len=self.seq_len, eod_id=eod
-                            )
-                            rng.shuffle(packed)
-                            ready_seqs.extend(packed)
-                        while len(ready_seqs) >= self.batch_size and not self._stop.is_set():
-                            arr = np.asarray(ready_seqs[: self.batch_size], dtype=np.int64)
-                            del ready_seqs[: self.batch_size]
-                            _emit_batch(arr)
-                    else:
-                        for ids in encoded:
-                            if not ids:
-                                continue
-                            buf.extend(ids)
-                            buf.append(eod)
-                            self._domain_tokens[pool.name] += len(ids) + 1
-
-                        while len(buf) >= need_per_batch and not self._stop.is_set():
-                            arr = np.asarray(buf[:need_per_batch], dtype=np.int64).reshape(
-                                self.batch_size, chunk_len
-                            )
-                            del buf[:need_per_batch]
-                            _emit_batch(arr)
+                    ready = domain_ready_seqs[p.name]
+                    batch_rows.extend(ready[:cnt])
+                    del ready[:cnt]
+                    self._domain_tokens[p.name] += cnt * self.seq_len
+                rng.shuffle(batch_rows)
+                arr = np.asarray(batch_rows, dtype=np.int64)
+                _emit_batch(arr)
         except BaseException as exc:
             self._err = exc
 
@@ -401,6 +474,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lr-muon", type=float, default=9e-4)
     p.add_argument("--lr-adamw", type=float, default=4.5e-4)
     p.add_argument("--lr-jepa", type=float, default=1.5e-3)
+    p.add_argument("--gate-lr-mult", type=float, default=4.0)
+    p.add_argument("--engram-lr-mult", type=float, default=4.0)
     p.add_argument("--weight-decay", type=float, default=0.01)
     p.add_argument(
         "--ortho-mode",
@@ -642,6 +717,8 @@ def main() -> int:
         lr_muon=args.lr_muon,
         lr_adamw=args.lr_adamw,
         weight_decay=args.weight_decay,
+        gate_mult=args.gate_lr_mult,
+        engram_lr_mult=args.engram_lr_mult,
         ortho_mode=args.ortho_mode,
         cautious_wd=args.cautious_wd,
     )
