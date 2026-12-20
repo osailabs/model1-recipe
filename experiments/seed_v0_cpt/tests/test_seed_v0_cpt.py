@@ -1071,3 +1071,406 @@ def test_jepa_active_inference_symmetry_teleportation_and_eigen_swa() -> None:
         and float(ly_dead.moe.shared_hub.chunk_alphas[0].grad.abs().max()) > 0.0
     )
 
+
+def test_tier1_compute_multipliers_zero_shock_fused_kv_growth_and_normuon(tmp_path: Path) -> None:
+    """Verify Tier-1 multipliers: NorMuon, Qwen3 Gate, Canon-A/C, X0, Backout, mHC, Fused GQA/Hub & Shards."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("safetensors")
+    import random as _rand
+
+    from experiments.seed_v0_cpt.engram import EngramBankSpec
+    from experiments.seed_v0_cpt.kv_cache import SeedV0KVCache, forward_step_cached
+    from experiments.seed_v0_cpt.model import SeedV0Config, SeedV0Model
+    from experiments.seed_v0_cpt.optim import BatchedMuonAdamW, _apply_normuon_neuron_norm
+    from experiments.seed_v0_cpt.ple import PerLayerEmbeddingBank, PLEConfig
+    from experiments.seed_v0_cpt.train_cpt import partition_domain_shards
+
+    # 1. Multi-cursor shard interleaving eliminates single-prefix shard drift
+    code_shards = [f"data/train-{i:05d}-of-00024.parquet" for i in range(24)]
+    parts_code = partition_domain_shards(code_shards, min_cursors=4, rng=_rand.Random(7))
+    assert len(parts_code) == 4
+    assert all(len(g) == 6 for g in parts_code)
+    assert sorted(s for g in parts_code for s in g) == sorted(code_shards)
+
+    two_pref = [f"a/s{i}.parquet" for i in range(6)] + [f"b/s{i}.parquet" for i in range(6)]
+    parts_two = partition_domain_shards(two_pref, min_cursors=4, rng=_rand.Random(7))
+    assert len(parts_two) == 4 and sorted(s for g in parts_two for s in g) == sorted(two_pref)
+
+    five_pref = [f"p{i}/s0.parquet" for i in range(5)]
+    parts_five = partition_domain_shards(five_pref, min_cursors=4, rng=_rand.Random(7))
+    assert len(parts_five) == 5
+
+    # 2. NorMuon neuron-wise normalization mathematical invariants
+    torch.manual_seed(61)
+    o_eq = torch.ones((2, 4, 8), dtype=torch.float32)
+    v0 = torch.zeros((2, 4, 1), dtype=torch.float32)
+    o_eq_hat, v1 = _apply_normuon_neuron_norm(o_eq, v0, reduce_dim=2, beta2=0.95)
+    assert float((o_eq - o_eq_hat).abs().max().item()) < 1e-6
+    assert float((v1 - 1.0).abs().max().item()) < 1e-6
+
+    o_het = torch.randn((2, 4, 8), dtype=torch.float32)
+    o_het[:, 0, :] *= 10.0
+    o_het[:, 3, :] *= 0.1
+    o_het_hat, v_het = _apply_normuon_neuron_norm(o_het, torch.zeros((2, 4, 1)), reduce_dim=2, beta2=0.95)
+    fn_before = o_het.square().sum(dim=(1, 2)).sqrt()
+    fn_after = o_het_hat.square().sum(dim=(1, 2)).sqrt()
+    assert float((fn_before - fn_after).abs().max().item()) < 1e-5
+    row_rms_before = o_het[0].square().mean(dim=-1).sqrt()
+    row_rms_after = o_het_hat[0].square().mean(dim=-1).sqrt()
+    assert float((row_rms_after.max() / row_rms_after.min()).item()) < 1.01
+    assert float((row_rms_before.max() / row_rms_before.min()).item()) > 20.0
+    assert torch.isfinite(v_het).all()
+
+    # 3. Zero-shock 0.0 Step-0 attach on a 2-ring, 2-head-group, 2-hub d=512-topology model
+    cfg = SeedV0Config(
+        vocab_size=128,
+        d_vocab=16,
+        n_vocab_rings=2,
+        n_rings=2,
+        d_ring=32,
+        n_heads=4,
+        n_kv_heads=2,
+        n_head_groups=2,
+        k_hub=2,
+        d_hub=16,
+        n_experts=4,
+        active_k=1,
+        d_exp=32,
+        max_seq_len=32,
+        n_preamble=1,
+        n_core=2,
+        n_coda=1,
+        n_loops=2,
+        max_loop_adapters=3,
+        use_value_residual=True,
+        use_pin4_norm=True,
+        n_spin4_heads=2,
+        spin4_pos_mode="hybrid_rope",
+    )
+    engrams = [EngramBankSpec(name="bg", ngrams=((0, 1),), n_heads=2, n_buckets=64, d_head=8, conv_kernel=4)]
+    model = SeedV0Model(cfg, engram_specs=engrams)
+    # Activate non-trivial ring-1, group-1, hub-1, Spin4, Pin4, and Engram weights so all paths are hot
+    with torch.no_grad():
+        for ly in model.all_layers():
+            ly.ln1.pin4_c_ref[0].fill_(0.12)
+            ly.ln1.pin4_c_odd[1].fill_(-0.08)
+            for gi, grp in enumerate(ly.attn.head_groups):
+                grp.alpha_in[1].fill_(0.4 + 0.1 * gi)
+                grp.alpha_rot.fill_(0.20 + 0.05 * gi)
+            ly.attn.group_alphas[1].fill_(0.6)
+            ly.moe.shared_hub.in_alphas[1].fill_(0.5)
+            ly.moe.shared_hub.chunk_alphas[1].fill_(0.7)
+        for bank in model.engram_banks:
+            for sg in bank.site_gates:
+                for conv in sg.dwconv_rings:
+                    conv.weight.normal_(std=0.1)
+    ple = PerLayerEmbeddingBank(
+        PLEConfig(vocab_size=128, n_physical_layers=len(model.all_layers()), d_ple=16, alpha_init=0.2, dropout_p=0.0),
+        n_rings=2,
+        d_ring=32,
+    )
+    model.attach_ple_bank_(ple)
+    model.eval()
+
+    x = torch.randint(0, cfg.vocab_size, (2, 14))
+    y = torch.randint(0, cfg.vocab_size, (2, 14))
+
+    with torch.no_grad():
+        lg_base, _ = model(x, return_logits=True, n_loops=2)
+    assert lg_base is not None
+
+    # Attach every Tier-1 architectural multiplier and verify bit-exact 0.0 Step-0 drift!
+    assert model.attach_attn_gate_("headwise") == len(model.all_layers()) * cfg.n_head_groups
+    assert model.attach_canon_conv_(kernel_size=4) == len(model.all_layers())
+    assert model.attach_x0_residual_() == len(model.all_layers())
+    assert model.attach_backout_() is True
+    assert model.attach_mhc_(dyn_dim=8) == len(model.all_layers())
+
+    with torch.no_grad():
+        lg_t1, _ = model(x, return_logits=True, n_loops=2)
+    assert lg_t1 is not None
+    assert float((lg_base - lg_t1).abs().max().item()) == 0.0
+
+    # Also verify elementwise Qwen3 gate 0.0 Step-0 drift on a fresh copy
+    m_ew = SeedV0Model(cfg)
+    m_ew.eval()
+    with torch.no_grad():
+        lg_ew0, _ = m_ew(x, return_logits=True, n_loops=2)
+    assert m_ew.attach_attn_gate_("elementwise") == len(m_ew.all_layers()) * cfg.n_head_groups
+    with torch.no_grad():
+        lg_ew1, _ = m_ew(x, return_logits=True, n_loops=2)
+    assert lg_ew0 is not None and lg_ew1 is not None
+    assert float((lg_ew0 - lg_ew1).abs().max().item()) == 0.0
+
+    # 4. Verify optimizer param routing + Step-1 & Step-2 wakeup under NorMuon + Cautious WD
+    opt = BatchedMuonAdamW(
+        model, lr_muon=3e-3, lr_adamw=3e-3, cautious_wd=True, use_normuon=True, normuon_beta2=0.95
+    )
+    muon_ids = {id(p) for pg in opt.param_groups if pg["kind"] == "muon_2d" for p in pg["params"]}
+    gate_ids = {id(p) for pg in opt.param_groups if pg["tag"] == "gate" for p in pg["params"]}
+    nodecay_ids = {id(p) for pg in opt.param_groups if pg["tag"] == "nodecay" for p in pg["params"]}
+    ly0 = model.all_layers()[0]
+    assert ly0.canon_a is not None and ly0.canon_c is not None and ly0.mhc is not None
+    assert id(ly0.attn.head_groups[0].w_gate_rings[0].weight) in muon_ids
+    assert id(ly0.attn.head_groups[0].b_gate) in nodecay_ids
+    assert id(ly0.canon_a.conv_alpha[0]) in gate_ids
+    assert id(ly0.x0_alphas[0]) in gate_ids
+    assert id(model.backout_alphas[0]) in gate_ids
+    assert id(ly0.mhc.mhc_alpha) in gate_ids
+    assert id(ly0.mhc.m_logits) in nodecay_ids and id(ly0.mhc.m_logits) not in muon_ids
+    assert id(ly0.mhc.q_dyn_rings[0].weight) not in muon_ids
+
+    model.train()
+    _, loss1 = model(x, targets=y, return_logits=False, n_loops=2)
+    assert loss1 is not None and torch.isfinite(loss1)
+    loss1.backward()
+    assert any(
+        ly.attn.head_groups[0].w_gate_rings[0].weight.grad is not None
+        and float(ly.attn.head_groups[0].w_gate_rings[0].weight.grad.abs().max()) > 0.0
+        for ly in model.all_layers()
+    )
+    assert any(
+        ly.attn.head_groups[0].b_gate.grad is not None
+        and float(ly.attn.head_groups[0].b_gate.grad.abs().max()) > 0.0
+        for ly in model.all_layers()
+    )
+    assert any(
+        ly.canon_a is not None
+        and ly.canon_a.conv_alpha[0].grad is not None
+        and float(ly.canon_a.conv_alpha[0].grad.abs().max()) > 0.0
+        for ly in model.all_layers()
+    )
+    assert any(
+        ly.x0_alphas[0].grad is not None and float(ly.x0_alphas[0].grad.abs().max()) > 0.0
+        for ly in model.all_layers()
+    )
+    assert model.backout_alphas[0].grad is not None and float(model.backout_alphas[0].grad.abs().max()) > 0.0
+    assert any(
+        ly.mhc is not None
+        and ly.mhc.mhc_alpha.grad is not None
+        and float(ly.mhc.mhc_alpha.grad.abs().max()) > 0.0
+        for ly in model.all_layers()
+    )
+    opt.step()
+    opt.zero_grad(set_to_none=True)
+
+    # Step 2 wakes up gated inner weights (canon conv taps, mHC logits & dynamic projections)
+    _, loss2 = model(x, targets=y, return_logits=False, n_loops=2)
+    assert loss2 is not None and torch.isfinite(loss2)
+    loss2.backward()
+    assert any(
+        ly.canon_a is not None
+        and ly.canon_a.dwconv_rings[0].weight.grad is not None
+        and float(ly.canon_a.dwconv_rings[0].weight.grad.abs().max()) > 0.0
+        for ly in model.all_layers()
+    )
+    assert any(
+        ly.mhc is not None
+        and ly.mhc.m_logits.grad is not None
+        and float(ly.mhc.m_logits.grad.abs().max()) > 0.0
+        for ly in model.all_layers()
+    )
+    assert any(
+        ly.mhc is not None
+        and ly.mhc.q_dyn_rings[0].weight.grad is not None
+        and float(ly.mhc.q_dyn_rings[0].weight.grad.abs().max()) > 0.0
+        for ly in model.all_layers()
+    )
+    opt.step()
+
+    # 5. Verify Sinkhorn Birkhoff-polytope invariants on RingMHCMixer (H >= 0, row/col sums == 1, ||H||_2 <= 1)
+    model.eval()
+    with torch.no_grad():
+        ly0.mhc.mhc_alpha.fill_(0.6)
+        h_probe = torch.randn(2, 6, model.d_model)
+        h_mat = ly0.mhc.compute_mixing_matrix(h_probe)
+        assert float(h_mat.min().item()) >= -1e-7
+        assert float((h_mat.sum(dim=-1) - 1.0).abs().max().item()) < 1e-6
+        assert float((h_mat.sum(dim=-2) - 1.0).abs().max().item()) < 1e-6
+        svals = torch.linalg.svdvals(h_mat)
+        assert float(svals.max().item()) <= 1.0 + 1e-5
+
+    # 6. Verify exact parity of Fused Multi-Head-Group RingGQA & Fused Multi-Hub SharedQuatHub vs sequential
+    with torch.no_grad():
+        # Give non-zero weights to Qwen3 gate & elementwise gate too
+        for g_m in (model, m_ew):
+            for ly in g_m.all_layers():
+                for grp in ly.attn.head_groups:
+                    for wg in grp.w_gate_rings:
+                        wg.weight.normal_(std=0.05)
+                    grp.b_gate.normal_(std=0.2)
+            x_test = torch.randn(2, 10, g_m.d_model)
+            v0_probe = [torch.randn(2, cfg.n_kv_heads, 10, cfg.d_ring // cfg.n_heads) for _ in range(cfg.n_head_groups)]
+            attn0 = g_m.all_layers()[0].attn
+            y_fused, vr_fused = attn0(x_test, v0_list=v0_probe)
+            y_seq, vr_seq = attn0._forward_sequential_groups(x_test, v0_list=v0_probe)
+            assert float((y_fused - y_seq).abs().max().item()) < 1e-5
+            for vf, vs in zip(vr_fused, vr_seq, strict=True):
+                assert float((vf - vs).abs().max().item()) < 1e-5
+
+        hub0 = model.all_layers()[0].moe.shared_hub
+        x_hub = torch.randn(2, 10, model.d_model)
+        # Scale x_hub identically to hub0.forward before calling _forward_sequential_chunks
+        al_h = torch.cat(list(hub0.in_alphas), dim=0)
+        x_hub_sc = (x_hub.view(2, 10, hub0.n_rings, hub0.d_ring) * al_h.view(1, 1, hub0.n_rings, 1)).reshape(2, 10, -1)
+        assert float((hub0(x_hub) - hub0._forward_sequential_chunks(x_hub_sc)).abs().max().item()) < 1e-5
+
+    # Verify exact backward gradient parity between fused and sequential RingGQA + SharedQuatHub (plus spin4_subgroup)
+    attn_p = model.all_layers()[0].attn
+    x_bp = torch.randn(2, 8, model.d_model, requires_grad=True)
+    v0_bp = [torch.randn(2, cfg.n_kv_heads, 8, cfg.d_ring // cfg.n_heads) for _ in range(cfg.n_head_groups)]
+    g_out = torch.randn(2, 8, model.d_model)
+    attn_p.zero_grad(set_to_none=True)
+    yf_bp, _ = attn_p(x_bp, v0_list=v0_bp)
+    (yf_bp * g_out).sum().backward()
+    dx_f = x_bp.grad.detach().clone()
+    grads_f = {nm: p.grad.detach().clone() for nm, p in attn_p.named_parameters() if p.grad is not None}
+
+    x_bp.grad = None
+    attn_p.zero_grad(set_to_none=True)
+    ys_bp, _ = attn_p._forward_sequential_groups(x_bp, v0_list=v0_bp)
+    (ys_bp * g_out).sum().backward()
+    assert float((dx_f - x_bp.grad.detach()).abs().max().item()) < 1e-5
+    for nm, p in attn_p.named_parameters():
+        if nm in grads_f:
+            assert p.grad is not None
+            assert float((grads_f[nm] - p.grad.detach()).abs().max().item()) < 1e-5
+
+    hub_p = model.all_layers()[0].moe.shared_hub
+    x_hb = torch.randn(2, 8, model.d_model, requires_grad=True)
+    hub_p.zero_grad(set_to_none=True)
+    (hub_p(x_hb) * g_out).sum().backward()
+    dx_hf = x_hb.grad.detach().clone()
+    hgrads_f = {nm: p.grad.detach().clone() for nm, p in hub_p.named_parameters() if p.grad is not None}
+    x_hb.grad = None
+    hub_p.zero_grad(set_to_none=True)
+    al_hb = torch.cat(list(hub_p.in_alphas), dim=0)
+    x_hb_sc = (x_hb.view(2, 8, hub_p.n_rings, hub_p.d_ring) * al_hb.view(1, 1, hub_p.n_rings, 1)).reshape(2, 8, -1)
+    (hub_p._forward_sequential_chunks(x_hb_sc) * g_out).sum().backward()
+    assert float((dx_hf - x_hb.grad.detach()).abs().max().item()) < 1e-5
+    for nm, p in hub_p.named_parameters():
+        if nm in hgrads_f:
+            assert p.grad is not None
+            assert float((hgrads_f[nm] - p.grad.detach()).abs().max().item()) < 1e-5
+
+    cfg_sub = SeedV0Config(
+        vocab_size=64,
+        d_vocab=16,
+        n_vocab_rings=1,
+        n_rings=2,
+        d_ring=32,
+        n_heads=4,
+        n_kv_heads=2,
+        n_head_groups=2,
+        k_hub=2,
+        d_hub=16,
+        n_experts=4,
+        active_k=1,
+        d_exp=16,
+        max_seq_len=24,
+        n_preamble=1,
+        n_core=1,
+        n_coda=1,
+        n_loops=2,
+        max_loop_adapters=2,
+        n_spin4_heads=2,
+        spin4_pos_mode="spin4_subgroup",
+        attn_gate_mode="headwise",
+    )
+    m_sub = SeedV0Model(cfg_sub).eval()
+    with torch.no_grad():
+        for ly in m_sub.all_layers():
+            for grp in ly.attn.head_groups:
+                grp.alpha_in[1].fill_(0.5)
+                grp.alpha_rot.fill_(0.3)
+            ly.attn.group_alphas[1].fill_(0.7)
+        x_s = torch.randn(2, 8, m_sub.d_model)
+        a_s = m_sub.all_layers()[0].attn
+        ys_f, _ = a_s(x_s)
+        ys_s, _ = a_s._forward_sequential_groups(x_s)
+        assert float((ys_f - ys_s).abs().max().item()) < 1e-5
+
+    # 7. Strict causality with ALL Tier-1 multipliers active
+    with torch.no_grad():
+        lg_act, _ = model(x, return_logits=True, n_loops=2)
+        x_mut = x.clone()
+        x_mut[:, 9:] = (x_mut[:, 9:] + 3) % cfg.vocab_size
+        lg_mut, _ = model(x_mut, return_logits=True, n_loops=2)
+    assert lg_act is not None and lg_mut is not None
+    assert float((lg_act[:, :9] - lg_mut[:, :9]).abs().max().item()) < 1e-5
+
+    # 8. Exact left-padded batched KV-cache parity at R=3 across prefill + 4 decode steps
+    with torch.no_grad():
+        for ly in model.all_layers():
+            assert ly.canon_a is not None and ly.canon_c is not None and ly.mhc is not None
+            for c_i in range(len(ly.canon_a.conv_alpha)):
+                ly.canon_a.conv_alpha[c_i].fill_(0.25)
+                ly.canon_c.conv_alpha[c_i].fill_(-0.20)
+                ly.x0_alphas[c_i].fill_(0.15)
+            ly.mhc.mhc_alpha.fill_(0.40)
+        model.backout_alphas[0].fill_(0.18)
+        model.backout_alphas[1].fill_(-0.12)
+
+    p0 = [5, 12, 19, 26, 33]
+    p1 = [3, 9, 15, 21, 27, 33, 39, 45]
+    new_toks = [[11, 22, 33, 44], [14, 24, 34, 44]]
+    max_p = len(p1)
+    pad_lens = torch.tensor([max_p - len(p0), 0], dtype=torch.long)
+    prefill = torch.zeros((2, max_p), dtype=torch.long)
+    prefill[0, max_p - len(p0) :] = torch.tensor(p0)
+    prefill[1] = torch.tensor(p1)
+
+    cache = SeedV0KVCache(model, batch_size=2, max_seq_len=32, n_loops=3, device=torch.device("cpu"), dtype=torch.float32)
+    lg_pre = forward_step_cached(model, prefill, cache, pad_lens=pad_lens)
+    with torch.no_grad():
+        r0, _ = model(torch.tensor([p0]), return_logits=True, n_loops=3)
+        r1, _ = model(torch.tensor([p1]), return_logits=True, n_loops=3)
+        assert r0 is not None and r1 is not None
+        assert float((lg_pre[0] - r0[0, -1]).abs().max().item()) < 1e-4
+        assert float((lg_pre[1] - r1[0, -1]).abs().max().item()) < 1e-4
+
+        cur0, cur1 = list(p0), list(p1)
+        for st in range(4):
+            step_t = torch.tensor([[new_toks[0][st]], [new_toks[1][st]]], dtype=torch.long)
+            lg_dec = forward_step_cached(model, step_t, cache)
+            cur0.append(new_toks[0][st])
+            cur1.append(new_toks[1][st])
+            r0n, _ = model(torch.tensor([cur0]), return_logits=True, n_loops=3)
+            r1n, _ = model(torch.tensor([cur1]), return_logits=True, n_loops=3)
+            assert r0n is not None and r1n is not None
+            assert float((lg_dec[0] - r0n[0, -1]).abs().max().item()) < 1e-4
+            assert float((lg_dec[1] - r1n[0, -1]).abs().max().item()) < 1e-4
+
+    # 9. SafeTensors save/reload parity + multi-axis zero-shock growth + NorMuon step post-graft
+    ckpt_dir = tmp_path / "tier1_ckpt"
+    with torch.no_grad():
+        lg_before_save, _ = model(x, return_logits=True, n_loops=2)
+    model.save_safetensors_dir(ckpt_dir, tag="tier1", stage="test", tokens_seen=123, step=5)
+    reloaded, _ = SeedV0Model.load_safetensors_dir(ckpt_dir, load_engrams=True)
+    reloaded.eval()
+    assert reloaded.cfg.attn_gate_mode == "headwise"
+    assert reloaded.cfg.use_canon_conv and reloaded.cfg.use_x0_residual
+    assert reloaded.cfg.use_backout and reloaded.cfg.use_mhc
+    with torch.no_grad():
+        lg_rel, _ = reloaded(x, return_logits=True, n_loops=2)
+    assert lg_before_save is not None and lg_rel is not None
+    assert float((lg_before_save - lg_rel).abs().max().item()) < 1e-6
+
+    assert model.grow_width_(1, optimizer=opt)
+    assert model.graft_experts_(optimizer=opt) == len(model.all_layers()) * cfg.n_experts
+    assert model.grow_heads_(1, optimizer=opt)
+    assert model.grow_hub_(1, optimizer=opt)
+    with torch.no_grad():
+        lg_grown, _ = model(x, return_logits=True, n_loops=2)
+    assert lg_grown is not None
+    assert float((lg_before_save - lg_grown).abs().max().item()) < 2e-5
+
+    # Verify NorMuon steps cleanly after expert grafting & width/head/hub growth
+    model.train()
+    opt.zero_grad(set_to_none=True)
+    _, loss_post_grow = model(x, targets=y, return_logits=False, n_loops=2)
+    assert loss_post_grow is not None and torch.isfinite(loss_post_grow)
+    loss_post_grow.backward()
+    opt.step()
+    assert all(torch.isfinite(p).all() for p in model.parameters())
+

@@ -1,4 +1,4 @@
-"""Shape-batched Polar Express / NS-5 Muon + Fused AdamW + Cautious WD + High-LR Engram Optimizer."""
+"""Shape-batched Polar Express / NS-5 (Nor)Muon + Fused AdamW + Cautious WD + High-LR Engram Optimizer."""
 
 from __future__ import annotations
 
@@ -36,8 +36,40 @@ def _batched_orthogonalize(grad_batch: torch.Tensor, ortho_mode: str) -> torch.T
     raise ValueError(f"Unsupported ortho_mode={ortho_mode!r}; expected 'polar_express' or 'ns5'")
 
 
+def _apply_normuon_neuron_norm(
+    orth_batch: torch.Tensor,
+    v_stack: torch.Tensor,
+    *,
+    reduce_dim: int,
+    beta2: float,
+    eps: float = 1e-10,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """NorMuon neuron-wise second-moment normalization with exact Frobenius norm preservation.
+
+    Args:
+        orth_batch: `[B, M, N]` orthogonalized Polar Express / NS-5 updates.
+        v_stack: `[B, M, 1]` (if `reduce_dim == 2`) or `[B, 1, N]` (if `reduce_dim == 1`) EMA buffer.
+            Entries <= 0 are treated as uninitialized (Step-1 cold start initializes directly to `v_cur`).
+        reduce_dim: axis summed/averaged over (`2` normalizes rows / output neurons of `nn.Linear`,
+            `1` normalizes columns / output neurons of transposed `x @ W` expert weights).
+    Returns:
+        `(normalized_updates [B, M, N], updated_v_stack)`.
+    """
+    o32 = orth_batch.float()
+    v_cur = o32.square().mean(dim=reduce_dim, keepdim=True)
+    # Step-1 cold start: where v_stack <= 0, initialize directly to v_cur (exact zero cold-start bias)
+    v_init = torch.where(v_stack > 0.0, v_stack, v_cur)
+    v_new = v_init.lerp(v_cur, 1.0 - float(beta2))
+
+    o_norm = o32 * torch.rsqrt(v_new.clamp_min(float(eps)))
+    orig_fnorm = o32.square().sum(dim=(1, 2), keepdim=True).sqrt().clamp_min(1e-8)
+    new_fnorm = o_norm.square().sum(dim=(1, 2), keepdim=True).sqrt().clamp_min(1e-8)
+    o_hat = o_norm * (orig_fnorm / new_fnorm)
+    return o_hat, v_new
+
+
 class BatchedMuonAdamW(torch.optim.Optimizer):
-    """Shape-batched Moonlight-scaled Muon (Polar Express / NS-5) + Fused AdamW + Cautious WD."""
+    """Shape-batched Moonlight-scaled (Nor)Muon (Polar Express / NS-5) + Fused AdamW + Cautious WD."""
 
     def __init__(
         self,
@@ -50,11 +82,15 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
         engram_lr_mult: float = 4.0,
         ortho_mode: str = "polar_express",
         cautious_wd: bool = False,
+        use_normuon: bool = False,
+        normuon_beta2: float = 0.95,
     ) -> None:
         if ortho_mode not in ("polar_express", "ns5"):
             raise ValueError(f"Unsupported ortho_mode={ortho_mode!r}")
         self.ortho_mode = str(ortho_mode)
         self.cautious_wd = bool(cautious_wd)
+        self.use_normuon = bool(use_normuon)
+        self.normuon_beta2 = float(normuon_beta2)
         muon_2d: list[nn.Parameter] = []
         muon_exp_uv: list[nn.Parameter] = []
         muon_exp_o: list[nn.Parameter] = []
@@ -83,6 +119,10 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
             "moe_scales",
             "pin4_c_ref",
             "pin4_c_odd",
+            "x0_alphas",
+            "backout_alphas",
+            "mhc_alpha",
+            "mhc_dyn_alpha",
         )
 
         for nm, p in model.named_parameters():
@@ -97,6 +137,8 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
                 or "v_res_logit" in nm
                 or "pin4_v_rings" in nm
                 or "pin4_w_rings" in nm
+                or "b_gate" in nm
+                or "m_logits" in nm
             ):
                 adam_nodecay.append(p)
             elif any(tok in nm for tok in gate_tokens):
@@ -105,7 +147,12 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
                 muon_exp_uv.append(p)
             elif nm.endswith(".w_o") and (".experts." in nm or ".gated_experts." in nm):
                 muon_exp_o.append(p)
-            elif nm.startswith("block_layers.") and p.ndim == 2 and "router_rings" not in nm:
+            elif (
+                nm.startswith("block_layers.")
+                and p.ndim == 2
+                and "router_rings" not in nm
+                and ".mhc." not in nm
+            ):
                 muon_2d.append(p)
             elif p.ndim >= 2:
                 adam_decay.append(p)
@@ -228,15 +275,56 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
                         g_stack = torch.cat(
                             [torch.stack([u[:, :d_exp], u[:, d_exp:]], dim=0) for _, u in items], dim=0
                         )
-                        u2 = _batched_orthogonalize(g_stack, self.ortho_mode).view(
-                            len(items), 2, m_dim, d_exp
-                        )
+                        u2_flat = _batched_orthogonalize(g_stack, self.ortho_mode)
+                        if self.use_normuon:
+                            v_shape = (2, 1, d_exp)
+                            v_list: list[torch.Tensor] = []
+                            for p in ps:
+                                st_p = self.state[p]
+                                if "normuon_v" not in st_p or st_p["normuon_v"].shape != v_shape:
+                                    st_p["normuon_v"] = torch.zeros(
+                                        v_shape, device=p.device, dtype=torch.float32
+                                    )
+                                v_list.append(st_p["normuon_v"])
+                            v_stack = torch.cat(v_list, dim=0)
+                            u2_flat, v_new = _apply_normuon_neuron_norm(
+                                u2_flat,
+                                v_stack,
+                                reduce_dim=1,
+                                beta2=self.normuon_beta2,
+                            )
+                            v_new_3d = v_new.view(len(items), 2, 1, d_exp)
+                            for i, p in enumerate(ps):
+                                self.state[p]["normuon_v"].copy_(v_new_3d[i])
+                        u2 = u2_flat.view(len(items), 2, m_dim, d_exp)
                         us = [torch.cat((u2[i, 0], u2[i, 1]), dim=1).to(ps[i].dtype) for i in range(len(items))]
                     else:
                         scale = 0.2 * math.sqrt(float(max(m_dim, n_dim)))
                         u_orth = _batched_orthogonalize(
                             torch.stack([u for _, u in items], dim=0), self.ortho_mode
                         )
+                        if self.use_normuon:
+                            # nn.Linear [out, in] -> normalize rows (reduce_dim=2);
+                            # transposed ExpertLeaf w_o [d_exp, d_in] -> normalize cols (reduce_dim=1)
+                            reduce_dim = 2 if kind == "muon_2d" else 1
+                            v_shape_2d = (m_dim, 1) if reduce_dim == 2 else (1, n_dim)
+                            v_list_2d: list[torch.Tensor] = []
+                            for p in ps:
+                                st_p = self.state[p]
+                                if "normuon_v" not in st_p or st_p["normuon_v"].shape != v_shape_2d:
+                                    st_p["normuon_v"] = torch.zeros(
+                                        v_shape_2d, device=p.device, dtype=torch.float32
+                                    )
+                                v_list_2d.append(st_p["normuon_v"])
+                            v_stack_2d = torch.stack(v_list_2d, dim=0)
+                            u_orth, v_new_2d = _apply_normuon_neuron_norm(
+                                u_orth,
+                                v_stack_2d,
+                                reduce_dim=reduce_dim,
+                                beta2=self.normuon_beta2,
+                            )
+                            for i, p in enumerate(ps):
+                                self.state[p]["normuon_v"].copy_(v_new_2d[i])
                         us = [u_orth[i].to(ps[i].dtype) for i in range(len(items))]
                     if wd != 0.0:
                         if self.cautious_wd:

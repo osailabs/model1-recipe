@@ -24,10 +24,12 @@ from experiments.seed_v0_cpt.kernels import (
 )
 from experiments.seed_v0_cpt.model import (
     BlockAttnResQuery,
+    RingCanonConv1d,
     SeedV0Layer,
     SeedV0Model,
     SparseQuatMoE,
     _RingGQAGroup,
+    _scale_by_ring_alphas,
 )
 
 
@@ -81,6 +83,9 @@ class SeedV0KVCache:
 
         self.k_caches: list[list[torch.Tensor]] = []
         self.v_caches: list[list[torch.Tensor]] = []
+        self.canon_a_states: list[torch.Tensor | None] = []
+        self.canon_c_states: list[torch.Tensor | None] = []
+        d_model = model.d_model
         for ly in eff_layers:
             lk: list[torch.Tensor] = []
             lv: list[torch.Tensor] = []
@@ -102,6 +107,20 @@ class SeedV0KVCache:
                 )
             self.k_caches.append(lk)
             self.v_caches.append(lv)
+            if ly.canon_a is not None:
+                k_prev_a = max(0, int(ly.canon_a.kernel_size) - 1)
+                self.canon_a_states.append(
+                    torch.zeros((batch_size, k_prev_a, d_model), device=device, dtype=dtype)
+                )
+            else:
+                self.canon_a_states.append(None)
+            if ly.canon_c is not None:
+                k_prev_c = max(0, int(ly.canon_c.kernel_size) - 1)
+                self.canon_c_states.append(
+                    torch.zeros((batch_size, k_prev_c, d_model), device=device, dtype=dtype)
+                )
+            else:
+                self.canon_c_states.append(None)
 
         # Engram token history ring & per-(bank, site) causal dwconv1d states
         self.max_engram_offset = max(
@@ -111,7 +130,6 @@ class SeedV0KVCache:
             (batch_size, self.max_engram_offset), device=device, dtype=torch.long
         )
         self.conv_states: dict[tuple[int, int], torch.Tensor] = {}
-        d_model = model.d_model
         for bi, bank in enumerate(model.engram_banks):
             assert isinstance(bank, EngramBank)
             for si, sg in enumerate(bank.site_gates):
@@ -208,6 +226,8 @@ def _attn_group_cached(
     )
     if q_dyn_l is not None and q_dyn_r is not None:
         y = grp._unwind_spin4_out(y, q_dyn_l, q_dyn_r)
+    if grp.attn_gate_mode != "none":
+        y = grp._apply_attn_gate(y, x_sc)
     y = y.transpose(1, 2).reshape(b_size, t_step, grp.d_attn)
     if grp.n_rings == 1:
         out = F.linear(y, grp.wo_rings[0].weight)
@@ -215,6 +235,56 @@ def _attn_group_cached(
         w_o_cat = torch.cat([r.weight for r in grp.wo_rings], dim=0)
         out = F.linear(y, w_o_cat)
     return out, v_raw
+
+
+def _canon_conv_cached(
+    canon: RingCanonConv1d,
+    x: torch.Tensor,
+    conv_state: torch.Tensor,
+    is_pad: torch.Tensor | None,
+) -> torch.Tensor:
+    """Exact incremental causal `RingCanonConv1d` with left-padding mask & rolling state."""
+    b_size, t_step, d_model = x.shape
+    x_in = x.masked_fill(is_pad.unsqueeze(-1), 0.0) if is_pad is not None else x
+    cw = (
+        canon.dwconv_rings[0].weight
+        if canon.n_rings == 1
+        else torch.cat([m.weight for m in canon.dwconv_rings], dim=0)
+    )
+    ca = canon.conv_alpha[0] if canon.n_rings == 1 else torch.cat(list(canon.conv_alpha), dim=0)
+    k_prev = conv_state.shape[1]
+
+    if t_step == 1 and k_prev > 0:
+        window = torch.cat([conv_state, x_in], dim=1)  # [B, K, D]
+        conv_state.copy_(window[:, 1:, :])
+        w_kd = cw.squeeze(1).transpose(0, 1).to(window.dtype)
+        conv_out = (window * w_kd.unsqueeze(0)).sum(dim=1, keepdim=True)
+        ca_v = (
+            ca.to(conv_out.dtype).view(1, 1, canon.n_rings, 1)
+            if canon.n_rings > 1
+            else ca.to(conv_out.dtype).view(1, 1, 1, 1)
+        )
+        c_act = (F.silu(conv_out).view(b_size, 1, canon.n_rings, canon.d_ring) * ca_v).reshape(
+            b_size, 1, d_model
+        )
+        return (x_in + c_act).to(x.dtype)
+
+    if k_prev > 0:
+        if t_step >= k_prev:
+            new_state = x_in[:, -k_prev:, :].clone()
+        else:
+            new_state = torch.cat([conv_state[:, t_step:, :], x_in], dim=1).clone()
+        if conv_state.abs().max() == 0:
+            out = causal_dwconv1d_silu_add(x_in, cw, ca, x_in, canon._one, canon.d_ring)
+        else:
+            x_ext = torch.cat([conv_state, x_in], dim=1)
+            out = causal_dwconv1d_silu_add(x_ext, cw, ca, x_ext, canon._one, canon.d_ring)[
+                :, k_prev:, :
+            ]
+        conv_state.copy_(new_state)
+        return out
+
+    return causal_dwconv1d_silu_add(x_in, cw, ca, x_in, canon._one, canon.d_ring)
 
 
 def _layer_cached(
@@ -233,6 +303,11 @@ def _layer_cached(
     moe_res_q_ov: BlockAttnResQuery | None = None,
     attn_scale_ov: torch.Tensor | None = None,
     moe_scale_ov: torch.Tensor | None = None,
+    canon_a_state: torch.Tensor | None = None,
+    canon_c_state: torch.Tensor | None = None,
+    is_pad: torch.Tensor | None = None,
+    x0: torch.Tensor | None = None,
+    x0_scale: float = 1.0,
 ) -> tuple[torch.Tensor, list[torch.Tensor]]:
     if len(ly.pre_add_rings) > 0:
         bias = (
@@ -244,11 +319,17 @@ def _layer_cached(
         )
         partial = partial + bias
 
+    if ly.use_x0_residual and x0 is not None:
+        x0_delta = _scale_by_ring_alphas(x0, ly.x0_alphas, ly.d_ring).to(partial.dtype)
+        partial = partial + (x0_delta * x0_scale if x0_scale != 1.0 else x0_delta)
+
     q_a = ly.attn_res_q if attn_res_q_ov is None else attn_res_q_ov
     q_m = ly.moe_res_q if moe_res_q_ov is None else moe_res_q_ov
 
     h_in = q_a([*block_hist, partial])
     x_ln1 = ly.ln1(h_in)
+    if ly.canon_a is not None and canon_a_state is not None:
+        x_ln1 = _canon_conv_cached(ly.canon_a, x_ln1, canon_a_state, is_pad)
 
     if len(ly.attn.head_groups) == 1:
         v0 = None if (v0_list is None or len(v0_list) == 0) else v0_list[0]
@@ -296,14 +377,19 @@ def _layer_cached(
     partial = partial + attn_y * a_mult
 
     h_in2 = q_m([*block_hist, partial])
+    x_ln2 = ly.ln2(h_in2)
+    if ly.canon_c is not None and canon_c_state is not None:
+        x_ln2 = _canon_conv_cached(ly.canon_c, x_ln2, canon_c_state, is_pad)
     if isinstance(ly.moe, SparseQuatMoE):
-        moe_y = ly.moe(ly.ln2(h_in2), accum_counts=False)
+        moe_y = ly.moe(x_ln2, accum_counts=False)
     else:
-        moe_y = ly.moe(ly.ln2(h_in2))
+        moe_y = ly.moe(x_ln2)
     m_mult = ly.alpha_moe.to(partial.dtype)
     if moe_scale_ov is not None:
         m_mult = m_mult * moe_scale_ov.to(partial.dtype)
     partial = partial + moe_y * m_mult
+    if ly.mhc is not None:
+        partial = ly.mhc(partial)
     return partial, v_raws
 
 
@@ -486,7 +572,9 @@ def forward_step_cached(
         return h_cur
 
     block_hist: list[torch.Tensor] = [x]
+    x0 = x
     partial = x
+    h_mid: torch.Tensor | None = None
     v0_list: list[torch.Tensor] | None = None
     eff_i = 0
 
@@ -506,6 +594,10 @@ def forward_step_cached(
                 attn_mask=attn_mask,
                 is_causal=is_causal,
                 v0_list=v0_list,
+                canon_a_state=cache.canon_a_states[eff_i],
+                canon_c_state=cache.canon_c_states[eff_i],
+                is_pad=is_pad,
+                x0=x0,
             )
             eff_i += 1
             if model.cfg.use_value_residual and v0_list is None:
@@ -550,6 +642,11 @@ def forward_step_cached(
                     moe_res_q_ov=ad.moe_res_qs[i],
                     attn_scale_ov=a_sc,
                     moe_scale_ov=m_sc,
+                    canon_a_state=cache.canon_a_states[eff_i],
+                    canon_c_state=cache.canon_c_states[eff_i],
+                    is_pad=is_pad,
+                    x0=x0,
+                    x0_scale=scale,
                 )
                 eff_i += 1
                 if model.cfg.use_value_residual and v0_list is None:
@@ -572,6 +669,7 @@ def forward_step_cached(
                 block_hist.append(partial)
             if r == 0:
                 partial = _apply_engrams(1, partial)
+                h_mid = partial
 
         for ci, ly in enumerate(model.block_layers[2]):
             assert isinstance(ly, SeedV0Layer)
@@ -586,6 +684,10 @@ def forward_step_cached(
                 attn_mask=attn_mask,
                 is_causal=is_causal,
                 v0_list=v0_list,
+                canon_a_state=cache.canon_a_states[eff_i],
+                canon_c_state=cache.canon_c_states[eff_i],
+                is_pad=is_pad,
+                x0=x0,
             )
             eff_i += 1
             if ple_all is not None and model.ple_bank is not None:
@@ -594,6 +696,7 @@ def forward_step_cached(
                 )
     else:
         site_map = {int(b): s for s, b in enumerate(model.cfg.engram_sites)}
+        mid_blk = (len(model.block_layers) - 1) // 2
         phys_idx = 0
         for bi, blk in enumerate(model.block_layers):
             for ly in blk:
@@ -609,6 +712,10 @@ def forward_step_cached(
                     attn_mask=attn_mask,
                     is_causal=is_causal,
                     v0_list=v0_list,
+                    canon_a_state=cache.canon_a_states[eff_i],
+                    canon_c_state=cache.canon_c_states[eff_i],
+                    is_pad=is_pad,
+                    x0=x0,
                 )
                 eff_i += 1
                 if model.cfg.use_value_residual and v0_list is None:
@@ -619,6 +726,13 @@ def forward_step_cached(
             block_hist.append(partial)
             if bi in site_map:
                 partial = _apply_engrams(site_map[bi], partial)
+            if bi == mid_blk:
+                h_mid = partial
+
+    if model.cfg.use_backout and h_mid is not None and hasattr(model, "backout_alphas"):
+        partial = partial - _scale_by_ring_alphas(
+            h_mid, model.backout_alphas, model.cfg.d_ring
+        ).to(partial.dtype)
 
     cache.seq_pos = end_pos
     h_vocab_last = model._project_to_vocab_space(partial[:, -1:, :])

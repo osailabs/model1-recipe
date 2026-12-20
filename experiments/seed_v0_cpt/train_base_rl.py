@@ -1297,6 +1297,7 @@ def run_base_grpo_round(
     rp_decay: float = 0.95,
     probe_every: int = 25,
     rl_scope: str = "core_gates",
+    use_normuon: bool = False,
     seed: int = 42,
 ) -> dict[str, Any]:
     rng = random.Random(seed)
@@ -1363,6 +1364,7 @@ def run_base_grpo_round(
         engram_lr_mult=1.0,
         ortho_mode="polar_express",
         cautious_wd=True,
+        use_normuon=use_normuon,
     )
     base_lrs = [float(pg["lr"]) for pg in opt.param_groups]
 
@@ -1636,6 +1638,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--rp-gamma", type=float, default=2.0)
     p.add_argument("--rp-decay", type=float, default=0.95)
     p.add_argument("--rl-scope", type=str, default="core_gates")
+    p.add_argument("--normuon", action="store_true")
     p.add_argument("--push-hf", action="store_true")
     p.add_argument("--no-pretrain-anchor", action="store_true")
     p.add_argument("--seed", type=int, default=42)
@@ -1743,6 +1746,7 @@ def main() -> None:
         rp_gamma=args.rp_gamma,
         rp_decay=args.rp_decay,
         rl_scope=args.rl_scope,
+        use_normuon=args.normuon,
         seed=args.seed + 101,
     )
     ev1_r3 = evaluate_base_ood(model, tok, ood_suite, n_loops=3)
@@ -1804,6 +1808,7 @@ def main() -> None:
         rp_gamma=args.rp_gamma,
         rp_decay=args.rp_decay,
         rl_scope=args.rl_scope,
+        use_normuon=args.normuon,
         seed=args.seed + 202,
     )
     ev2_r3 = evaluate_base_ood(model, tok, ood_suite, n_loops=3)
@@ -1855,6 +1860,7 @@ def main() -> None:
         rp_gamma=args.rp_gamma,
         rp_decay=args.rp_decay,
         rl_scope=args.rl_scope,
+        use_normuon=args.normuon,
         seed=args.seed + 303,
     )
     sweep_r = {f"R{r}": evaluate_base_ood(model, tok, ood_suite, n_loops=r) for r in (1, 2, 3, 4)}

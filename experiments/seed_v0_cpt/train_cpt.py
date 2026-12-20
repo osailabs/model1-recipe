@@ -130,6 +130,46 @@ def _read_parquet_texts(local_path: str, max_rows: int | None = None) -> list[st
     return texts
 
 
+def partition_domain_shards(
+    train_shards: list[str],
+    *,
+    min_cursors: int = 4,
+    rng: random.Random | None = None,
+) -> list[list[str]]:
+    """Group shards by sub-corpus prefix and split large single-prefix pools across `>= min_cursors`.
+
+    Prevents single-prefix domains (such as 24-shard `OSAILABS/model1-pretrain-code`) from reading
+    hundreds of millions of tokens from one shard sequentially, eliminating mid-run domain oscillation.
+    """
+    from collections import defaultdict
+
+    grouped: dict[str, list[str]] = defaultdict(list)
+    for s in train_shards:
+        parts = s.split("/")
+        # Group strictly by directory prefix (up to 2 levels), never by the leaf parquet filename
+        dir_parts = parts[:-1]
+        prefix = "/".join(dir_parts[:2]) if dir_parts else ""
+        grouped[prefix].append(s)
+
+    groups = [list(sh_list) for _, sh_list in sorted(grouped.items())]
+    target = max(1, int(min_cursors))
+    if len(groups) >= target or len(train_shards) <= 1:
+        return groups
+
+    max_possible = min(target, len(train_shards))
+    while len(groups) < max_possible:
+        big_i = max(range(len(groups)), key=lambda i: len(groups[i]))
+        big = groups[big_i]
+        if len(big) <= 1:
+            break
+        if rng is not None:
+            rng.shuffle(big)
+        n_parts = min(len(big), 1 + (max_possible - len(groups)))
+        splits = [big[k::n_parts] for k in range(n_parts)]
+        groups[big_i : big_i + 1] = [sp for sp in splits if sp]
+    return groups
+
+
 class StreamingHFMixLoader:
     """Background-prefetched, domain-weighted, EOD-packed token sequence streamer."""
 
@@ -145,6 +185,7 @@ class StreamingHFMixLoader:
         prefetch_batches: int = 8,
         pack_docs: bool = False,
         mask_eod_cross_doc: bool = False,
+        min_cursors_per_domain: int = 4,
         cache_dir: str | Path = "/content/osai_cpt/hf_cache",
     ) -> None:
         self.pools = pools
@@ -155,6 +196,7 @@ class StreamingHFMixLoader:
         self.tok_threads = int(tok_threads)
         self.pack_docs = bool(pack_docs)
         self.mask_eod_cross_doc = bool(mask_eod_cross_doc)
+        self.min_cursors_per_domain = max(1, int(min_cursors_per_domain))
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._queue: queue.Queue[tuple[np.ndarray, np.ndarray]] = queue.Queue(
@@ -167,8 +209,6 @@ class StreamingHFMixLoader:
         self._thread.start()
 
     def _worker(self) -> None:
-        from collections import defaultdict
-
         import pyarrow.parquet as pq  # type: ignore[import-not-found]
         from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
 
@@ -233,14 +273,14 @@ class StreamingHFMixLoader:
             domain_ready_seqs: dict[str, list[list[int]]] = {}
 
             for p in self.pools:
-                grouped: dict[str, list[str]] = defaultdict(list)
-                for s in p.train_shards:
-                    parts = s.split("/")
-                    prefix = "/".join(parts[:2]) if len(parts) >= 2 else parts[0]
-                    grouped[prefix].append(s)
+                shard_groups = partition_domain_shards(
+                    p.train_shards,
+                    min_cursors=self.min_cursors_per_domain,
+                    rng=rng,
+                )
                 streams = [
                     _SubCorpusCursor(p.repo_id, sh_list, self.cache_dir)
-                    for _, sh_list in sorted(grouped.items())
+                    for sh_list in shard_groups
                 ]
                 domain_substreams[p.name] = streams
                 domain_sub_idx[p.name] = 0
@@ -490,6 +530,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Enable Cautious Weight Decay (decay only where update * param > 0)",
     )
+    p.add_argument(
+        "--normuon",
+        action="store_true",
+        help="Enable NorMuon neuron-wise adaptive normalization on top of Polar Express / NS-5 Muon",
+    )
+    p.add_argument("--normuon-beta2", type=float, default=0.95, help="NorMuon neuron second-moment EMA beta2")
     p.add_argument("--warmup-steps", type=int, default=300)
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--moe-lb-gamma", type=float, default=1e-2)
@@ -501,6 +547,54 @@ def parse_args() -> argparse.Namespace:
         "--attach-pin4",
         action="store_true",
         help="Attach zero-shock fused Pin(4) chiral reflection bridges to all layer RMSNorms",
+    )
+    p.add_argument(
+        "--attach-attn-gate",
+        action="store_true",
+        help="Attach zero-shock Qwen3 sigmoid attention output gates (`2 * sigmoid(W_g x + b_g)`)",
+    )
+    p.add_argument(
+        "--attn-gate-mode",
+        type=str,
+        choices=["headwise", "elementwise"],
+        default="headwise",
+        help="Qwen3 attention output gate granularity when --attach-attn-gate is enabled",
+    )
+    p.add_argument(
+        "--attach-canon",
+        action="store_true",
+        help="Attach zero-shock Canon-A (pre-attn) & Canon-C (pre-MoE) causal depthwise short-convs",
+    )
+    p.add_argument("--canon-kernel", type=int, default=4, help="Canon causal depthwise conv kernel width (1..4)")
+    p.add_argument(
+        "--attach-x0-res",
+        action="store_true",
+        help="Attach zero-shock per-ring X_0 embedding residual anchors across all layers",
+    )
+    p.add_argument(
+        "--attach-backout",
+        action="store_true",
+        help="Attach zero-shock mid-trunk Backout residual subtraction before final_norm",
+    )
+    p.add_argument(
+        "--attach-mhc",
+        action="store_true",
+        help="Attach zero-shock Sinkhorn-Knopp doubly-stochastic mHC cross-ring residual mixers",
+    )
+    p.add_argument("--mhc-dyn-dim", type=int, default=8, help="Low-rank dynamic logit width for RingMHCMixer")
+    p.add_argument(
+        "--min-shard-cursors",
+        type=int,
+        default=4,
+        help="Minimum concurrent shard cursors per domain in StreamingHFMixLoader",
+    )
+    p.add_argument(
+        "--tier1-multipliers",
+        action="store_true",
+        help=(
+            "Enable the full Tier-1 Compute Multiplier Bundle: NorMuon + Cautious WD + Qwen3 Attn Gate + "
+            "Canon-A/C + X0 + Backout + mHC + Best-Fit Doc Packing + Doc-Mask + MTP-2 + Teleport + Eigen-SWA"
+        ),
     )
     p.add_argument(
         "--unlock-dead-gates",
@@ -618,6 +712,22 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if args.tier1_multipliers:
+        args.normuon = True
+        args.cautious_wd = True
+        args.attach_attn_gate = True
+        args.attach_canon = True
+        args.attach_x0_res = True
+        args.attach_backout = True
+        args.attach_mhc = True
+        args.pack_docs = True
+        args.mask_eod_cross_doc = True
+        args.doc_mask = True
+        args.use_eigen_swa = True
+        if args.mtp_depth <= 0:
+            args.mtp_depth = 2
+        if args.teleport_every <= 0:
+            args.teleport_every = 250
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     rng = random.Random(args.seed)
@@ -706,6 +816,29 @@ def main() -> int:
             f"k_hub={model.cfg.k_hub} (d_hub_eff={model.cfg.d_hub * model.cfg.k_hub})"
         )
 
+    if args.attach_attn_gate and model.cfg.attn_gate_mode == "none":
+        n_ag = model.attach_attn_gate_(mode=args.attn_gate_mode)
+        print(
+            f"Attached zero-shock Qwen3 Gated Attention ({args.attn_gate_mode}) across {n_ag} head groups (0.0 Step-0 drift)"
+        )
+    if args.attach_canon and not model.cfg.use_canon_conv:
+        n_cn = model.attach_canon_conv_(kernel_size=args.canon_kernel)
+        print(
+            f"Attached zero-shock Canon-A/C causal short-convs (K={args.canon_kernel}) to {n_cn} layers (0.0 Step-0 drift)"
+        )
+    if args.attach_x0_res and not model.cfg.use_x0_residual:
+        n_x0 = model.attach_x0_residual_()
+        print(f"Attached zero-shock X_0 embedding residual anchors to {n_x0} layers (0.0 Step-0 drift)")
+    if args.attach_backout and not model.cfg.use_backout:
+        model.attach_backout_()
+        print("Attached zero-shock mid-trunk Backout residual subtraction (0.0 Step-0 drift)")
+    if args.attach_mhc and not model.cfg.use_mhc:
+        n_mhc = model.attach_mhc_(dyn_dim=args.mhc_dyn_dim)
+        print(
+            f"Attached zero-shock Sinkhorn mHC cross-ring mixers (n_rings={model.cfg.n_rings}, "
+            f"dyn_dim={args.mhc_dyn_dim}) to {n_mhc} layers (0.0 Step-0 drift)"
+        )
+
     backbone_params = sum(
         p.numel()
         for n, p in model.named_parameters()
@@ -749,10 +882,21 @@ def main() -> int:
     mtp_head: MultiTokenPredictionHead | None = None
     mtp_opt: torch.optim.Optimizer | None = None
     if args.mtp_depth > 0:
+        loaded_mtp = False
         if (ckpt_dir / "mtp.safetensors").exists():
-            mtp_head = MultiTokenPredictionHead.load_safetensors(ckpt_dir, device=device)
-            print(f"Loaded MTP head: depth={mtp_head.cfg.depth}, params={sum(p.numel() for p in mtp_head.parameters()):,}")
-        else:
+            cand_mtp = MultiTokenPredictionHead.load_safetensors(ckpt_dir, device=device)
+            if cand_mtp.cfg.n_rings == model.cfg.n_rings and cand_mtp.cfg.d_ring == model.cfg.d_ring:
+                mtp_head = cand_mtp
+                loaded_mtp = True
+                print(
+                    f"Loaded MTP head: depth={mtp_head.cfg.depth}, params={sum(p.numel() for p in mtp_head.parameters()):,}"
+                )
+            else:
+                print(
+                    f"Loaded MTP head width ({cand_mtp.cfg.d_model}) != model d_model ({model.d_model}); "
+                    f"re-initializing zero-shock MTP head at d_model={model.d_model}"
+                )
+        if not loaded_mtp:
             mtp_cfg = MTPConfig(
                 depth=args.mtp_depth,
                 n_rings=model.cfg.n_rings,
@@ -837,6 +981,7 @@ def main() -> int:
         tok_threads=args.tok_threads,
         pack_docs=args.pack_docs,
         mask_eod_cross_doc=args.mask_eod_cross_doc,
+        min_cursors_per_domain=args.min_shard_cursors,
         cache_dir=args.work_dir / "hf_cache",
     )
     optimizer = BatchedMuonAdamW(
@@ -848,6 +993,8 @@ def main() -> int:
         engram_lr_mult=args.engram_lr_mult,
         ortho_mode=args.ortho_mode,
         cautious_wd=args.cautious_wd,
+        use_normuon=args.normuon,
+        normuon_beta2=args.normuon_beta2,
     )
 
     run_out_dir = args.work_dir / "runs" / args.run_tag

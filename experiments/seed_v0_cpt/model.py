@@ -22,6 +22,7 @@ import torch.nn.functional as F
 from experiments.seed_v0_cpt.engram import EngramBank, EngramBankSpec
 from experiments.seed_v0_cpt.kernels import (
     block_attn_res,
+    causal_dwconv1d_silu_add,
     chunked_linear_ce,
     fast_sdpa,
     grouped_expert_mm,
@@ -105,6 +106,13 @@ class SeedV0Config:
     use_pin4_norm: bool = False
     n_spin4_heads: int = 0
     spin4_pos_mode: str = "hybrid_rope"
+    attn_gate_mode: str = "none"
+    use_canon_conv: bool = False
+    canon_kernel: int = 4
+    use_x0_residual: bool = False
+    use_backout: bool = False
+    use_mhc: bool = False
+    mhc_dyn_dim: int = 8
     engram_sites: tuple[int, ...] = (0, 1)
     mtp_depth: int = 0
     mtp_weight: float = 0.3
@@ -184,10 +192,16 @@ def replace_param_in_optimizer(
                 break
     if old_p in optimizer.state:
         old_st = optimizer.state.pop(old_p)
-        optimizer.state[new_p] = {
-            k: (pad_fn(v) if isinstance(v, torch.Tensor) and v.shape == old_p.shape else v)
-            for k, v in old_st.items()
-        }
+        new_st: dict[str, Any] = {}
+        for k, v in old_st.items():
+            if isinstance(v, torch.Tensor) and v.shape == old_p.shape:
+                new_st[k] = pad_fn(v)
+            elif k == "normuon_v":
+                # Drop neuron-wise second-moment buffer on resize so NorMuon re-inits cleanly
+                continue
+            else:
+                new_st[k] = v
+        optimizer.state[new_p] = new_st
 
 
 class RingRMSNorm(nn.Module):
@@ -331,8 +345,176 @@ class BlockAttnResQuery(nn.Module):
         return block_attn_res(sources, q_w, g_w, n_w, self.k_norm.eps)
 
 
+class RingCanonConv1d(nn.Module):
+    """Zero-shock ring-isolated Canon causal depthwise short-conv (`x + alpha * SiLU(DWConv1d(x))`).
+
+    Reuses our zero-transpose fused Blackwell Triton `causal_dwconv1d_silu_add` kernel directly.
+    Initialized with `conv_alpha = 0` and small non-zero `dwconv_rings` weights (`std=0.02`) so
+    Step-0 drift is bit-exact `0.000e+00`, Step-1 `conv_alpha` wakes up immediately, and Step-2
+    conv taps receive full gradients.
+    """
+
+    def __init__(self, n_rings: int, d_ring: int, kernel_size: int = 4) -> None:
+        super().__init__()
+        if kernel_size < 1 or kernel_size > 4:
+            raise ValueError(f"RingCanonConv1d requires 1 <= kernel_size <= 4, got {kernel_size}")
+        self.n_rings = int(n_rings)
+        self.d_ring = int(d_ring)
+        self.kernel_size = int(kernel_size)
+        self.dwconv_rings = nn.ModuleList()
+        self.conv_alpha = nn.ParameterList()
+        for _ in range(self.n_rings):
+            conv = nn.Conv1d(
+                self.d_ring, self.d_ring, kernel_size=self.kernel_size, groups=self.d_ring, bias=False
+            )
+            nn.init.normal_(conv.weight, std=0.02)
+            self.dwconv_rings.append(conv)
+            self.conv_alpha.append(nn.Parameter(torch.zeros(1, dtype=torch.float32)))
+        self.register_buffer("_one", torch.ones(1, dtype=torch.float32), persistent=False)
+
+    def grow_rings_(self, delta_c: int, optimizer: torch.optim.Optimizer | None = None) -> None:
+        dev = self.dwconv_rings[0].weight.device
+        dt = self.dwconv_rings[0].weight.dtype
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(delta_c):
+            conv = nn.Conv1d(
+                self.d_ring, self.d_ring, kernel_size=self.kernel_size, groups=self.d_ring, bias=False
+            ).to(device=dev, dtype=dt)
+            nn.init.normal_(conv.weight, std=0.02)
+            ca = nn.Parameter(torch.zeros(1, device=dev, dtype=torch.float32))
+            self.dwconv_rings.append(conv)
+            self.conv_alpha.append(ca)
+            added.extend([(conv.weight, "adamw"), (ca, "gate")])
+        self.n_rings += delta_c
+        register_new_params_in_optimizer(optimizer, added)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        cw = (
+            self.dwconv_rings[0].weight
+            if self.n_rings == 1
+            else torch.cat([m.weight for m in self.dwconv_rings], dim=0)
+        )
+        ca = self.conv_alpha[0] if self.n_rings == 1 else torch.cat(list(self.conv_alpha), dim=0)
+        return causal_dwconv1d_silu_add(x, cw, ca, x, self._one, self.d_ring)
+
+
+class RingMHCMixer(nn.Module):
+    """Zero-shock Sinkhorn-Knopp doubly-stochastic Manifold-Constrained Hyper-Connection (`mHC`).
+
+    Mixes the `n_rings` parallel residual streams via a token-conditioned Birkhoff-polytope matrix:
+      `P = SinkhornKnopp(M_static + alpha_dyn * Q_dyn(h) K_dyn(h)^T / sqrt(d_mhc))`
+      `g = tanh(mhc_alpha)` if `mhc_alpha >= 0` else `0.15 * tanh(mhc_alpha)`
+      `H = I_C + g * (P - I_C)`
+
+    Properties:
+      - `mhc_alpha = 0` -> `H = I_C` -> exact `0.000e+00` Step-0 drift.
+      - `P != I_C` at init (`C >= 2`) -> strictly non-zero Step-1 gradient wakeup.
+      - For all `mhc_alpha >= 0`, `H` lies strictly in the Birkhoff polytope `B_C`
+        (`H >= 0`, row sums = 1, col sums = 1, `||H||_2 <= 1`), ensuring compositional stability
+        across arbitrary loop depths `R`.
+      - When `n_rings == 1`, acts as an exact identity no-op while staying growable via `grow_rings_`.
+    """
+
+    def __init__(
+        self,
+        n_rings: int,
+        d_ring: int,
+        *,
+        dyn_dim: int = 8,
+        sinkhorn_iters: int = 8,
+    ) -> None:
+        super().__init__()
+        self.n_rings = int(n_rings)
+        self.d_ring = int(d_ring)
+        self.dyn_dim = int(dyn_dim)
+        self.sinkhorn_iters = int(sinkhorn_iters)
+        self.m_logits = nn.Parameter(torch.zeros((self.n_rings, self.n_rings), dtype=torch.float32))
+        self.mhc_alpha = nn.Parameter(torch.zeros(1, dtype=torch.float32))
+        self.mhc_dyn_alpha = nn.Parameter(torch.full((1,), 0.5, dtype=torch.float32))
+        self.q_dyn_rings = nn.ModuleList()
+        self.k_dyn_rings = nn.ModuleList()
+        for _ in range(self.n_rings):
+            ql = nn.Linear(self.d_ring, self.dyn_dim, bias=False)
+            kl = nn.Linear(self.d_ring, self.dyn_dim, bias=False)
+            nn.init.normal_(ql.weight, std=0.02)
+            nn.init.normal_(kl.weight, std=0.02)
+            self.q_dyn_rings.append(ql)
+            self.k_dyn_rings.append(kl)
+        self.register_buffer("_eye", torch.eye(self.n_rings, dtype=torch.float32), persistent=False)
+
+    def grow_rings_(self, delta_c: int, optimizer: torch.optim.Optimizer | None = None) -> None:
+        old_c = self.n_rings
+        new_c = old_c + delta_c
+        dev = self.m_logits.device
+        w_dt = self.q_dyn_rings[0].weight.dtype
+
+        old_m = self.m_logits
+        new_m_data = torch.full((new_c, new_c), -12.0, device=dev, dtype=torch.float32)
+        new_m_data[:old_c, :old_c] = old_m.data
+        for c in range(old_c, new_c):
+            new_m_data[c, c] = 0.0
+        new_m = nn.Parameter(new_m_data)
+        self.m_logits = new_m
+
+        def _pad_m(v: torch.Tensor) -> torch.Tensor:
+            out = torch.zeros((new_c, new_c), device=v.device, dtype=v.dtype)
+            out[:old_c, :old_c] = v
+            return out
+
+        replace_param_in_optimizer(optimizer, old_m, new_m, _pad_m)
+
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(delta_c):
+            ql = nn.Linear(self.d_ring, self.dyn_dim, bias=False).to(device=dev, dtype=w_dt)
+            kl = nn.Linear(self.d_ring, self.dyn_dim, bias=False).to(device=dev, dtype=w_dt)
+            nn.init.zeros_(ql.weight)
+            nn.init.zeros_(kl.weight)
+            self.q_dyn_rings.append(ql)
+            self.k_dyn_rings.append(kl)
+            added.extend([(ql.weight, "adamw"), (kl.weight, "adamw")])
+        self.n_rings = new_c
+        self._eye = torch.eye(new_c, device=dev, dtype=torch.float32)
+        register_new_params_in_optimizer(optimizer, added)
+
+    def compute_mixing_matrix(self, h: torch.Tensor) -> torch.Tensor:
+        """Compute token-wise `[B, T, C, C]` Birkhoff-polytope cross-ring mixing matrix `H`."""
+        b_size, t_len, _ = h.shape
+        if self.n_rings <= 1:
+            return torch.ones((b_size, t_len, 1, 1), device=h.device, dtype=torch.float32)
+        h_r = h.view(b_size, t_len, self.n_rings, self.d_ring)
+        q_dyn = torch.stack(
+            [self.q_dyn_rings[c](h_r[:, :, c, :]) for c in range(self.n_rings)], dim=2
+        ).float()
+        k_dyn = torch.stack(
+            [self.k_dyn_rings[c](h_r[:, :, c, :]) for c in range(self.n_rings)], dim=2
+        ).float()
+        # Soft-bounded RMS normalization keeps dynamic logits O(1) without amplifying zero-init rings
+        q_dyn = q_dyn * torch.rsqrt(q_dyn.square().mean(dim=-1, keepdim=True) + 1.0)
+        k_dyn = k_dyn * torch.rsqrt(k_dyn.square().mean(dim=-1, keepdim=True) + 1.0)
+        m_dyn = torch.matmul(q_dyn, k_dyn.transpose(-1, -2)) * (1.0 / math.sqrt(float(self.dyn_dim)))
+        m_tot = self.m_logits.float().view(1, 1, self.n_rings, self.n_rings) + m_dyn * self.mhc_dyn_alpha.float()
+
+        log_p = m_tot
+        for _ in range(self.sinkhorn_iters):
+            log_p = log_p - torch.logsumexp(log_p, dim=-1, keepdim=True)
+            log_p = log_p - torch.logsumexp(log_p, dim=-2, keepdim=True)
+        p_mat = torch.exp(log_p)
+        a = self.mhc_alpha.float()
+        g = torch.where(a >= 0.0, torch.tanh(a), 0.15 * torch.tanh(a))
+        eye = self._eye.to(device=h.device, dtype=torch.float32)
+        return eye + g * (p_mat - eye)
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        if self.n_rings <= 1:
+            return h
+        b_size, t_len, _ = h.shape
+        h_mat = self.compute_mixing_matrix(h)
+        h_r = h.view(b_size, t_len, self.n_rings, self.d_ring)
+        return torch.matmul(h_mat.to(h.dtype), h_r).reshape(b_size, t_len, -1)
+
+
 class _RingGQAGroup(nn.Module):
-    """Single ring-growable GQA head group with optional hybrid non-abelian `Spin(4)` rotor heads."""
+    """Single ring-growable GQA head group with optional `Spin(4)` rotors & Qwen3 output gate."""
 
     def __init__(
         self,
@@ -347,6 +529,7 @@ class _RingGQAGroup(nn.Module):
         n_spin4_heads: int = 0,
         spin4_pos_mode: str = "hybrid_rope",
         spin4_init_alpha: float = 0.0,
+        attn_gate_mode: str = "none",
     ) -> None:
         super().__init__()
         self.n_rings = n_rings
@@ -363,6 +546,7 @@ class _RingGQAGroup(nn.Module):
         self.n_spin4_kv = 0
         self.spin4_m_h = 0
         self.spin4_pos_mode = str(spin4_pos_mode)
+        self.attn_gate_mode = "none"
 
         res_std = 0.02 / math.sqrt(2.0 * max(1, n_layers))
         self.wqkv_rings = nn.ModuleList()
@@ -398,6 +582,66 @@ class _RingGQAGroup(nn.Module):
                 pos_mode=spin4_pos_mode,
                 init_alpha=spin4_init_alpha,
             )
+        if attn_gate_mode != "none":
+            self.attach_attn_gate_(mode=attn_gate_mode)
+
+    @property
+    def attn_gate_dim(self) -> int:
+        if self.attn_gate_mode == "headwise":
+            return self.n_heads
+        if self.attn_gate_mode == "elementwise":
+            return self.d_attn
+        return 0
+
+    def attach_attn_gate_(
+        self,
+        mode: str = "headwise",
+        *,
+        optimizer: torch.optim.Optimizer | None = None,
+    ) -> bool:
+        """Attach zero-shock Qwen3 sigmoid attention output gate (`2 * sigmoid(W_g x + b_g)`).
+
+        Initialized with `W_g = 0, b_g = 0` so `2 * sigmoid(0) = 1.0` gives exact `0.000e+00`
+        Step-0 drift on pretrained checkpoints with maximum slope `0.5` for immediate Step-1 wakeup.
+        """
+        if mode == "none":
+            return False
+        if mode not in ("headwise", "elementwise"):
+            raise ValueError(f"Unsupported attn_gate_mode={mode!r}; expected 'headwise' or 'elementwise'")
+        if self.attn_gate_mode != "none":
+            return False
+        self.attn_gate_mode = str(mode)
+        g_dim = self.attn_gate_dim
+        dev = self.wqkv_rings[0].weight.device
+        dt = self.wqkv_rings[0].weight.dtype
+        self.w_gate_rings = nn.ModuleList()
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(self.n_rings):
+            wg = nn.Linear(self.d_ring, g_dim, bias=False).to(device=dev, dtype=dt)
+            nn.init.zeros_(wg.weight)
+            self.w_gate_rings.append(wg)
+            added.append((wg.weight, "muon"))
+        self.b_gate = nn.Parameter(torch.zeros((g_dim,), device=dev, dtype=torch.float32))
+        added.append((self.b_gate, "nodecay"))
+        register_new_params_in_optimizer(optimizer, added)
+        return True
+
+    def _apply_attn_gate(self, y_h: torch.Tensor, x_sc: torch.Tensor) -> torch.Tensor:
+        """Apply Qwen3 `2 * sigmoid(W_g x_sc + b_g)` gate to `[B, n_heads, T, d_head]`."""
+        if self.attn_gate_mode == "none":
+            return y_h
+        b_size, _, t_len, _ = y_h.shape
+        if self.n_rings == 1:
+            w_g = self.w_gate_rings[0].weight
+        else:
+            w_g = torch.cat([r.weight for r in self.w_gate_rings], dim=1)
+        z = F.linear(x_sc, w_g) + self.b_gate.to(x_sc.dtype)
+        gate = (2.0 * torch.sigmoid(z.float())).to(y_h.dtype)
+        if self.attn_gate_mode == "headwise":
+            gate = gate.view(b_size, t_len, self.n_heads, 1).permute(0, 2, 1, 3)
+        else:
+            gate = gate.view(b_size, t_len, self.n_heads, self.d_head).permute(0, 2, 1, 3)
+        return y_h * gate
 
     def attach_spin4_(
         self,
@@ -604,6 +848,11 @@ class _RingGQAGroup(nn.Module):
                 nn.init.normal_(w_rot.weight, std=0.02)
                 self.w_rot_rings.append(w_rot)
                 added.append((w_rot.weight, "muon"))
+            if self.attn_gate_mode != "none":
+                wg = nn.Linear(self.d_ring, self.attn_gate_dim, bias=False).to(device=dev, dtype=dt)
+                nn.init.zeros_(wg.weight)
+                self.w_gate_rings.append(wg)
+                added.append((wg.weight, "muon"))
         self.n_rings += delta_c
         register_new_params_in_optimizer(optimizer, added)
 
@@ -667,6 +916,8 @@ class _RingGQAGroup(nn.Module):
             y_h = fast_sdpa(q, k, v, is_causal=True, block_mask=block_mask)
             y_h = self._unwind_spin4_out(y_h, q_dyn_l, q_dyn_r)
 
+        if self.attn_gate_mode != "none":
+            y_h = self._apply_attn_gate(y_h, x_sc)
         y = y_h.transpose(1, 2).reshape(b_size, t_len, self.d_attn)
         if self.n_rings == 1:
             out = F.linear(y, self.wo_rings[0].weight)
@@ -677,7 +928,7 @@ class _RingGQAGroup(nn.Module):
 
 
 class RingGQA(nn.Module):
-    """Ring- and Head-Group-growable GQA with optional hybrid `Spin(4)` rotor heads."""
+    """Ring- and Head-Group-growable GQA with fused multi-group batching, `Spin(4)` & Qwen3 gate."""
 
     def __init__(
         self,
@@ -693,6 +944,7 @@ class RingGQA(nn.Module):
         n_spin4_heads: int = 0,
         spin4_pos_mode: str = "hybrid_rope",
         spin4_init_alpha: float = 0.0,
+        attn_gate_mode: str = "none",
     ) -> None:
         super().__init__()
         self.n_rings = n_rings
@@ -704,6 +956,7 @@ class RingGQA(nn.Module):
         self.use_value_residual = use_value_residual
         self.n_spin4_heads = int(n_spin4_heads)
         self.spin4_pos_mode = str(spin4_pos_mode)
+        self.attn_gate_mode = str(attn_gate_mode)
 
         self.head_groups = nn.ModuleList(
             [
@@ -719,6 +972,7 @@ class RingGQA(nn.Module):
                     n_spin4_heads=n_spin4_heads,
                     spin4_pos_mode=spin4_pos_mode,
                     spin4_init_alpha=spin4_init_alpha,
+                    attn_gate_mode=attn_gate_mode,
                 )
                 for _ in range(n_head_groups)
             ]
@@ -730,6 +984,21 @@ class RingGQA(nn.Module):
     @property
     def n_head_groups(self) -> int:
         return len(self.head_groups)
+
+    def attach_attn_gate_(
+        self,
+        mode: str = "headwise",
+        *,
+        optimizer: torch.optim.Optimizer | None = None,
+    ) -> int:
+        n_attached = 0
+        for grp in self.head_groups:
+            assert isinstance(grp, _RingGQAGroup)
+            if grp.attach_attn_gate_(mode=mode, optimizer=optimizer):
+                n_attached += 1
+        if mode != "none":
+            self.attn_gate_mode = str(mode)
+        return n_attached
 
     def attach_spin4_(
         self,
@@ -775,6 +1044,7 @@ class RingGQA(nn.Module):
                 n_spin4_heads=self.n_spin4_heads,
                 spin4_pos_mode=self.spin4_pos_mode,
                 spin4_init_alpha=0.0,
+                attn_gate_mode=self.attn_gate_mode,
             ).to(device=dev, dtype=dt)
             with torch.no_grad():
                 for a in grp.alpha_in:
@@ -783,7 +1053,7 @@ class RingGQA(nn.Module):
             self.head_groups.append(grp)
             self.group_alphas.append(ga)
             for nm, p in grp.named_parameters():
-                if "v_res_logit" in nm:
+                if "v_res_logit" in nm or "b_gate" in nm:
                     added.append((p, "nodecay"))
                 elif "alpha_in" in nm or "alpha_rot" in nm:
                     added.append((p, "gate"))
@@ -791,6 +1061,230 @@ class RingGQA(nn.Module):
                     added.append((p, "muon"))
             added.append((ga, "gate"))
         register_new_params_in_optimizer(optimizer, added)
+
+    def _forward_sequential_groups(
+        self,
+        x: torch.Tensor,
+        v0_list: list[torch.Tensor] | None = None,
+        block_mask: Any = None,
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        total: torch.Tensor | None = None
+        v_raws: list[torch.Tensor] = []
+        for gi, (grp, ga) in enumerate(zip(self.head_groups, self.group_alphas, strict=False)):
+            v0 = None if (v0_list is None or gi >= len(v0_list)) else v0_list[gi]
+            yg, vr = grp(x, v0=v0, block_mask=block_mask)
+            v_raws.append(vr)
+            yg = yg * ga.to(yg.dtype)
+            total = yg if total is None else (total + yg)
+        assert total is not None
+        return total, v_raws
+
+    def _forward_fused_groups(
+        self,
+        x: torch.Tensor,
+        v0_list: list[torch.Tensor] | None = None,
+        block_mask: Any = None,
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """Single-GEMM / single-SDPA fused path across all `G = n_head_groups` groups."""
+        b_size, t_len, _ = x.shape
+        g_cnt = len(self.head_groups)
+        grp0 = self.head_groups[0]
+        assert isinstance(grp0, _RingGQAGroup)
+        n_heads = grp0.n_heads
+        n_kv = grp0.n_kv_heads
+        d_head = grp0.d_head
+        d_attn = grp0.d_attn
+        d_kv = grp0.d_kv
+        qkv_dim = d_attn + 2 * d_kv
+
+        # 1. Single fused QKV GEMM with per-group ring alphas folded into weights (zero [B,T,D] copies!)
+        w_qkv_list: list[torch.Tensor] = []
+        for grp in self.head_groups:
+            assert isinstance(grp, _RingGQAGroup)
+            if self.n_rings == 1:
+                w_g = grp.wqkv_rings[0].weight * grp.alpha_in[0].to(grp.wqkv_rings[0].weight.dtype)
+            else:
+                w_g = torch.cat(
+                    [
+                        r.weight * a.to(r.weight.dtype)
+                        for r, a in zip(grp.wqkv_rings, grp.alpha_in, strict=True)
+                    ],
+                    dim=1,
+                )
+            w_qkv_list.append(w_g)
+        qkv_all = F.linear(x, torch.cat(w_qkv_list, dim=0)).view(b_size, t_len, g_cnt, qkv_dim)
+        q_raw, k_raw, v_raw_flat = qkv_all.split((d_attn, d_kv, d_kv), dim=-1)
+
+        q_g = q_raw.view(b_size, t_len, g_cnt, n_heads, d_head).permute(0, 2, 3, 1, 4)
+        k_g = k_raw.view(b_size, t_len, g_cnt, n_kv, d_head).permute(0, 2, 3, 1, 4)
+        v_g = v_raw_flat.view(b_size, t_len, g_cnt, n_kv, d_head).permute(0, 2, 3, 1, 4)
+        v_raws = [v_g[:, gi] for gi in range(g_cnt)]
+
+        # 2. Vectorized Value Residual across all groups
+        if (
+            self.use_value_residual
+            and v0_list is not None
+            and len(v0_list) == g_cnt
+            and grp0.v_res_logit is not None
+        ):
+            v0_stack = torch.stack(v0_list, dim=1).to(v_g.dtype)
+            lam = torch.sigmoid(
+                torch.stack(
+                    [grp.v_res_logit for grp in self.head_groups if grp.v_res_logit is not None],
+                    dim=1,
+                )
+            ).to(v_g.dtype)
+            v_g = (1.0 - lam) * v_g + lam * v0_stack
+
+        # 3. Single-launch RoPE + vectorized Spin(4) rotors + single-launch Flash/Flex SDPA
+        if grp0.n_spin4_heads == 0:
+            q_flat = q_g.reshape(b_size, g_cnt * n_heads, t_len, d_head)
+            k_flat = k_g.reshape(b_size, g_cnt * n_kv, t_len, d_head)
+            v_flat = v_g.reshape(b_size, g_cnt * n_kv, t_len, d_head)
+            cos, sin = grp0._get_rope_cos_sin(t_len, x.device)
+            q_flat, k_flat = rope_qk_interleaved(q_flat, k_flat, cos, sin)
+            y_flat = fast_sdpa(q_flat, k_flat, v_flat, is_causal=True, block_mask=block_mask)
+            y_g = y_flat.view(b_size, g_cnt, n_heads, t_len, d_head)
+        else:
+            n_sp = grp0.n_spin4_heads
+            n_sp_kv = grp0.n_spin4_kv
+            m_h = grp0.spin4_m_h
+            rep = n_heads // n_kv
+            h_rope = n_heads - n_sp
+            kv_rope = n_kv - n_sp_kv
+
+            if grp0.spin4_pos_mode == "hybrid_rope":
+                cos, sin = grp0._get_rope_cos_sin(t_len, x.device)
+                qf, kf = rope_qk_interleaved(
+                    q_g.reshape(b_size, g_cnt * n_heads, t_len, d_head),
+                    k_g.reshape(b_size, g_cnt * n_kv, t_len, d_head),
+                    cos,
+                    sin,
+                )
+                q_g = qf.view(b_size, g_cnt, n_heads, t_len, d_head)
+                k_g = kf.view(b_size, g_cnt, n_kv, t_len, d_head)
+            elif h_rope > 0:
+                cos, sin = grp0._get_rope_cos_sin(t_len, x.device)
+                qr, kr = rope_qk_interleaved(
+                    q_g[:, :, :h_rope].reshape(b_size, g_cnt * h_rope, t_len, d_head),
+                    k_g[:, :, :kv_rope].reshape(b_size, g_cnt * kv_rope, t_len, d_head),
+                    cos,
+                    sin,
+                )
+                q_g = torch.cat((qr.view(b_size, g_cnt, h_rope, t_len, d_head), q_g[:, :, h_rope:]), dim=2)
+                k_g = torch.cat((kr.view(b_size, g_cnt, kv_rope, t_len, d_head), k_g[:, :, kv_rope:]), dim=2)
+
+            # Single fused Spin(4) rotor projection across all G groups
+            w_rot_list: list[torch.Tensor] = []
+            for grp in self.head_groups:
+                assert isinstance(grp, _RingGQAGroup)
+                if self.n_rings == 1:
+                    wr = grp.w_rot_rings[0].weight * grp.alpha_in[0].to(grp.w_rot_rings[0].weight.dtype)
+                else:
+                    wr = torch.cat(
+                        [
+                            r.weight * a.to(r.weight.dtype)
+                            for r, a in zip(grp.w_rot_rings, grp.alpha_in, strict=True)
+                        ],
+                        dim=1,
+                    )
+                w_rot_list.append(wr)
+            rot_raw = F.linear(x, torch.cat(w_rot_list, dim=0)).float()
+            a_rots = torch.cat([grp.alpha_rot.float() for grp in self.head_groups], dim=0)
+            b_all = (
+                rot_raw.view(b_size, t_len, g_cnt, n_sp_kv, m_h, 2, 3)
+                * a_rots.view(1, 1, g_cnt, 1, 1, 1, 1)
+            ).permute(0, 2, 3, 1, 4, 5, 6)  # [B, G, n_sp_kv, T, m_h, 2, 3]
+            q_dyn_l = _su2_exp(b_all[..., 0, :])
+            q_dyn_r = _su2_exp(b_all[..., 1, :])
+            q_dyn_lq = q_dyn_l.repeat_interleave(rep, dim=2) if rep != 1 else q_dyn_l
+            q_dyn_rq = q_dyn_r.repeat_interleave(rep, dim=2) if rep != 1 else q_dyn_r
+
+            dt = q_g.dtype
+            q_sp = q_g[:, :, h_rope:].float().view(b_size, g_cnt, n_sp, t_len, m_h, 2, 4)
+            k_sp = k_g[:, :, kv_rope:].float().view(b_size, g_cnt, n_sp_kv, t_len, m_h, 2, 4)
+            v_sp = v_g[:, :, kv_rope:].float().view(b_size, g_cnt, n_sp_kv, t_len, m_h, 2, 4)
+
+            q_l = _quat_mul(q_dyn_lq, q_sp[..., 0, :])
+            q_r = _quat_mul(q_dyn_rq, q_sp[..., 1, :])
+            k_l = _quat_mul(q_dyn_l, k_sp[..., 0, :])
+            k_r = _quat_mul(q_dyn_r, k_sp[..., 1, :])
+            if grp0.spin4_pos_mode == "spin4_subgroup":
+                p_l, p_r = grp0._spin4_pos_quats(torch.arange(t_len, device=x.device, dtype=torch.long))
+                p_l = p_l.view(1, 1, 1, t_len, m_h, 4)
+                p_r = p_r.view(1, 1, 1, t_len, m_h, 4)
+                q_l = _quat_mul(q_l, p_l)
+                q_r = _quat_mul(q_r, p_r)
+                k_l = _quat_mul(k_l, p_l)
+                k_r = _quat_mul(k_r, p_r)
+            v_l = _quat_mul(q_dyn_l, v_sp[..., 0, :])
+            v_r = _quat_mul(q_dyn_r, v_sp[..., 1, :])
+
+            q_sp_out = torch.stack((q_l, q_r), dim=-2).reshape(b_size, g_cnt, n_sp, t_len, d_head).to(dt)
+            k_sp_out = torch.stack((k_l, k_r), dim=-2).reshape(b_size, g_cnt, n_sp_kv, t_len, d_head).to(dt)
+            v_sp_out = torch.stack((v_l, v_r), dim=-2).reshape(b_size, g_cnt, n_sp_kv, t_len, d_head).to(dt)
+
+            if h_rope == 0:
+                q_sdpa, k_sdpa, v_sdpa = q_sp_out, k_sp_out, v_sp_out
+            else:
+                q_sdpa = torch.cat((q_g[:, :, :h_rope], q_sp_out), dim=2)
+                k_sdpa = torch.cat((k_g[:, :, :kv_rope], k_sp_out), dim=2)
+                v_sdpa = torch.cat((v_g[:, :, :kv_rope], v_sp_out), dim=2)
+
+            y_flat = fast_sdpa(
+                q_sdpa.reshape(b_size, g_cnt * n_heads, t_len, d_head),
+                k_sdpa.reshape(b_size, g_cnt * n_kv, t_len, d_head),
+                v_sdpa.reshape(b_size, g_cnt * n_kv, t_len, d_head),
+                is_causal=True,
+                block_mask=block_mask,
+            )
+            y_g = y_flat.view(b_size, g_cnt, n_heads, t_len, d_head)
+            y_sp = y_g[:, :, h_rope:].float().view(b_size, g_cnt, n_sp, t_len, m_h, 2, 4)
+            y_ul = _quat_mul(_quat_conj(q_dyn_lq), y_sp[..., 0, :])
+            y_ur = _quat_mul(_quat_conj(q_dyn_rq), y_sp[..., 1, :])
+            y_sp_out = torch.stack((y_ul, y_ur), dim=-2).reshape(b_size, g_cnt, n_sp, t_len, d_head).to(dt)
+            y_g = y_sp_out if h_rope == 0 else torch.cat((y_g[:, :, :h_rope], y_sp_out), dim=2)
+
+        # 4. Single fused Qwen3 attention gate projection across all G groups
+        if grp0.attn_gate_mode != "none":
+            w_gate_list: list[torch.Tensor] = []
+            b_gate_list: list[torch.Tensor] = []
+            for grp in self.head_groups:
+                assert isinstance(grp, _RingGQAGroup)
+                if self.n_rings == 1:
+                    wg = grp.w_gate_rings[0].weight * grp.alpha_in[0].to(grp.w_gate_rings[0].weight.dtype)
+                else:
+                    wg = torch.cat(
+                        [
+                            r.weight * a.to(r.weight.dtype)
+                            for r, a in zip(grp.w_gate_rings, grp.alpha_in, strict=True)
+                        ],
+                        dim=1,
+                    )
+                w_gate_list.append(wg)
+                b_gate_list.append(grp.b_gate)
+            z = F.linear(x, torch.cat(w_gate_list, dim=0)) + torch.cat(b_gate_list, dim=0).to(x.dtype)
+            gate = (2.0 * torch.sigmoid(z.float())).to(y_g.dtype)
+            if grp0.attn_gate_mode == "headwise":
+                gate = gate.view(b_size, t_len, g_cnt, n_heads, 1).permute(0, 2, 3, 1, 4)
+            else:
+                gate = gate.view(b_size, t_len, g_cnt, n_heads, d_head).permute(0, 2, 3, 1, 4)
+            y_g = y_g * gate
+
+        # 5. Single fused W_o GEMM with group_alphas folded into y_sc
+        y_bt = y_g.permute(0, 3, 1, 2, 4).reshape(b_size, t_len, g_cnt, d_attn)
+        ga = torch.cat(list(self.group_alphas), dim=0).to(y_bt.dtype)
+        y_sc = (y_bt * ga.view(1, 1, g_cnt, 1)).reshape(b_size, t_len, g_cnt * d_attn)
+        w_o_all = torch.cat(
+            [
+                grp.wo_rings[0].weight
+                if self.n_rings == 1
+                else torch.cat([r.weight for r in grp.wo_rings], dim=0)
+                for grp in self.head_groups
+            ],
+            dim=1,
+        )
+        return F.linear(y_sc, w_o_all), v_raws
 
     def forward(
         self,
@@ -802,16 +1296,7 @@ class RingGQA(nn.Module):
             v0 = None if (v0_list is None or len(v0_list) == 0) else v0_list[0]
             out, v_raw = self.head_groups[0](x, v0=v0, block_mask=block_mask)
             return out * self.group_alphas[0].to(out.dtype), [v_raw]
-        total: torch.Tensor | None = None
-        v_raws: list[torch.Tensor] = []
-        for gi, (grp, ga) in enumerate(zip(self.head_groups, self.group_alphas, strict=False)):
-            v0 = None if (v0_list is None or gi >= len(v0_list)) else v0_list[gi]
-            yg, vr = grp(x, v0=v0, block_mask=block_mask)
-            v_raws.append(vr)
-            yg = yg * ga.to(yg.dtype)
-            total = yg if total is None else (total + yg)
-        assert total is not None
-        return total, v_raws
+        return self._forward_fused_groups(x, v0_list=v0_list, block_mask=block_mask)
 
 
 class SharedQuatHub(nn.Module):
@@ -898,17 +1383,7 @@ class SharedQuatHub(nn.Module):
         self.k_hub += delta_k
         register_new_params_in_optimizer(optimizer, added)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        b_size, t_len, _ = x.shape
-        if self.n_rings == 1:
-            x_sc = x * self.in_alphas[0].to(x.dtype)
-        else:
-            alphas = torch.cat(list(self.in_alphas), dim=0).to(x.dtype)
-            x_sc = (
-                x.view(b_size, t_len, self.n_rings, self.d_ring)
-                * alphas.view(1, 1, self.n_rings, 1)
-            ).reshape(b_size, t_len, -1)
-
+    def _forward_sequential_chunks(self, x_sc: torch.Tensor) -> torch.Tensor:
         out: torch.Tensor | None = None
         for k in range(self.k_hub):
             w_uv = (
@@ -926,6 +1401,58 @@ class SharedQuatHub(nn.Module):
             out = yk if out is None else (out + yk)
         assert out is not None
         return out
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b_size, t_len, _ = x.shape
+        if self.n_rings == 1:
+            x_sc = x * self.in_alphas[0].to(x.dtype)
+        else:
+            alphas = torch.cat(list(self.in_alphas), dim=0).to(x.dtype)
+            x_sc = (
+                x.view(b_size, t_len, self.n_rings, self.d_ring)
+                * alphas.view(1, 1, self.n_rings, 1)
+            ).reshape(b_size, t_len, -1)
+
+        if self.k_hub == 1:
+            w_uv = (
+                self.w_uv_chunks[0][0].weight
+                if self.n_rings == 1
+                else torch.cat([m.weight for m in self.w_uv_chunks[0]], dim=1)
+            )
+            w_o = (
+                self.w_o_chunks[0][0].weight
+                if self.n_rings == 1
+                else torch.cat([m.weight for m in self.w_o_chunks[0]], dim=0)
+            )
+            h = _act_packed(F.linear(x_sc, w_uv), self.mlp_mode)
+            return F.linear(h, w_o) * self.chunk_alphas[0].to(h.dtype)
+
+        # Fused multi-hub path: 1 packed [2*k_hub*d_hub, d_model] w_uv GEMM,
+        # 1 _act_packed launch, and 1 [d_model, k_hub*d_hub] w_o GEMM!
+        d_h = self.d_hub
+        if self.n_rings == 1:
+            w_u_all = torch.cat([self.w_uv_chunks[k][0].weight[:d_h] for k in range(self.k_hub)], dim=0)
+            w_v_all = torch.cat([self.w_uv_chunks[k][0].weight[d_h:] for k in range(self.k_hub)], dim=0)
+            w_o_all = torch.cat([self.w_o_chunks[k][0].weight for k in range(self.k_hub)], dim=1)
+        else:
+            w_u_all = torch.cat(
+                [torch.cat([m.weight[:d_h] for m in self.w_uv_chunks[k]], dim=1) for k in range(self.k_hub)],
+                dim=0,
+            )
+            w_v_all = torch.cat(
+                [torch.cat([m.weight[d_h:] for m in self.w_uv_chunks[k]], dim=1) for k in range(self.k_hub)],
+                dim=0,
+            )
+            w_o_all = torch.cat(
+                [torch.cat([m.weight for m in self.w_o_chunks[k]], dim=0) for k in range(self.k_hub)],
+                dim=1,
+            )
+        h_all = _act_packed(F.linear(x_sc, torch.cat((w_u_all, w_v_all), dim=0)), self.mlp_mode)
+        ca = torch.cat(list(self.chunk_alphas), dim=0).to(h_all.dtype)
+        h_sc = (h_all.view(b_size, t_len, self.k_hub, d_h) * ca.view(1, 1, self.k_hub, 1)).reshape(
+            b_size, t_len, -1
+        )
+        return F.linear(h_sc, w_o_all)
 
 
 class ExpertLeaf(nn.Module):
@@ -1189,12 +1716,24 @@ class SparseQuatMoE(nn.Module):
         return (out + routed).view(b_size, t_len, d_model)
 
 
+def _scale_by_ring_alphas(x: torch.Tensor, alphas: nn.ParameterList, d_ring: int) -> torch.Tensor:
+    """Multiply `[B, T, C * d_ring]` per ring by scalar `ParameterList` `alphas` of length `C`."""
+    n_r = len(alphas)
+    if n_r == 1:
+        return x * alphas[0].to(x.dtype)
+    b_size, t_len, _ = x.shape
+    a = torch.cat(list(alphas), dim=0).to(x.dtype)
+    return (x.view(b_size, t_len, n_r, d_ring) * a.view(1, 1, n_r, 1)).reshape(b_size, t_len, -1)
+
+
 class SeedV0Layer(nn.Module):
-    """Single Seed-v0 decoder layer: BlockAttnRes + RingRMSNorm + RingGQA + SparseQuatMoE."""
+    """Single Seed-v0 decoder layer: BlockAttnRes + RingRMSNorm + Canon + RingGQA + MoE + mHC."""
 
     def __init__(self, cfg: SeedV0Config, use_moe: bool = True, zero_init_gates: bool = False) -> None:
         super().__init__()
         self.use_moe = use_moe
+        self.n_rings = cfg.n_rings
+        self.d_ring = cfg.d_ring
         self.attn_res_q = BlockAttnResQuery(cfg.n_rings, cfg.d_ring)
         self.ln1 = RingRMSNorm(cfg.n_rings, cfg.d_ring, use_pin4=cfg.use_pin4_norm)
         self.attn = RingGQA(
@@ -1209,6 +1748,7 @@ class SeedV0Layer(nn.Module):
             zero_init_vres=zero_init_gates,
             n_spin4_heads=cfg.n_spin4_heads,
             spin4_pos_mode=cfg.spin4_pos_mode,
+            attn_gate_mode=cfg.attn_gate_mode,
         )
         self.alpha_attn = nn.Parameter(torch.zeros(1) if zero_init_gates else torch.ones(1))
 
@@ -1234,6 +1774,91 @@ class SeedV0Layer(nn.Module):
         self.pre_add_rings = nn.ParameterList()
         self.pre_add_alphas = nn.ParameterList()
 
+        self.canon_a: RingCanonConv1d | None = None
+        self.canon_c: RingCanonConv1d | None = None
+        if cfg.use_canon_conv:
+            self.attach_canon_conv_(kernel_size=cfg.canon_kernel)
+
+        self.use_x0_residual = False
+        if cfg.use_x0_residual:
+            self.attach_x0_residual_()
+
+        self.mhc: RingMHCMixer | None = None
+        if cfg.use_mhc:
+            self.attach_mhc_(dyn_dim=cfg.mhc_dyn_dim)
+
+    def attach_canon_conv_(
+        self,
+        kernel_size: int = 4,
+        *,
+        optimizer: torch.optim.Optimizer | None = None,
+    ) -> bool:
+        """Attach zero-shock Canon-A (pre-attn) & Canon-C (pre-MoE) causal depthwise short-convs."""
+        if self.canon_a is not None:
+            return False
+        dev = self.alpha_attn.device
+        dt = self.attn.head_groups[0].wqkv_rings[0].weight.dtype
+        self.canon_a = RingCanonConv1d(self.n_rings, self.d_ring, kernel_size=kernel_size).to(
+            device=dev, dtype=dt
+        )
+        self.canon_c = RingCanonConv1d(self.n_rings, self.d_ring, kernel_size=kernel_size).to(
+            device=dev, dtype=dt
+        )
+        # Keep conv_alpha & _one in FP32 for exact accumulation
+        for ca_mod in (self.canon_a, self.canon_c):
+            for c_i in range(len(ca_mod.conv_alpha)):
+                ca_mod.conv_alpha[c_i].data = ca_mod.conv_alpha[c_i].data.float()
+            ca_mod._one = ca_mod._one.float()
+        added: list[tuple[nn.Parameter, str]] = []
+        for ca_mod in (self.canon_a, self.canon_c):
+            for conv in ca_mod.dwconv_rings:
+                added.append((conv.weight, "adamw"))
+            for a in ca_mod.conv_alpha:
+                added.append((a, "gate"))
+        register_new_params_in_optimizer(optimizer, added)
+        return True
+
+    def attach_x0_residual_(self, optimizer: torch.optim.Optimizer | None = None) -> bool:
+        """Attach zero-shock per-ring `X_0` embedding residual anchors (`0.0` drift at init)."""
+        if self.use_x0_residual:
+            return False
+        dev = self.alpha_attn.device
+        self.x0_alphas = nn.ParameterList(
+            [nn.Parameter(torch.zeros(1, device=dev, dtype=torch.float32)) for _ in range(self.n_rings)]
+        )
+        self.use_x0_residual = True
+        register_new_params_in_optimizer(optimizer, [(a, "gate") for a in self.x0_alphas])
+        return True
+
+    def attach_mhc_(
+        self,
+        dyn_dim: int = 8,
+        *,
+        optimizer: torch.optim.Optimizer | None = None,
+    ) -> bool:
+        """Attach zero-shock Sinkhorn-Knopp doubly-stochastic `mHC` cross-ring residual mixer."""
+        if self.mhc is not None:
+            return False
+        dev = self.alpha_attn.device
+        dt = self.attn.head_groups[0].wqkv_rings[0].weight.dtype
+        mhc = RingMHCMixer(self.n_rings, self.d_ring, dyn_dim=dyn_dim).to(device=dev)
+        for q_l in mhc.q_dyn_rings:
+            q_l.to(dtype=dt)
+        for k_l in mhc.k_dyn_rings:
+            k_l.to(dtype=dt)
+        self.mhc = mhc
+        added: list[tuple[nn.Parameter, str]] = [
+            (mhc.m_logits, "nodecay"),
+            (mhc.mhc_alpha, "gate"),
+            (mhc.mhc_dyn_alpha, "gate"),
+        ]
+        for q_l in mhc.q_dyn_rings:
+            added.append((q_l.weight, "adamw"))
+        for k_l in mhc.k_dyn_rings:
+            added.append((k_l.weight, "adamw"))
+        register_new_params_in_optimizer(optimizer, added)
+        return True
+
     def grow_rings_(self, delta_c: int, optimizer: torch.optim.Optimizer | None = None) -> None:
         self.attn_res_q.grow_rings_(delta_c, optimizer=optimizer)
         self.ln1.grow_rings_(delta_c, optimizer=optimizer)
@@ -1241,6 +1866,21 @@ class SeedV0Layer(nn.Module):
         self.moe_res_q.grow_rings_(delta_c, optimizer=optimizer)
         self.ln2.grow_rings_(delta_c, optimizer=optimizer)
         self.moe.grow_rings_(delta_c, optimizer=optimizer)
+        if self.canon_a is not None:
+            self.canon_a.grow_rings_(delta_c, optimizer=optimizer)
+        if self.canon_c is not None:
+            self.canon_c.grow_rings_(delta_c, optimizer=optimizer)
+        if self.use_x0_residual:
+            dev = self.alpha_attn.device
+            added: list[tuple[nn.Parameter, str]] = []
+            for _ in range(delta_c):
+                a = nn.Parameter(torch.zeros(1, device=dev, dtype=torch.float32))
+                self.x0_alphas.append(a)
+                added.append((a, "gate"))
+            register_new_params_in_optimizer(optimizer, added)
+        if self.mhc is not None:
+            self.mhc.grow_rings_(delta_c, optimizer=optimizer)
+        self.n_rings += delta_c
 
     def forward(
         self,
@@ -1253,6 +1893,8 @@ class SeedV0Layer(nn.Module):
         moe_scale_ov: torch.Tensor | None = None,
         accum_moe_counts: bool = False,
         block_mask: Any = None,
+        x0: torch.Tensor | None = None,
+        x0_scale: float = 1.0,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         if len(self.pre_add_rings) > 0:
             bias = (
@@ -1262,25 +1904,38 @@ class SeedV0Layer(nn.Module):
             )
             partial = partial + bias
 
+        if self.use_x0_residual and x0 is not None:
+            x0_delta = _scale_by_ring_alphas(x0, self.x0_alphas, self.d_ring).to(partial.dtype)
+            partial = partial + (x0_delta * x0_scale if x0_scale != 1.0 else x0_delta)
+
         q_a = self.attn_res_q if attn_res_q_ov is None else attn_res_q_ov
         q_m = self.moe_res_q if moe_res_q_ov is None else moe_res_q_ov
 
         h_in = q_a([*block_hist, partial])
-        attn_y, v_raws = self.attn(self.ln1(h_in), v0_list=v0_list, block_mask=block_mask)
+        x_ln1 = self.ln1(h_in)
+        if self.canon_a is not None:
+            x_ln1 = self.canon_a(x_ln1)
+        attn_y, v_raws = self.attn(x_ln1, v0_list=v0_list, block_mask=block_mask)
         a_mult = self.alpha_attn.to(partial.dtype)
         if attn_scale_ov is not None:
             a_mult = a_mult * attn_scale_ov.to(partial.dtype)
         partial = partial + attn_y * a_mult
 
         h_in2 = q_m([*block_hist, partial])
+        x_ln2 = self.ln2(h_in2)
+        if self.canon_c is not None:
+            x_ln2 = self.canon_c(x_ln2)
         if isinstance(self.moe, SparseQuatMoE):
-            moe_y = self.moe(self.ln2(h_in2), accum_counts=accum_moe_counts)
+            moe_y = self.moe(x_ln2, accum_counts=accum_moe_counts)
         else:
-            moe_y = self.moe(self.ln2(h_in2))
+            moe_y = self.moe(x_ln2)
         m_mult = self.alpha_moe.to(partial.dtype)
         if moe_scale_ov is not None:
             m_mult = m_mult * moe_scale_ov.to(partial.dtype)
         partial = partial + moe_y * m_mult
+
+        if self.mhc is not None:
+            partial = self.mhc(partial)
         return partial, v_raws
 
 
@@ -1430,6 +2085,10 @@ class SeedV0Model(nn.Module):
 
         # Separable Ring-Isolated Per-Layer Embeddings (attached zero-shock via attach_ple_bank_)
         self.ple_bank: PerLayerEmbeddingBank | None = None
+        if cfg.use_backout:
+            self.backout_alphas = nn.ParameterList(
+                [nn.Parameter(torch.zeros(1, dtype=torch.float32)) for _ in range(cfg.n_rings)]
+            )
         self._max_trained_loops: int = 0
 
     def _sync_engram_drop_buffers_(self) -> None:
@@ -1603,6 +2262,71 @@ class SeedV0Model(nn.Module):
         self.cfg.spin4_pos_mode = str(pos_mode)
         return n_attached
 
+    def attach_attn_gate_(
+        self,
+        mode: str = "headwise",
+        *,
+        optimizer: torch.optim.Optimizer | None = None,
+    ) -> int:
+        """Attach zero-shock Qwen3 attention output gates (`2 * sigmoid(W_g x + b_g)`) across all layers."""
+        n_attached = 0
+        for ly in self.all_layers():
+            n_attached += ly.attn.attach_attn_gate_(mode=mode, optimizer=optimizer)
+        if mode != "none":
+            self.cfg.attn_gate_mode = str(mode)
+        return n_attached
+
+    def attach_canon_conv_(
+        self,
+        kernel_size: int = 4,
+        *,
+        optimizer: torch.optim.Optimizer | None = None,
+    ) -> int:
+        """Attach zero-shock Canon-A & Canon-C causal depthwise short-convs across all layers."""
+        n_attached = 0
+        for ly in self.all_layers():
+            if ly.attach_canon_conv_(kernel_size=kernel_size, optimizer=optimizer):
+                n_attached += 1
+        self.cfg.use_canon_conv = True
+        self.cfg.canon_kernel = int(kernel_size)
+        return n_attached
+
+    def attach_x0_residual_(self, optimizer: torch.optim.Optimizer | None = None) -> int:
+        """Attach zero-shock per-ring `X_0` embedding residual anchors across all layers."""
+        n_attached = 0
+        for ly in self.all_layers():
+            if ly.attach_x0_residual_(optimizer=optimizer):
+                n_attached += 1
+        self.cfg.use_x0_residual = True
+        return n_attached
+
+    def attach_backout_(self, optimizer: torch.optim.Optimizer | None = None) -> bool:
+        """Attach zero-shock mid-trunk `Backout` residual subtraction before `final_norm`."""
+        if self.cfg.use_backout and hasattr(self, "backout_alphas"):
+            return False
+        dev = self.tok_emb_rings[0].weight.device
+        self.backout_alphas = nn.ParameterList(
+            [nn.Parameter(torch.zeros(1, device=dev, dtype=torch.float32)) for _ in range(self.cfg.n_rings)]
+        )
+        self.cfg.use_backout = True
+        register_new_params_in_optimizer(optimizer, [(a, "gate") for a in self.backout_alphas])
+        return True
+
+    def attach_mhc_(
+        self,
+        dyn_dim: int = 8,
+        *,
+        optimizer: torch.optim.Optimizer | None = None,
+    ) -> int:
+        """Attach zero-shock Sinkhorn-Knopp doubly-stochastic `mHC` cross-ring mixers across all layers."""
+        n_attached = 0
+        for ly in self.all_layers():
+            if ly.attach_mhc_(dyn_dim=dyn_dim, optimizer=optimizer):
+                n_attached += 1
+        self.cfg.use_mhc = True
+        self.cfg.mhc_dyn_dim = int(dyn_dim)
+        return n_attached
+
     @torch.no_grad()
     def unlock_dead_gates_(
         self,
@@ -1698,6 +2422,11 @@ class SeedV0Model(nn.Module):
             added.extend(bank.grow_rings_(delta_c))
         if self.ple_bank is not None:
             added.extend(self.ple_bank.grow_rings_(delta_c))
+        if self.cfg.use_backout and hasattr(self, "backout_alphas"):
+            for _ in range(delta_c):
+                ba = nn.Parameter(torch.zeros(1, device=dev, dtype=torch.float32))
+                self.backout_alphas.append(ba)
+                added.append((ba, "gate"))
         self.final_norm.grow_rings_(delta_c, optimizer=optimizer)
         self.cfg.n_rings += delta_c
         register_new_params_in_optimizer(optimizer, added)
@@ -1865,14 +2594,18 @@ class SeedV0Model(nn.Module):
             )
 
         block_hist: list[torch.Tensor] = [x]
+        x0 = x
         partial = x
+        h_mid: torch.Tensor | None = None
         v0_list: list[torch.Tensor] | None = None
 
         if self.is_looped:
             n_pre = len(self.block_layers[0])
             n_core = len(self.block_layers[1])
             for pi, ly in enumerate(self.block_layers[0]):
-                partial, v_raws = ly(partial, block_hist, v0_list=v0_list, block_mask=block_mask)
+                partial, v_raws = ly(
+                    partial, block_hist, v0_list=v0_list, block_mask=block_mask, x0=x0
+                )
                 if self.cfg.use_value_residual and v0_list is None:
                     v0_list = v_raws
                 if ple_all is not None and self.ple_bank is not None:
@@ -1910,6 +2643,8 @@ class SeedV0Model(nn.Module):
                         moe_scale_ov=m_sc,
                         accum_moe_counts=(r > 0),
                         block_mask=block_mask,
+                        x0=x0,
+                        x0_scale=scale,
                     )
                     if self.cfg.use_value_residual and v0_list is None:
                         v0_list = v_raws
@@ -1935,9 +2670,10 @@ class SeedV0Model(nn.Module):
                     block_hist.append(partial)
                 if r == 0:
                     partial = self._apply_engram_site(1, partial, bank_embs, bank_gates, visual_mask)
+                    h_mid = partial
 
             for ci, ly in enumerate(self.block_layers[2]):
-                partial, _ = ly(partial, block_hist, v0_list=v0_list, block_mask=block_mask)
+                partial, _ = ly(partial, block_hist, v0_list=v0_list, block_mask=block_mask, x0=x0)
                 if ple_all is not None and self.ple_bank is not None:
                     partial = self.ple_bank.apply_layer(
                         n_pre + n_core + ci,
@@ -1949,10 +2685,13 @@ class SeedV0Model(nn.Module):
             block_hist.append(partial)
         else:
             site_map = {int(b): s for s, b in enumerate(self.cfg.engram_sites)}
+            mid_blk = (len(self.block_layers) - 1) // 2
             phys_idx = 0
             for bi, blk in enumerate(self.block_layers):
                 for ly in blk:
-                    partial, v_raws = ly(partial, block_hist, v0_list=v0_list, block_mask=block_mask)
+                    partial, v_raws = ly(
+                        partial, block_hist, v0_list=v0_list, block_mask=block_mask, x0=x0
+                    )
                     if self.cfg.use_value_residual and v0_list is None:
                         v0_list = v_raws
                     if ple_all is not None and self.ple_bank is not None:
@@ -1969,6 +2708,13 @@ class SeedV0Model(nn.Module):
                     partial = self._apply_engram_site(
                         site_map[bi], partial, bank_embs, bank_gates, visual_mask
                     )
+                if bi == mid_blk:
+                    h_mid = partial
+
+        if self.cfg.use_backout and h_mid is not None and hasattr(self, "backout_alphas"):
+            partial = partial - _scale_by_ring_alphas(
+                h_mid, self.backout_alphas, self.cfg.d_ring
+            ).to(partial.dtype)
 
         h_vocab = self._project_to_vocab_space(partial)
         return h_vocab, partial
