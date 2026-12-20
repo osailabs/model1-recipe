@@ -1,0 +1,133 @@
+"""CPU-only unit tests for Layer-3 RLVR verifiers and Dr. GRPO / DAPO policy math."""
+
+from __future__ import annotations
+
+import numpy as np
+
+from model1.rl.algos import (
+    compute_group_advantages_np,
+    kl_penalty_k3_np,
+)
+from model1.rl.envs import (
+    CompositeVerifier,
+    LogicVerifier,
+    MathVerifier,
+    MCQVerifier,
+    PythonCodeVerifier,
+    Trajectory,
+    detect_repetition_loop,
+    extract_boxed,
+    math_answers_equivalent,
+)
+
+
+def _traj(response_text: str, **meta: object) -> Trajectory:
+    return Trajectory(
+        prompt_token_ids=(1, 2, 3),
+        response_token_ids=(4, 5, 6),
+        metadata={"response_text": response_text, **meta},
+    )
+
+
+def test_math_verifier_equivalence_format_and_antihack() -> None:
+    assert extract_boxed(r"Step 1... \boxed{\frac{3}{4}} done") == r"\frac{3}{4}"
+    assert math_answers_equivalent(r"\frac{3}{4}", "0.75")
+    assert math_answers_equivalent("$1,250.00", "1250")
+    assert math_answers_equivalent("x = -7", "-7")
+    assert math_answers_equivalent("25%", "0.25")
+    assert not math_answers_equivalent("42", "43")
+
+    v = MathVerifier()
+    good = v.score(_traj("<think>17 + 28 = 45</think>\n#### 45", answer="45"))
+    assert good.passed and good.reward == 1.1
+
+    no_fmt = v.score(_traj("The answer is 45.", answer="45"))
+    assert no_fmt.passed and no_fmt.reward == 1.0
+
+    wrong_fmt = v.score(_traj("<think>17 + 28 = 44</think>\n#### 44", answer="45"))
+    assert not wrong_fmt.passed and wrong_fmt.reward == 0.1
+
+    loop_text = " ".join(["17 + 28 = 45 therefore"] * 8)
+    assert detect_repetition_loop(loop_text)
+    penalized = v.score(_traj(loop_text, answer="45"))
+    assert penalized.reward < 1.0
+
+
+def test_python_code_verifier_sandbox_and_partial_credit() -> None:
+    v = PythonCodeVerifier(timeout_s=3.0)
+    tests = [
+        "assert add_even([1, 2, 3, 4]) == 6",
+        "assert add_even([1, 3, 5]) == 0",
+        "assert add_even([2, 10]) == 12",
+    ]
+    good_resp = (
+        "<think>Sum numbers divisible by 2.</think>\n"
+        "```python\ndef add_even(nums):\n    return sum(x for x in nums if x % 2 == 0)\n```"
+    )
+    res_good = v.score(_traj(good_resp, tests=tests))
+    assert res_good.passed and res_good.reward >= 1.0
+
+    partial_resp = (
+        "<think>Try returning 6.</think>\n"
+        "```python\ndef add_even(nums):\n    return 6\n```"
+    )
+    res_partial = v.score(_traj(partial_resp, tests=tests))
+    assert not res_partial.passed
+    assert 0.1 < res_partial.reward < 0.9
+
+    blocked_resp = (
+        "<think>Import os.</think>\n"
+        "```python\nimport os\ndef add_even(nums):\n    return 0\n```"
+    )
+    res_blocked = v.score(_traj(blocked_resp, tests=tests))
+    assert not res_blocked.passed and res_blocked.reward == 0.0
+    assert "BlockedImport" in str(res_blocked.diagnostics.get("err", ""))
+
+
+def test_mcq_logic_and_composite_verifiers() -> None:
+    mcq = MCQVerifier()
+    r1 = mcq.score(_traj("<think>Mars has iron oxide dust.</think>\n#### B", answer="B"))
+    assert r1.passed and r1.reward == 1.1
+
+    # Dumping all letters must NOT cheat matching
+    r_dump = mcq.score(_traj("A B C D are all options", answer="B"))
+    assert not r_dump.passed
+
+    logic = LogicVerifier()
+    r_bool = logic.score(_traj("<think>True and not False is True.</think>\n#### True", answer="true"))
+    assert r_bool.passed and r_bool.reward == 1.1
+
+    comp = CompositeVerifier(strict_eval=True)
+    assert comp.score(_traj("<think>ok</think>\n#### 12", domain="math", answer="12")).reward == 1.0
+    assert comp.score(_traj("<think>ok</think>\n#### C", domain="science", answer="C")).reward == 1.0
+    assert comp.score(_traj("<think>ok</think>\n#### False", domain="logic", answer="false")).reward == 1.0
+
+
+def test_dr_grpo_advantages_dynamic_filter_and_k3_kl() -> None:
+    rewards = np.array(
+        [
+            [0.0, 0.0, 0.0, 0.0],  # zero-variance all-fail -> filtered out
+            [1.0, 1.0, 1.0, 1.0],  # zero-variance all-pass -> filtered out
+            [0.0, 1.0, 0.0, 1.0],  # informative frontier group
+            [0.1, 1.1, 0.0, 0.1],  # informative frontier group
+        ],
+        dtype=np.float32,
+    )
+    adv, active = compute_group_advantages_np(rewards, algo="dr_grpo")
+    assert active.tolist() == [False, False, True, True]
+    assert np.all(adv[0] == 0.0) and np.all(adv[1] == 0.0)
+    assert abs(float(adv[2].mean())) < 1e-6
+    assert abs(float(adv[3].mean())) < 1e-6
+    assert adv[2, 1] > 0.0 and adv[2, 0] < 0.0
+
+    # RLOO unbiased baseline check
+    adv_rloo, active_rloo = compute_group_advantages_np(rewards, algo="rloo")
+    assert active_rloo.tolist() == [False, False, True, True]
+    assert adv_rloo[3, 1] > adv_rloo[3, 0] > adv_rloo[3, 2]
+
+    # Schulman k3 KL is strictly >= 0 and equals 0 when policy == ref
+    lp = np.array([-1.2, -0.3, -2.5], dtype=np.float32)
+    lp_ref = np.array([-1.0, -0.8, -2.5], dtype=np.float32)
+    kl = kl_penalty_k3_np(lp, lp_ref)
+    assert np.all(kl >= -1e-7)
+    assert abs(float(kl[2])) < 1e-6
