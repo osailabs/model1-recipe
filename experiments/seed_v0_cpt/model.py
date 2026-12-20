@@ -28,6 +28,7 @@ from experiments.seed_v0_cpt.kernels import (
     ring_rmsnorm,
     swiglu_packed,
 )
+from experiments.seed_v0_cpt.ple import PerLayerEmbeddingBank
 
 
 @dataclass
@@ -1030,6 +1031,8 @@ class SeedV0Model(nn.Module):
             for sp in engram_specs:
                 self.engram_banks.append(EngramBank(sp, cfg.n_rings, cfg.d_ring, n_sites=n_sites))
 
+        # Separable Ring-Isolated Per-Layer Embeddings (attached zero-shock via attach_ple_bank_)
+        self.ple_bank: PerLayerEmbeddingBank | None = None
         self._max_trained_loops: int = 0
 
     @property
@@ -1135,6 +1138,30 @@ class SeedV0Model(nn.Module):
                     added.append((p, "nodecay"))
             register_new_params_in_optimizer(optimizer, added)
 
+    def attach_ple_bank_(
+        self, bank: PerLayerEmbeddingBank, optimizer: torch.optim.Optimizer | None = None
+    ) -> None:
+        """Attach separable ring-isolated Per-Layer Embeddings (`alpha_init=0` -> exact 0.0 drift)."""
+        assert bank.n_rings == self.cfg.n_rings and bank.d_ring == self.cfg.d_ring
+        assert bank.n_physical_layers == len(self.all_layers()), (
+            f"PLE n_physical_layers={bank.n_physical_layers} != model layers={len(self.all_layers())}"
+        )
+        dev = self.tok_emb_rings[0].weight.device
+        dt = self.tok_emb_rings[0].weight.dtype
+        self.ple_bank = bank.to(device=dev, dtype=dt)
+        if optimizer is not None:
+            added: list[tuple[nn.Parameter, str]] = [(self.ple_bank.table.weight, "engram_table")]
+            for nm, p in self.ple_bank.site_gates.named_parameters():
+                if not p.requires_grad:
+                    continue
+                if any(k in nm for k in ("site_alpha", "alpha_in", "alpha_out")):
+                    added.append((p, "gate"))
+                elif p.ndim >= 2:
+                    added.append((p, "adamw"))
+                else:
+                    added.append((p, "nodecay"))
+            register_new_params_in_optimizer(optimizer, added)
+
     def make_bank_gates(
         self,
         device: torch.device,
@@ -1181,6 +1208,8 @@ class SeedV0Model(nn.Module):
             la.grow_rings_(delta_c, optimizer=optimizer)
         for bank in self.engram_banks:
             added.extend(bank.grow_rings_(delta_c))
+        if self.ple_bank is not None:
+            added.extend(self.ple_bank.grow_rings_(delta_c))
         self.final_norm.grow_rings_(delta_c, optimizer=optimizer)
         self.cfg.n_rings += delta_c
         register_new_params_in_optimizer(optimizer, added)
@@ -1250,12 +1279,17 @@ class SeedV0Model(nn.Module):
         partial: torch.Tensor,
         bank_embs: list[torch.Tensor],
         bank_gates: torch.Tensor | None,
+        visual_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if not bank_embs or bank_gates is None:
             return partial
-        for bi, (bank, eb) in enumerate(zip(self.engram_banks, bank_embs, strict=False)):
+        text_mask = (~visual_mask).to(partial.dtype).unsqueeze(-1) if visual_mask is not None else None
+        for bi, (bank, eb) in enumerate(zip(self.engram_banks, bank_embs, strict=True)):
             if site_idx < bank.n_sites:
-                partial = partial + bank.apply_site(site_idx, partial, eb, bank_gates[bi])
+                delta = bank.apply_site(site_idx, partial, eb, bank_gates[bi])
+                if text_mask is not None:
+                    delta = delta * text_mask
+                partial = partial + delta
         return partial
 
     def _lm_head_weight(self) -> torch.Tensor:
@@ -1270,8 +1304,16 @@ class SeedV0Model(nn.Module):
         n_loops: int | None = None,
         bank_gates: torch.Tensor | None = None,
         active_engrams: Sequence[str] | None = None,
+        visual_embeds: torch.Tensor | None = None,
+        visual_mask: torch.Tensor | None = None,
+        enable_ple: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run full trunk returning `(h_vocab [B, T, d_vocab], trunk_partial [B, T, d_model])`."""
+        """Run full trunk returning `(h_vocab [B, T, d_vocab], trunk_partial [B, T, d_model])`.
+
+        When `visual_embeds` (`[B, N_v, d_model]`) and `visual_mask` (`[B, T]` bool) are given,
+        visual positions receive `visual_embeds` while PLE and Engram injections are strictly
+        masked out on visual slots (leaving pure-text passes bit-exact `0.000e+00` unchanged).
+        """
         cur_loops = self.cfg.n_loops if n_loops is None else int(n_loops)
         if self.is_looped and self.training and len(self.loop_adapters) > 0:
             self._max_trained_loops = max(
@@ -1279,7 +1321,13 @@ class SeedV0Model(nn.Module):
             )
 
         x = self._embed_tokens(idx)
-        bank_embs = [bank.lookup(idx) for bank in self.engram_banks]
+        if visual_embeds is not None and visual_mask is not None:
+            x = x.clone()
+            x[visual_mask] = visual_embeds.reshape(-1, x.shape[-1]).to(x.dtype)
+
+        # Canonicalize dummy token IDs on visual slots before causal n-gram hashing
+        hash_idx = idx.masked_fill(visual_mask, 0) if visual_mask is not None else idx
+        bank_embs = [bank.lookup(hash_idx) for bank in self.engram_banks]
         if bank_embs and bank_gates is None:
             bank_gates = self.make_bank_gates(
                 x.device,
@@ -1287,29 +1335,47 @@ class SeedV0Model(nn.Module):
                 apply_dropout=(self.training and active_engrams is None),
             )
 
+        ple_all: torch.Tensor | None = None
+        ple_drop_scale = 1.0
+        if enable_ple and self.ple_bank is not None:
+            ple_all = self.ple_bank.lookup_all(idx, visual_mask=visual_mask)
+            ple_drop_scale = self.ple_bank.sample_dropout_scale(
+                x.device, apply_dropout=self.training
+            )
+
         block_hist: list[torch.Tensor] = [x]
         partial = x
         v0_list: list[torch.Tensor] | None = None
 
         if self.is_looped:
-            for ly in self.block_layers[0]:
+            n_pre = len(self.block_layers[0])
+            n_core = len(self.block_layers[1])
+            for pi, ly in enumerate(self.block_layers[0]):
                 partial, v_raws = ly(partial, block_hist, v0_list=v0_list)
                 if self.cfg.use_value_residual and v0_list is None:
                     v0_list = v_raws
+                if ple_all is not None and self.ple_bank is not None and ple_drop_scale > 0.0:
+                    partial = self.ple_bank.apply_layer(
+                        pi, partial, ple_all, gate_scale=ple_drop_scale, visual_mask=visual_mask
+                    )
             block_hist.append(partial)
-            partial = self._apply_engram_site(0, partial, bank_embs, bank_gates)
+            partial = self._apply_engram_site(0, partial, bank_embs, bank_gates, visual_mask)
 
             limit = self.active_loop_limit()
             last_idx = max(0, limit - 1)
             norm_cap = float(self.cfg.loop_extrap_norm_cap)
             need_anchor = (cur_loops > limit) and (norm_cap > 0.0)
             anchor_rms: torch.Tensor | None = None
+            ple_loop_gamma = (
+                float(self.ple_bank.cfg.loop_decay_gamma) if self.ple_bank is not None else 1.0
+            )
             for r in range(cur_loops):
                 ad_idx, is_extrap, scale = self.resolve_loop_pass(r)
                 ad = self.loop_adapters[ad_idx]
                 if not (is_extrap and self.cfg.loop_extrap_skip_step_bias):
                     sb = ad.step_bias(partial.dtype)
                     partial = partial + (sb * scale if scale != 1.0 else sb)
+                ple_r_scale = ple_drop_scale * (ple_loop_gamma**r) * scale
                 for i, ly in enumerate(self.block_layers[1]):
                     a_sc = ad.attn_scales[i] * scale if scale != 1.0 else ad.attn_scales[i]
                     m_sc = ad.moe_scales[i] * scale if scale != 1.0 else ad.moe_scales[i]
@@ -1325,6 +1391,14 @@ class SeedV0Model(nn.Module):
                     )
                     if self.cfg.use_value_residual and v0_list is None:
                         v0_list = v_raws
+                    if ple_all is not None and self.ple_bank is not None and ple_r_scale > 0.0:
+                        partial = self.ple_bank.apply_layer(
+                            n_pre + i,
+                            partial,
+                            ple_all,
+                            gate_scale=ple_r_scale,
+                            visual_mask=visual_mask,
+                        )
                 if need_anchor and r == last_idx:
                     anchor_rms = (
                         partial.float().pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
@@ -1338,21 +1412,41 @@ class SeedV0Model(nn.Module):
                 else:
                     block_hist.append(partial)
                 if r == 0:
-                    partial = self._apply_engram_site(1, partial, bank_embs, bank_gates)
+                    partial = self._apply_engram_site(1, partial, bank_embs, bank_gates, visual_mask)
 
-            for ly in self.block_layers[2]:
+            for ci, ly in enumerate(self.block_layers[2]):
                 partial, _ = ly(partial, block_hist, v0_list=v0_list)
+                if ple_all is not None and self.ple_bank is not None and ple_drop_scale > 0.0:
+                    partial = self.ple_bank.apply_layer(
+                        n_pre + n_core + ci,
+                        partial,
+                        ple_all,
+                        gate_scale=ple_drop_scale,
+                        visual_mask=visual_mask,
+                    )
             block_hist.append(partial)
         else:
             site_map = {int(b): s for s, b in enumerate(self.cfg.engram_sites)}
+            phys_idx = 0
             for bi, blk in enumerate(self.block_layers):
                 for ly in blk:
                     partial, v_raws = ly(partial, block_hist, v0_list=v0_list)
                     if self.cfg.use_value_residual and v0_list is None:
                         v0_list = v_raws
+                    if ple_all is not None and self.ple_bank is not None and ple_drop_scale > 0.0:
+                        partial = self.ple_bank.apply_layer(
+                            phys_idx,
+                            partial,
+                            ple_all,
+                            gate_scale=ple_drop_scale,
+                            visual_mask=visual_mask,
+                        )
+                    phys_idx += 1
                 block_hist.append(partial)
                 if bi in site_map:
-                    partial = self._apply_engram_site(site_map[bi], partial, bank_embs, bank_gates)
+                    partial = self._apply_engram_site(
+                        site_map[bi], partial, bank_embs, bank_gates, visual_mask
+                    )
 
         h_vocab = self._project_to_vocab_space(partial)
         return h_vocab, partial
@@ -1366,18 +1460,32 @@ class SeedV0Model(nn.Module):
         n_loops: int | None = None,
         bank_gates: torch.Tensor | None = None,
         active_engrams: Sequence[str] | None = None,
+        visual_embeds: torch.Tensor | None = None,
+        visual_mask: torch.Tensor | None = None,
+        enable_ple: bool = True,
+        ignore_index: int = -100,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         h_vocab, _ = self.run_trunk(
-            idx, n_loops=n_loops, bank_gates=bank_gates, active_engrams=active_engrams
+            idx,
+            n_loops=n_loops,
+            bank_gates=bank_gates,
+            active_engrams=active_engrams,
+            visual_embeds=visual_embeds,
+            visual_mask=visual_mask,
+            enable_ple=enable_ple,
         )
         w_lm = self._lm_head_weight()
         if targets is not None and not return_logits:
-            loss = chunked_linear_ce(h_vocab, w_lm, targets)
+            loss = chunked_linear_ce(h_vocab, w_lm, targets, ignore_index=ignore_index)
             return None, loss
         logits = F.linear(h_vocab, w_lm.to(h_vocab.dtype))
         loss = None
         if targets is not None:
-            loss = F.cross_entropy(logits.float().reshape(-1, self.vocab_size), targets.long().reshape(-1))
+            loss = F.cross_entropy(
+                logits.float().reshape(-1, self.vocab_size),
+                targets.long().reshape(-1),
+                ignore_index=ignore_index,
+            )
         return logits, loss
 
     def export_topology(self) -> dict[str, Any]:
@@ -1427,13 +1535,15 @@ class SeedV0Model(nn.Module):
         sd = {
             k: v.detach().cpu().contiguous()
             for k, v in self.state_dict().items()
-            if not k.startswith("engram_banks.")
+            if not k.startswith("engram_banks.") and not k.startswith("ple_bank.")
         }
         save_file(sd, str(dst / "model.safetensors"))
 
         engram_dir = dst / "engrams"
         for bank in self.engram_banks:
             bank.save_safetensors(engram_dir)
+        if self.ple_bank is not None:
+            self.ple_bank.save_safetensors(dst)
 
         meta: dict[str, Any] = {
             "architecture": "model1_seed_v0",
@@ -1496,5 +1606,9 @@ class SeedV0Model(nn.Module):
             for meta_file in sorted((root / "engrams").glob("*.json")):
                 bank = EngramBank.load_safetensors(meta_file, device=device)
                 model.attach_engram_bank_(bank, zero_init=False)
+
+        if (root / "ple_config.json").exists() and (root / "ple.safetensors").exists():
+            ple_bank = PerLayerEmbeddingBank.load_safetensors(root, device=device)
+            model.attach_ple_bank_(ple_bank)
 
         return model, meta

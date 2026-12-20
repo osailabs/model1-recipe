@@ -43,7 +43,9 @@ from experiments.seed_v0_cpt.jepa import MultiSpanJepaConfig, MultiSpanJepaHead
 from experiments.seed_v0_cpt.kernels import chunked_linear_ce
 from experiments.seed_v0_cpt.model import SeedV0Model
 from experiments.seed_v0_cpt.optim import BatchedMuonAdamW
+from experiments.seed_v0_cpt.ple import PerLayerEmbeddingBank, PLEConfig
 from experiments.seed_v0_cpt.tokenizer import Model1Tokenizer64K
+from experiments.seed_v0_cpt.vision_jepa import VisionJepaBridge, VisionJepaConfig
 
 DEFAULT_DOMAIN_REPOS: dict[str, tuple[str, float]] = {
     "math": ("OSAILABS/model1-pretrain-math", 0.35),
@@ -366,6 +368,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--moe-lb-gamma", type=float, default=1e-2)
     p.add_argument("--use-jepa", action="store_true", help="Enable joint Multi-Span EMA-JEPA loss")
+    p.add_argument("--attach-ple", action="store_true", help="Attach zero-shock Per-Layer Embeddings (PLE)")
+    p.add_argument("--ple-dim", type=int, default=64, help="Per-layer embedding width (d_ple)")
+    p.add_argument("--ple-dropout", type=float, default=0.10, help="Training PLE dropout probability")
+    p.add_argument("--attach-vision-jepa", action="store_true", help="Attach/load Vision Tower + Vision-Text JEPA bridge")
     p.add_argument("--loop-choices", type=str, default="2,3,4")
     p.add_argument("--loop-probs", type=str, default="0.5,0.35,0.15")
     p.add_argument("--tier-filter", type=str, choices=["all", "tier_s"], default="all")
@@ -413,12 +419,33 @@ def main() -> int:
     model, seed_meta = SeedV0Model.load_safetensors_dir(ckpt_dir, device=device, load_engrams=True)
     seed_tokens = int(seed_meta.get("tokens_seen", 0))
     seed_step = int(seed_meta.get("step", 0))
-    backbone_params = sum(p.numel() for n, p in model.named_parameters() if not n.startswith("engram_banks."))
+
+    if args.attach_ple and model.ple_bank is None:
+        ple_cfg = PLEConfig(
+            vocab_size=model.vocab_size,
+            n_physical_layers=len(model.all_layers()),
+            d_ple=args.ple_dim,
+            dropout_p=args.ple_dropout,
+            alpha_init=0.0,
+        )
+        ple_bank = PerLayerEmbeddingBank(ple_cfg, n_rings=model.cfg.n_rings, d_ring=model.cfg.d_ring)
+        model.attach_ple_bank_(ple_bank)
+        print(
+            f"Attached zero-shock PLE: d_ple={args.ple_dim}, layers={ple_cfg.n_physical_layers}, "
+            f"params={sum(p.numel() for p in ple_bank.parameters()):,}"
+        )
+
+    backbone_params = sum(
+        p.numel()
+        for n, p in model.named_parameters()
+        if not n.startswith("engram_banks.") and not n.startswith("ple_bank.")
+    )
     engram_params = sum(p.numel() for n, p in model.named_parameters() if n.startswith("engram_banks."))
+    ple_params = sum(p.numel() for n, p in model.named_parameters() if n.startswith("ple_bank."))
     print(
         f"Loaded [{args.seed_tag}]: backbone={backbone_params:,} params, engrams={engram_params:,} params "
-        f"({[b.spec.name for b in model.engram_banks]}), trained_loops={model.trained_loop_passes}, "
-        f"seed_tokens={seed_tokens:,}, seed_step={seed_step:,}"
+        f"({[b.spec.name for b in model.engram_banks]}), ple={ple_params:,} params, "
+        f"trained_loops={model.trained_loop_passes}, seed_tokens={seed_tokens:,}, seed_step={seed_step:,}"
     )
 
     jepa_head: MultiSpanJepaHead | None = None
@@ -438,6 +465,22 @@ def main() -> int:
             betas=(0.9, 0.95),
             weight_decay=args.weight_decay,
         )
+
+    vision_bridge: VisionJepaBridge | None = None
+    if args.attach_vision_jepa:
+        if (ckpt_dir / "vision_jepa.safetensors").exists():
+            vision_bridge = VisionJepaBridge.load_safetensors(ckpt_dir, device=device)
+            print(f"Loaded Vision-JEPA bridge: {sum(p.numel() for p in vision_bridge.parameters()):,} params")
+        else:
+            d_jepa = jepa_head.cfg.d_jepa if jepa_head is not None else 192
+            v_cfg = VisionJepaConfig(
+                d_jepa=d_jepa, n_rings=model.cfg.n_rings, d_ring=model.cfg.d_ring
+            )
+            vision_bridge = VisionJepaBridge(v_cfg).to(device)
+            print(
+                f"Initialized Vision-JEPA bridge: {sum(p.numel() for p in vision_bridge.parameters()):,} params "
+                f"(d_vis={v_cfg.d_vis}, d_jepa={d_jepa}, merge={v_cfg.merge_size}x{v_cfg.merge_size})"
+            )
 
     # 2. Discover OSAILABS HF domain pools + build deterministic held-out eval sets
     domain_spec = {
@@ -511,6 +554,8 @@ def main() -> int:
         )
         if jepa_head is not None:
             jepa_head.save_safetensors(ckpt_out)
+        if vision_bridge is not None:
+            vision_bridge.save_safetensors(ckpt_out)
         if not args.no_hf_push:
             oid = upload_checkpoint_tag(
                 ckpt_out,

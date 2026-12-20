@@ -136,3 +136,226 @@ def test_seed_v0_model_forward_causality_growth_and_jepa(tmp_path: Path) -> None
     after, _ = model(x, return_logits=True, n_loops=2)
     assert before is not None and after is not None
     assert float((before - after).abs().max().item()) < 1e-5
+
+
+def test_ple_zero_shock_wakeup_growth_and_safetensors(tmp_path: Path) -> None:
+    """Verify PLE zero-shock attach (0.0 drift), Step-1 wakeup, width growth, and SafeTensors I/O."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("safetensors")
+
+    from experiments.seed_v0_cpt.model import SeedV0Config, SeedV0Model
+    from experiments.seed_v0_cpt.optim import BatchedMuonAdamW
+    from experiments.seed_v0_cpt.ple import PerLayerEmbeddingBank, PLEConfig
+
+    torch.manual_seed(11)
+    cfg = SeedV0Config(
+        vocab_size=128,
+        d_vocab=16,
+        n_vocab_rings=2,
+        n_rings=1,
+        d_ring=32,
+        n_heads=2,
+        n_kv_heads=1,
+        k_hub=1,
+        d_hub=16,
+        n_experts=4,
+        active_k=1,
+        d_exp=32,
+        max_seq_len=32,
+        n_preamble=1,
+        n_core=2,
+        n_coda=1,
+        n_loops=2,
+        max_loop_adapters=3,
+    )
+    model = SeedV0Model(cfg)
+    model.eval()
+    x = torch.randint(0, cfg.vocab_size, (2, 12))
+    y = torch.randint(0, cfg.vocab_size, (2, 12))
+
+    # P1: Exact 0.0 Step-0 logit drift when attaching zero-init PLE
+    logits_before, _ = model(x, return_logits=True, n_loops=2)
+    ple_cfg = PLEConfig(
+        vocab_size=cfg.vocab_size,
+        n_physical_layers=len(model.all_layers()),
+        d_ple=16,
+        dropout_p=0.0,
+        alpha_init=0.0,
+    )
+    ple = PerLayerEmbeddingBank(ple_cfg, n_rings=cfg.n_rings, d_ring=cfg.d_ring)
+    model.attach_ple_bank_(ple)
+    logits_after, _ = model(x, return_logits=True, n_loops=2)
+    assert logits_before is not None and logits_after is not None
+    assert float((logits_before - logits_after).abs().max().item()) == 0.0
+
+    # P2: Step-1 non-zero site_alpha wakeup, then Step-2 table gradient wakeup
+    model.train()
+    opt = BatchedMuonAdamW(model, lr_muon=1e-3, lr_adamw=1e-3)
+    _, loss1 = model(x, targets=y, return_logits=False, n_loops=2)
+    assert loss1 is not None
+    loss1.backward()
+    assert any(sg.site_alpha.grad is not None and float(sg.site_alpha.grad.abs().max()) > 0.0 for sg in ple.site_gates)
+    opt.step()
+    opt.zero_grad(set_to_none=True)
+
+    _, loss2 = model(x, targets=y, return_logits=False, n_loops=2)
+    assert loss2 is not None
+    loss2.backward()
+    assert ple.table.weight.grad is not None and float(ple.table.weight.grad.abs().max()) > 0.0
+    opt.step()
+
+    # P3: SafeTensors save/reload exact parity with PLE attached
+    model.eval()
+    lg_saved, _ = model(x, return_logits=True, n_loops=2)
+    ckpt_dir = tmp_path / "ple_ckpt"
+    model.save_safetensors_dir(ckpt_dir, tag="ple", stage="test", tokens_seen=200, step=2)
+    reloaded, _ = SeedV0Model.load_safetensors_dir(ckpt_dir)
+    reloaded.eval()
+    assert reloaded.ple_bank is not None
+    lg_reloaded, _ = reloaded(x, return_logits=True, n_loops=2)
+    assert lg_saved is not None and lg_reloaded is not None
+    assert float((lg_saved - lg_reloaded).abs().max().item()) < 1e-6
+
+    # P4: Zero-shock width growth with active PLE
+    assert model.grow_width_(1, optimizer=opt)
+    lg_grown, _ = model(x, return_logits=True, n_loops=2)
+    assert lg_grown is not None
+    assert float((lg_saved - lg_grown).abs().max().item()) < 1e-5
+
+
+def test_vision_tower_jepa_bridge_and_multimodal_trunk(tmp_path: Path) -> None:
+    """Verify native-res 2D-RoPE ViT, Image I-JEPA, Cross-Modal Vision<->Text JEPA, and visual masking."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("safetensors")
+
+    from experiments.seed_v0_cpt.engram import EngramBankSpec
+    from experiments.seed_v0_cpt.jepa import MultiSpanJepaConfig, MultiSpanJepaHead
+    from experiments.seed_v0_cpt.model import SeedV0Config, SeedV0Model
+    from experiments.seed_v0_cpt.ple import PerLayerEmbeddingBank, PLEConfig
+    from experiments.seed_v0_cpt.vision_jepa import VisionJepaBridge, VisionJepaConfig
+
+    torch.manual_seed(19)
+    cfg = SeedV0Config(
+        vocab_size=128,
+        d_vocab=16,
+        n_vocab_rings=2,
+        n_rings=1,
+        d_ring=32,
+        n_heads=2,
+        n_kv_heads=1,
+        k_hub=1,
+        d_hub=16,
+        n_experts=4,
+        active_k=1,
+        d_exp=32,
+        max_seq_len=32,
+        n_preamble=1,
+        n_core=2,
+        n_coda=1,
+        n_loops=2,
+        max_loop_adapters=3,
+    )
+    engrams = [EngramBankSpec(name="hot_bigram", ngrams=((0, 1),), n_heads=2, n_buckets=64, d_head=8)]
+    model = SeedV0Model(cfg, engram_specs=engrams)
+    ple = PerLayerEmbeddingBank(
+        PLEConfig(vocab_size=128, n_physical_layers=len(model.all_layers()), d_ple=16, alpha_init=0.2, dropout_p=0.0),
+        n_rings=1,
+        d_ring=32,
+    )
+    model.attach_ple_bank_(ple)
+
+    jepa_head = MultiSpanJepaHead(
+        MultiSpanJepaConfig(
+            d_model=32,
+            d_vocab=32,
+            d_jepa=24,
+            d_act=16,
+            block_spans=((1, 3), (3, 5)),
+            block_hidden=32,
+            block_depth=1,
+            predictor_depth=1,
+            predictor_heads=2,
+            actor_hidden=32,
+            actor_depth=1,
+            sigreg_num_proj=32,
+        )
+    )
+    v_cfg = VisionJepaConfig(
+        patch_size=8,
+        merge_size=2,
+        d_vis=32,
+        n_vis_layers=2,
+        n_vis_heads=4,
+        mlp_ratio=2.0,
+        d_jepa=24,
+        predictor_depth=1,
+        predictor_heads=2,
+        sigreg_num_proj=32,
+        n_rings=1,
+        d_ring=32,
+    )
+    vbridge = VisionJepaBridge(v_cfg)
+
+    # V1: Variable aspect ratios (32x32 -> 4 tokens, 32x48 -> 6 tokens)
+    img_sq = torch.randn(2, 3, 32, 32)
+    img_rect = torch.randn(2, 3, 32, 48)
+    vis_emb_sq, z_vis_sq, _ = vbridge.encode_for_trunk(img_sq)
+    vis_emb_rect, _, _ = vbridge.encode_for_trunk(img_rect)
+    assert vis_emb_sq.shape == (2, 4, 32)
+    assert z_vis_sq.shape == (2, 4, 24)
+    assert vis_emb_rect.shape == (2, 6, 32)
+
+    # V2: Visual-slot PLE + Engram isolation (mutating dummy token IDs on visual slots -> exact 0.0 diff)
+    model.eval()
+    vbridge.eval()
+    seq_a = torch.randint(0, 128, (2, 14))
+    seq_b = seq_a.clone()
+    vis_mask = torch.zeros((2, 14), dtype=torch.bool)
+    vis_mask[:, 1:5] = True  # 4 visual patch tokens
+    seq_b[:, 1:5] = (seq_b[:, 1:5] + 7) % 128
+
+    with torch.no_grad():
+        lg_a, _ = model(seq_a, return_logits=True, visual_embeds=vis_emb_sq, visual_mask=vis_mask, n_loops=2)
+        lg_b, _ = model(seq_b, return_logits=True, visual_embeds=vis_emb_sq, visual_mask=vis_mask, n_loops=2)
+        assert lg_a is not None and lg_b is not None
+        assert float((lg_a - lg_b).abs().max().item()) == 0.0
+
+    # V3: Joint Image I-JEPA + Cross-Modal Vision<->Text JEPA + Multimodal Text CE backward + EMA + SafeTensors
+    model.train()
+    vbridge.train()
+    jepa_head.train()
+    vis_emb, _, _ = vbridge.encode_for_trunk(img_sq)
+    targets = torch.randint(0, 128, (2, 14))
+    targets[:, :5] = -100  # compute text CE only on post-vision text tokens
+
+    h_vocab, trunk_partial = model.run_trunk(seq_a, visual_embeds=vis_emb, visual_mask=vis_mask, n_loops=2)
+    loss_ce = torch.nn.functional.cross_entropy(
+        torch.nn.functional.linear(h_vocab, model._lm_head_weight()).float().reshape(-1, 128),
+        targets.reshape(-1),
+        ignore_index=-100,
+    )
+    loss_img_jepa, s_img = vbridge.compute_image_jepa_loss(img_sq)
+    z_txt_on = jepa_head.state_proj(trunk_partial)
+    with torch.no_grad():
+        assert jepa_head.target_proj is not None
+        z_txt_tgt = jepa_head.target_proj(trunk_partial.detach())
+    loss_xm_jepa, s_xm = vbridge.compute_cross_modal_jepa_loss(
+        img_sq, z_txt_on, z_txt_tgt, text_mask=~vis_mask
+    )
+
+    total = loss_ce + loss_img_jepa + loss_xm_jepa
+    assert torch.isfinite(total) and "img_jepa_sl1" in s_img and "v2t_sl1" in s_xm
+    total.backward()
+    assert vbridge.vision_encoder.patch_embed.weight.grad is not None
+    assert float(vbridge.vision_encoder.patch_embed.weight.grad.abs().max()) > 0.0
+    vbridge.ema_update_()
+
+    v_dir = tmp_path / "vision_ckpt"
+    vbridge.save_safetensors(v_dir)
+    vbridge_rel = VisionJepaBridge.load_safetensors(v_dir)
+    vbridge.eval()
+    vbridge_rel.eval()
+    with torch.no_grad():
+        e1, _, _ = vbridge.encode_for_trunk(img_sq)
+        e2, _, _ = vbridge_rel.encode_for_trunk(img_sq)
+        assert float((e1 - e2).abs().max().item()) < 1e-6

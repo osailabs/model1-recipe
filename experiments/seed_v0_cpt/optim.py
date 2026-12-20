@@ -71,7 +71,9 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
         for nm, p in model.named_parameters():
             if not p.requires_grad:
                 continue
-            if nm.startswith("engram_banks.") and nm.endswith(".table.weight"):
+            if (
+                nm.startswith("engram_banks.") or nm.startswith("ple_bank.")
+            ) and nm.endswith(".table.weight"):
                 adam_engram.append(p)
             elif "router_beta" in nm or "v_res_logit" in nm:
                 adam_nodecay.append(p)
