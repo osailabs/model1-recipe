@@ -20,7 +20,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from experiments.seed_v0_cpt.kernels import ring_rmsnorm
+from experiments.seed_v0_cpt.kernels import ring_rmsnorm, rmsnorm_silu_mul
 
 
 @dataclass
@@ -133,11 +133,7 @@ class PLESiteGate(nn.Module):
             w_in_cat = torch.cat([m.weight for m in self.w_in_rings], dim=1)
             g_in = F.linear(hn_sc, w_in_cat)
 
-        e_f = e_layer.float()
-        e_norm = (
-            e_f * torch.rsqrt(e_f.pow(2).mean(dim=-1, keepdim=True) + self.eps) * self.e_norm_w.float()
-        ).to(h.dtype)
-        gated = F.silu(g_in) * e_norm
+        gated = rmsnorm_silu_mul(g_in, e_layer, self.e_norm_w, self.eps)
 
         if self.n_rings == 1:
             out = F.linear(gated, self.w_out_rings[0].weight) * self.alpha_out[0].to(h.dtype)

@@ -10,9 +10,14 @@ from model1.kernels import (
     KernelRegistry,
     apply_rope_ref,
     assert_parity,
+    block_attn_res_ref,
     causal_sdpa_ref,
     check_parity,
     dispatch_kernel,
+    interleaved_rope_ref,
+    linear_cross_entropy_ref,
+    quat_swiglu_ref,
+    ring_rms_norm_ref,
     rms_norm_ref,
     swiglu_ref,
 )
@@ -115,3 +120,55 @@ def test_parity_failure_diagnostics() -> None:
 
     with pytest.raises(AssertionError, match="Parity check failed"):
         assert_parity(a, b, atol=1e-4, rtol=1e-4, label="bad_kernel")
+
+
+def test_frontier_reference_ops_and_lazy_triton_import() -> None:
+    rng = np.random.default_rng(42)
+
+    # RingRMSNorm: each ring independently has unit RMS when weight=1
+    x = rng.normal(size=(2, 8, 64)).astype(np.float32)
+    rw = np.ones((2, 32), dtype=np.float32)
+    yr = ring_rms_norm_ref(x, rw, eps=1e-6).reshape(2, 8, 2, 32)
+    rms = np.sqrt(np.mean(yr.astype(np.float64) ** 2, axis=-1))
+    assert_parity(rms, np.ones_like(rms), atol=1e-5, rtol=1e-5, label="ring_rms_norm")
+
+    # QuatSwiGLU: matches Hamilton quaternion identity (a * (1,0,0,0) = 0.5 * silu(a))
+    u = rng.normal(size=(3, 16)).astype(np.float32)
+    v_unit = np.zeros_like(u)
+    v_unit[..., ::4] = 1.0
+    q_out = quat_swiglu_ref(np.concatenate([u, v_unit], axis=-1))
+    expected_u = 0.5 * (u / (1.0 + np.exp(-u)))
+    assert_parity(q_out, expected_u, atol=1e-5, rtol=1e-5, label="quat_swiglu_identity")
+
+    # BlockAttnRes: zero query gives exact uniform mean across sources
+    sources = rng.normal(size=(4, 2, 6, 64)).astype(np.float32)
+    q_zero = np.zeros((2, 32), dtype=np.float32)
+    gamma = np.ones((2,), dtype=np.float32)
+    out_bar = block_attn_res_ref(sources, q_zero, gamma, rw, eps=1e-6)
+    assert_parity(out_bar, np.mean(sources, axis=0), atol=1e-5, rtol=1e-5, label="block_attn_res")
+
+    # Interleaved RoPE preserves vector L2 norm
+    xr = rng.normal(size=(2, 4, 8, 16)).astype(np.float32)
+    ang = rng.uniform(0, 2 * np.pi, size=(8, 8)).astype(np.float32)
+    xr_rot = interleaved_rope_ref(xr, np.cos(ang), np.sin(ang))
+    assert_parity(
+        np.linalg.norm(xr_rot, axis=-1),
+        np.linalg.norm(xr, axis=-1),
+        atol=1e-5,
+        rtol=1e-5,
+        label="interleaved_rope_norm",
+    )
+
+    # Linear + CE matches log(V) on zero weights with ignore_index support
+    hx = rng.normal(size=(4, 16)).astype(np.float32)
+    w_zero = np.zeros((32, 16), dtype=np.float32)
+    tgt = np.array([0, 5, -100, 17], dtype=np.int64)
+    loss_zero = linear_cross_entropy_ref(hx, w_zero, tgt, ignore_index=-100)
+    assert float(loss_zero) == pytest.approx(np.log(32.0), abs=1e-5)
+
+    # Lazy triton subpackage imports cleanly even on CPU-only dev boxes
+    import model1.kernels.triton as triton_kernels
+
+    assert isinstance(triton_kernels.HAS_TRITON, bool)
+    assert dispatch_kernel("ring_rms_norm", backend=Backend.CPU, framework=Framework.NUMPY) is ring_rms_norm_ref
+    assert dispatch_kernel("quat_swiglu", backend=Backend.CPU, framework=Framework.NUMPY) is quat_swiglu_ref

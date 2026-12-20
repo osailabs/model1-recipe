@@ -131,3 +131,146 @@ def causal_sdpa_ref(
     probs = probs / np.sum(probs, axis=-1, keepdims=True)
     out = np.matmul(probs, v64)
     return out.astype(orig_dtype)
+
+
+@register_kernel(
+    "ring_rms_norm",
+    backend=Backend.CPU,
+    framework=Framework.NUMPY,
+    priority=-100,
+    dtypes=("fp64", "fp32", "bf16"),
+    description="Reference float64-accumulated Ring-isolated RMSNorm",
+)
+def ring_rms_norm_ref(
+    x: np.ndarray,
+    ring_weights: np.ndarray,
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """Ring-local RMSNorm for `x [..., C * D_ring]` with `ring_weights [C, D_ring]`."""
+    orig_dtype = x.dtype
+    c_rings, d_ring = ring_weights.shape
+    x64 = x.reshape(*x.shape[:-1], c_rings, d_ring).astype(np.float64)
+    w64 = ring_weights.astype(np.float64)
+    inv_rms = 1.0 / np.sqrt(np.mean(x64 * x64, axis=-1, keepdims=True) + eps)
+    out = (x64 * inv_rms) * w64
+    return out.reshape(x.shape).astype(orig_dtype)
+
+
+@register_kernel(
+    "quat_swiglu",
+    backend=Backend.CPU,
+    framework=Framework.NUMPY,
+    priority=-100,
+    dtypes=("fp64", "fp32", "bf16"),
+    description="Reference float64-accumulated 4D Hamilton quaternion SwiGLU (0.5 * silu(u) *H v)",
+)
+def quat_swiglu_ref(uv: np.ndarray) -> np.ndarray:
+    """Variance-preserving Hamilton quaternion activation on packed `uv [..., 2 * D]`."""
+    orig_dtype = uv.dtype
+    d_dim = uv.shape[-1] // 2
+    if d_dim % 4 != 0:
+        raise ValueError(f"quat_swiglu_ref requires D divisible by 4, got {d_dim}")
+    u = uv[..., :d_dim].astype(np.float64)
+    v = uv[..., d_dim:].astype(np.float64)
+    a = (u / (1.0 + np.exp(-u))).reshape(*u.shape[:-1], d_dim // 4, 4)
+    b = v.reshape(*v.shape[:-1], d_dim // 4, 4)
+    a0, a1, a2, a3 = a[..., 0], a[..., 1], a[..., 2], a[..., 3]
+    b0, b1, b2, b3 = b[..., 0], b[..., 1], b[..., 2], b[..., 3]
+    out = 0.5 * np.stack(
+        [
+            a0 * b0 - a1 * b1 - a2 * b2 - a3 * b3,
+            a0 * b1 + a1 * b0 + a2 * b3 - a3 * b2,
+            a0 * b2 - a1 * b3 + a2 * b0 + a3 * b1,
+            a0 * b3 + a1 * b2 - a2 * b1 + a3 * b0,
+        ],
+        axis=-1,
+    )
+    return out.reshape(*uv.shape[:-1], d_dim).astype(orig_dtype)
+
+
+@register_kernel(
+    "block_attn_res",
+    backend=Backend.CPU,
+    framework=Framework.NUMPY,
+    priority=-100,
+    dtypes=("fp64", "fp32", "bf16"),
+    description="Reference float64-accumulated ring-isolated Block Attention Residual mix",
+)
+def block_attn_res_ref(
+    sources: np.ndarray,
+    q_weights: np.ndarray,
+    gamma: np.ndarray,
+    norm_weights: np.ndarray,
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """Depth-wise attention over `sources [S, ..., C * D_ring]`.
+
+    `q_weights`: `[C, D_ring]`, `gamma`: `[C]`, `norm_weights`: `[C, D_ring]`.
+    """
+    orig_dtype = sources.dtype
+    c_rings, d_ring = norm_weights.shape
+    v64 = sources.astype(np.float64)
+    vr = v64.reshape(v64.shape[0], -1, c_rings, d_ring)
+    inv_rms = 1.0 / np.sqrt(np.mean(vr * vr, axis=-1, keepdims=True) + eps)
+    kr = vr * inv_rms * norm_weights.astype(np.float64)[None, None, :, :]
+    q_eff = (q_weights.astype(np.float64) * gamma.astype(np.float64)[:, None])[None, None, :, :]
+    logits = np.sum(kr * q_eff, axis=(-2, -1)) / math.sqrt(float(d_ring))
+    logits = logits - np.max(logits, axis=0, keepdims=True)
+    probs = np.exp(logits)
+    probs = probs / np.sum(probs, axis=0, keepdims=True)
+    out = np.sum(probs[:, :, None] * v64.reshape(v64.shape[0], -1, c_rings * d_ring), axis=0)
+    return out.reshape(sources.shape[1:]).astype(orig_dtype)
+
+
+@register_kernel(
+    "interleaved_rope",
+    backend=Backend.CPU,
+    framework=Framework.NUMPY,
+    priority=-100,
+    dtypes=("fp64", "fp32", "bf16"),
+    description="Reference float64-accumulated interleaved even/odd RoPE",
+)
+def interleaved_rope_ref(x: np.ndarray, cos: np.ndarray, sin: np.ndarray) -> np.ndarray:
+    """Apply interleaved (even/odd) rotary embedding to `x [..., T, D]` with `cos/sin [T, D//2]`."""
+    orig_dtype = x.dtype
+    x64 = x.astype(np.float64)
+    c = cos.astype(np.float64)
+    s = sin.astype(np.float64)
+    while c.ndim < x64.ndim:
+        c = np.expand_dims(c, axis=0)
+        s = np.expand_dims(s, axis=0)
+    x1 = x64[..., ::2]
+    x2 = x64[..., 1::2]
+    out = np.empty_like(x64)
+    out[..., ::2] = x1 * c - x2 * s
+    out[..., 1::2] = x1 * s + x2 * c
+    return out.astype(orig_dtype)
+
+
+@register_kernel(
+    "linear_cross_entropy",
+    backend=Backend.CPU,
+    framework=Framework.NUMPY,
+    priority=-100,
+    dtypes=("fp64", "fp32", "bf16"),
+    description="Reference float64-accumulated Linear + Cross-Entropy loss",
+)
+def linear_cross_entropy_ref(
+    x: np.ndarray,
+    weight: np.ndarray,
+    targets: np.ndarray,
+    ignore_index: int = -100,
+) -> np.ndarray:
+    """Compute mean cross-entropy loss of `x @ weight.T` against `targets`."""
+    x2 = x.reshape(-1, x.shape[-1]).astype(np.float64)
+    w2 = weight.astype(np.float64)
+    y = targets.reshape(-1).astype(np.int64)
+    valid = y != ignore_index
+    if not np.any(valid):
+        return np.asarray(0.0, dtype=np.float32)
+    logits = x2[valid] @ w2.T
+    m = np.max(logits, axis=-1, keepdims=True)
+    lse = m.squeeze(-1) + np.log(np.sum(np.exp(logits - m), axis=-1))
+    yv = y[valid]
+    tgt_logits = logits[np.arange(yv.shape[0]), yv]
+    return np.asarray(np.mean(lse - tgt_logits), dtype=np.float32)

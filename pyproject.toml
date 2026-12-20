@@ -121,5 +121,9 @@ mypy_path = [
 ]
 
 [[tool.mypy.overrides]]
-module = ["pyarrow", "pyarrow.*", "jax", "jax.*", "optax", "optax.*"]
+module = ["pyarrow", "pyarrow.*", "jax", "jax.*", "optax", "optax.*", "torch", "torch.*", "triton", "triton.*"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["model1.kernels.triton.*"]
+disallow_untyped_defs = false
