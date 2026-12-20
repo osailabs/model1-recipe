@@ -52,6 +52,13 @@ from experiments.seed_v0_cpt.model import SeedV0Model
 from experiments.seed_v0_cpt.optim import BatchedMuonAdamW
 from experiments.seed_v0_cpt.ple import PerLayerEmbeddingBank, PLEConfig
 from experiments.seed_v0_cpt.tokenizer import Model1Tokenizer64K
+from experiments.seed_v0_cpt.train_cpt import (
+    DEFAULT_DOMAIN_REPOS,
+    StreamingHFMixLoader,
+    build_eval_batches,
+    discover_domain_pools,
+    evaluate_domains,
+)
 from experiments.seed_v0_cpt.vision_jepa import (
     VISION_END_ID,
     VISION_PATCH_ID,
@@ -182,7 +189,7 @@ def _extract_image_text_pairs(
                 convs = row.get("conversations") or []
                 if not img_bytes or not convs:
                     continue
-                prompt = "Describe this image in detail."
+                prompt = ""
                 target = ""
                 for turn in convs:
                     frm = str(turn.get("from", "")).lower()
@@ -218,8 +225,14 @@ def _extract_image_text_pairs(
                 turn = texts[0]
                 prompt = str(turn.get("user", "")).replace("<image>", "").strip()
                 target = str(turn.get("assistant", "")).strip()
-                if not prompt:
-                    prompt = "Describe this image."
+                # Treat generic captioning prompts as pure image->caption continuation for base pretraining
+                low_p = prompt.lower()
+                if (not prompt) or (
+                    len(prompt) < 80
+                    and any(k in low_p for k in ("describe", "caption", "what do you see", "detail"))
+                    and "?" not in prompt
+                ):
+                    prompt = ""
                 if len(target) >= 8:
                     pairs.append((img_bytes, prompt, target))
                     if max_rows is not None and len(pairs) >= max_rows:
@@ -264,9 +277,11 @@ def _pack_multimodal_batch(
     txt_ids = np.full((b_size, max_text_len), pad_id, dtype=np.int64)
     txt_mask = np.zeros((b_size, max_text_len), dtype=np.bool_)
 
-    prompts = [f"User: {p}\nAssistant: " for _, p, _ in decoded]
+    prompts = [f"Question: {p}\nAnswer: " if p else "" for _, p, _ in decoded]
     targets_str = [t for _, _, t in decoded]
-    p_toks_list = tokenizer.encode_ordinary_batch(prompts, num_threads=8)
+    p_toks_list = [
+        tokenizer.encode_ordinary(pr) if pr else [] for pr in prompts
+    ]
     t_toks_list = tokenizer.encode_ordinary_batch(targets_str, num_threads=8)
 
     for i, (p_toks, t_toks) in enumerate(zip(p_toks_list, t_toks_list, strict=True)):
@@ -371,6 +386,14 @@ class StreamingHFVisionLoader:
                         cache_dir=str(self.cache_dir),
                     )
                     pairs = _extract_image_text_pairs(lp, pool.spec)
+                    # Evict cached train shard immediately after reading to keep SSD usage minimal
+                    try:
+                        real_p = Path(lp).resolve()
+                        Path(lp).unlink(missing_ok=True)
+                        if real_p.exists() and str(real_p).startswith(str(self.cache_dir.resolve())):
+                            real_p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                     rng.shuffle(pairs)
 
                     for i in range(0, len(pairs), 256):
@@ -532,8 +555,9 @@ def evaluate_vision_jepa(
                 b["images"], z_txt, z_txt_tgt, text_mask=b["txt_mask"]
             )
 
-            # Image -> Text retrieval R@1 and R@5 in shared 192-d JEPA space
-            v_vec = F.normalize(z_vis.float().mean(dim=1), dim=-1, eps=1e-6)
+            # Image -> Text retrieval R@1 and R@5 using cross-attended JEPA predictor `pred_t`
+            pred_t = vbridge.predict_text_latent(z_vis)
+            v_vec = F.normalize(pred_t.float(), dim=-1, eps=1e-6)
             w_m = b["txt_mask"].float().unsqueeze(-1)
             t_pool = (z_txt.float() * w_m).sum(dim=1) / w_m.sum(dim=1).clamp_min(1.0)
             t_vec = F.normalize(t_pool, dim=-1, eps=1e-6)
@@ -594,8 +618,7 @@ def sample_caption_preview(
         vis_embeds, _, _ = vbridge.encode_for_trunk(imgs)
     n_vis = vis_embeds.shape[1]
 
-    prompt_ids = tokenizer.encode_ordinary("User: Describe this image.\nAssistant: ")
-    prefix = [VISION_START_ID, *([VISION_PATCH_ID] * n_vis), VISION_END_ID, *prompt_ids]
+    prefix = [VISION_START_ID, *([VISION_PATCH_ID] * n_vis), VISION_END_ID]
     seq = torch.tensor(prefix, device=device, dtype=torch.long).unsqueeze(0).expand(n_samples, -1).clone()
 
     for _ in range(max_new_tokens):
@@ -657,6 +680,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--w-xm-jepa", type=float, default=1.0)
     p.add_argument("--attach-ple", action="store_true")
     p.add_argument("--ple-dim", type=int, default=64)
+    p.add_argument(
+        "--unfreeze-after",
+        type=int,
+        default=0,
+        help="When stage=align, automatically transition to joint training (unfreeze backbone+PLE) after N steps",
+    )
+    p.add_argument(
+        "--text-interleave-every",
+        type=int,
+        default=4,
+        help="During joint stage, run 1 pure-text OSAILABS CPT+JEPA step every K vision steps (0 disables)",
+    )
     p.add_argument("--decode-workers", type=int, default=16)
     p.add_argument("--log-every", type=int, default=50)
     p.add_argument("--eval-every", type=int, default=500)
@@ -729,21 +764,58 @@ def main() -> int:
         f"max_text_len={args.max_text_len}"
     )
 
-    # Configure trainability by stage
+    # Configure trainability by stage (supports automatic Stage 1 align -> Stage 2 joint unfreeze!)
+    backbone_unfrozen = args.stage == "joint"
     model_opt: BatchedMuonAdamW | None = None
-    if args.stage == "align":
+    jepa_opt: torch.optim.Optimizer | None = None
+    text_loader: StreamingHFMixLoader | None = None
+    text_eval_data: dict[str, tuple[np.ndarray, float]] = {}
+
+    def enable_joint_training() -> None:
+        nonlocal backbone_unfrozen, model_opt, jepa_opt, text_loader, text_eval_data
+        backbone_unfrozen = True
+        for p in model.parameters():
+            p.requires_grad_(True)
+        for p in jepa_head.parameters():
+            p.requires_grad_(True)
+        if jepa_head.target_proj is not None:
+            for p in jepa_head.target_proj.parameters():
+                p.requires_grad_(False)
+        model.train()
+        jepa_head.train()
+        model_opt = BatchedMuonAdamW(model, lr_muon=args.lr_muon, lr_adamw=args.lr_adamw)
+        jepa_opt = torch.optim.AdamW(
+            [p for p in jepa_head.parameters() if p.requires_grad],
+            lr=args.lr_vision,
+            betas=(0.9, 0.95),
+            weight_decay=0.01,
+        )
+        if args.text_interleave_every > 0 and text_loader is None:
+            t_pools = discover_domain_pools(DEFAULT_DOMAIN_REPOS)
+            text_eval_data = build_eval_batches(
+                t_pools, tokenizer, seq_len=256, eval_tokens_per_domain=65536, cache_dir=args.work_dir / "hf_cache"
+            )
+            text_loader = StreamingHFMixLoader(
+                t_pools,
+                tokenizer,
+                seq_len=256,
+                batch_size=args.batch_size,
+                seed=args.seed + 7,
+                tok_threads=12,
+                cache_dir=args.work_dir / "hf_cache",
+            )
+            t_base = evaluate_domains(model, text_eval_data, device=device, n_loops=2)
+            print(f"  [Joint Stage Text Baseline R2] {json.dumps(t_base.get('mean'))}", flush=True)
+
+    if backbone_unfrozen:
+        enable_joint_training()
+    else:
         for p in model.parameters():
             p.requires_grad_(False)
         for p in jepa_head.parameters():
             p.requires_grad_(False)
         model.eval()
         jepa_head.eval()
-    else:
-        for p in model.parameters():
-            p.requires_grad_(True)
-        model.train()
-        jepa_head.train()
-        model_opt = BatchedMuonAdamW(model, lr_muon=args.lr_muon, lr_adamw=args.lr_adamw)
 
     vis_params = [p for p in vbridge.parameters() if p.requires_grad]
     vis_opt = torch.optim.AdamW(vis_params, lr=args.lr_vision, betas=(0.9, 0.95), weight_decay=0.01)
@@ -819,26 +891,49 @@ def main() -> int:
     use_bf16 = device.type == "cuda"
     t0 = time.perf_counter()
     images_seen = 0
+    text_tokens_seen = 0
     last_eval = base_metrics
 
     try:
         for step_i in range(1, args.steps + 1):
+            if (
+                not backbone_unfrozen
+                and args.unfreeze_after > 0
+                and step_i == args.unfreeze_after + 1
+            ):
+                print(
+                    f"\n>>> Transitioning Stage 1 (align) -> Stage 2 (joint + PLE + text interleave) at step {step_i}!",
+                    flush=True,
+                )
+                enable_joint_training()
+
             lr_s = cosine_warmup_scale(step_i - 1, args.steps, args.warmup_steps, min_ratio=0.1)
             for pg in vis_opt.param_groups:
                 pg["lr"] = args.lr_vision * lr_s
             if model_opt is not None:
-                model_opt.set_lr_scale(lr_s)
+                # Warmup backbone LR smoothly over 150 steps after unfreezing
+                unfreeze_s = (
+                    min(1.0, float(step_i - args.unfreeze_after) / 150.0)
+                    if args.unfreeze_after > 0
+                    else 1.0
+                )
+                model_opt.set_lr_scale(lr_s * unfreeze_s)
+            if jepa_opt is not None:
+                for pg in jepa_opt.param_groups:
+                    pg["lr"] = args.lr_vision * lr_s
 
             vis_opt.zero_grad(set_to_none=True)
             if model_opt is not None:
                 model_opt.zero_grad(set_to_none=True)
+            if jepa_opt is not None:
+                jepa_opt.zero_grad(set_to_none=True)
 
             b = loader.next_batch(device)
             images_seen += int(b["images"].shape[0])
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                 # 1. Leak-free pure-text JEPA anchor latents
-                if args.stage == "align":
+                if not backbone_unfrozen:
                     with torch.no_grad():
                         _, txt_partial = model.run_trunk(b["txt_ids"], n_loops=2)
                         z_txt_on = jepa_head.state_proj(txt_partial)
@@ -890,6 +985,36 @@ def main() -> int:
                 nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
                 model_opt.step()
                 model.update_moe_load_balance_()
+            if jepa_opt is not None:
+                nn.utils.clip_grad_norm_(jepa_head.parameters(), args.grad_clip)
+                jepa_opt.step()
+                jepa_head.ema_update_()
+
+            # Interleaved pure-text OSAILABS CPT + PLE + Text-JEPA step during Stage 2
+            if (
+                backbone_unfrozen
+                and text_loader is not None
+                and model_opt is not None
+                and args.text_interleave_every > 0
+                and step_i % args.text_interleave_every == 0
+            ):
+                model_opt.zero_grad(set_to_none=True)
+                if jepa_opt is not None:
+                    jepa_opt.zero_grad(set_to_none=True)
+                tx, ty = text_loader.next_batch(device)
+                text_tokens_seen += int(ty.numel())
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                    th_vocab, t_partial = model.run_trunk(tx, n_loops=2)
+                    t_ce = chunked_linear_ce(th_vocab, model._lm_head_weight(), ty)
+                    t_jepa, _ = jepa_head.compute_jepa_losses(model, tx, ty, t_partial)
+                    (t_ce + t_jepa).backward()
+                nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                model_opt.step()
+                model.update_moe_load_balance_()
+                if jepa_opt is not None:
+                    nn.utils.clip_grad_norm_(jepa_head.parameters(), args.grad_clip)
+                    jepa_opt.step()
+                    jepa_head.ema_update_()
 
             if step_i % args.log_every == 0 or step_i == 1:
                 elapsed = max(1e-3, time.perf_counter() - t0)
@@ -918,6 +1043,10 @@ def main() -> int:
                 last_eval = evaluate_vision_jepa(
                     model, jepa_head, vbridge, eval_batches, device=device, n_loops=2
                 )
+                if text_eval_data:
+                    t_ev = evaluate_domains(model, text_eval_data, device=device, n_loops=2)
+                    last_eval["text_mean_loss"] = t_ev.get("mean", {}).get("loss", 0.0)
+                    last_eval["text_mean_bpb"] = t_ev.get("mean", {}).get("bpb", 0.0)
                 print(f"  [EVAL step={step_i}] {json.dumps(last_eval)}", flush=True)
                 if eval_batches:
                     gens = sample_caption_preview(
@@ -936,8 +1065,13 @@ def main() -> int:
         save_and_push(args.steps, images_seen, last_eval)
     finally:
         loader.close()
+        if text_loader is not None:
+            text_loader.close()
 
-    print(f"DONE Vision-JEPA [{args.run_tag}]: {images_seen:,} images | final={json.dumps(last_eval)}")
+    print(
+        f"DONE Vision-JEPA [{args.run_tag}]: {images_seen:,} images, "
+        f"+{text_tokens_seen:,} text tok | final={json.dumps(last_eval)}"
+    )
     return 0
 
 

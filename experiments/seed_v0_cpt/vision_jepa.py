@@ -60,7 +60,7 @@ class VisionJepaConfig:
     w_img_jepa: float = 1.0
     w_v2t_jepa: float = 1.0
     w_t2v_jepa: float = 1.0
-    w_align_nce: float = 0.25
+    w_align_nce: float = 1.0
     w_joint_sigreg: float = 0.02
     # Ring-isolated trunk connector geometry
     n_rings: int = 1
@@ -270,13 +270,13 @@ class VisualToTrunkConnector(nn.Module):
         self.proj_rings = nn.ModuleList()
         self.ring_alphas = nn.ParameterList()
         for c in range(n_rings):
-            proj = nn.Sequential(
-                nn.Linear(self.d_in, d_ring, bias=False),
-                nn.GELU(),
-                nn.Linear(d_ring, d_ring, bias=False),
-            )
+            l1 = nn.Linear(self.d_in, d_ring, bias=False)
+            l2 = nn.Linear(d_ring, d_ring, bias=False)
+            nn.init.normal_(l1.weight, std=0.02)
+            nn.init.normal_(l2.weight, std=0.02)
+            proj = nn.Sequential(l1, nn.GELU(), l2)
             self.proj_rings.append(proj)
-            self.ring_alphas.append(nn.Parameter(torch.ones(1) if c == 0 else torch.zeros(1)))
+            self.ring_alphas.append(nn.Parameter(torch.full((1,), 0.25) if c == 0 else torch.zeros(1)))
 
     def grow_rings_(self, delta_c: int) -> list[tuple[nn.Parameter, str]]:
         dev = self.in_norm.weight.device
@@ -379,6 +379,11 @@ class VisionJepaBridge(nn.Module):
         trunk_embeds = self.trunk_connector(merged, z_vis_merged)
         return trunk_embeds, z_vis_merged, patch_feats
 
+    def predict_text_latent(self, z_vis_merged: torch.Tensor) -> torch.Tensor:
+        """Cross-attend visual patch latents -> predicted semantic text latent `[B, d_jepa]`."""
+        b = z_vis_merged.shape[0]
+        return self.v2t_predictor(self.v2t_query.expand(b, 1, -1), z_vis_merged).squeeze(1)
+
     def compute_image_jepa_loss(self, images: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
         """Self-supervised Image-Space I-JEPA on unlabeled images (masked spatial latent prediction)."""
         patches, rp, cp, gh, gw = self.vision_encoder.patchify(images)
@@ -460,9 +465,9 @@ class VisionJepaBridge(nn.Module):
             F.layer_norm(z_vis_pool_tgt.float(), (self.cfg.d_jepa,)),
         )
 
-        # 3. Contrastive cross-modal anchor (prevents trivial constant alignment when B >= 2)
+        # 3. Contrastive cross-modal anchor using cross-attended `pred_t` vs pooled text latent
         if b >= 2:
-            v_vec = F.normalize(z_vis.float().mean(dim=1), dim=-1, eps=1e-6)
+            v_vec = F.normalize(pred_t.squeeze(1).float(), dim=-1, eps=1e-6)
             if text_mask is not None:
                 w_m = text_mask.float().unsqueeze(-1)
                 t_raw = (z_text_online.float() * w_m).sum(dim=1) / w_m.sum(dim=1).clamp_min(1.0)
