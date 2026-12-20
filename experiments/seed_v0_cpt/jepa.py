@@ -1,0 +1,452 @@
+"""Separable Multi-Span EMA-JEPA + Latent Dynamics Head with SafeTensors I/O.
+
+Preserves exact weight-key and mathematical parity with `jepa_head.safetensors` (`2.73M` params):
+  - Multi-block future latent predictor (`block_spans=((1,5), (5,13), (13,21))`) with EMA targets
+  - 17-knot FP32 Isotropic Gaussian characteristic-function regularizer (anti-collapse)
+  - Action-conditioned causal AdaLN-Zero forward latent predictor
+  - Shared local/goal latent-intent actor with hybrid continuous + strided discrete supervision
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from experiments.seed_v0_cpt.kernels import chunked_linear_ce
+from experiments.seed_v0_cpt.model import SeedV0Model
+
+
+def _modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    return x * (1.0 + scale) + shift
+
+
+class IsotropicGaussianReg(nn.Module):
+    """17-knot FP32 characteristic-function regularizer against isotropic N(0, I)."""
+
+    def __init__(self, knots: int = 17, num_proj: int = 256, min_group_samples: int = 128) -> None:
+        super().__init__()
+        self.num_proj = int(num_proj)
+        self.min_group_samples = int(min_group_samples)
+        t = torch.linspace(0.0, 3.0, knots, dtype=torch.float32)
+        dt = 3.0 / float(knots - 1)
+        weights = torch.full((knots,), 2.0 * dt, dtype=torch.float32)
+        weights[0] = dt
+        weights[-1] = dt
+        window = torch.exp(-t.square() / 2.0)
+        self.register_buffer("t", t)
+        self.register_buffer("phi", window)
+        self.register_buffer("weights", weights * window)
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        z32 = z.float()
+        if z32.ndim == 3:
+            b, t_len, d = z32.shape
+            g_t = max(1, min(t_len, (self.min_group_samples + b - 1) // max(1, b)))
+            n_groups = max(1, t_len // g_t)
+            use_t = n_groups * g_t
+            proj32 = (
+                z32[:, :use_t, :]
+                .reshape(b, n_groups, g_t, d)
+                .permute(1, 0, 2, 3)
+                .reshape(n_groups, b * g_t, d)
+            )
+        elif z32.ndim == 2:
+            proj32 = z32.unsqueeze(0)
+        else:
+            raise ValueError(f"Expected 2D or 3D tensor, got {tuple(z.shape)}")
+
+        directions = torch.randn(proj32.size(-1), self.num_proj, device=proj32.device, dtype=torch.float32)
+        directions = directions / directions.norm(p=2, dim=0).clamp_min(1e-8)
+        x_t = (proj32 @ directions).unsqueeze(-1) * self.t
+        err = (x_t.cos().mean(dim=-3) - self.phi).square() + (x_t.sin().mean(dim=-3)).square()
+        return ((err @ self.weights) * float(proj32.size(-2))).mean()
+
+
+class _CausalSelfAttention(nn.Module):
+    def __init__(self, dim: int, heads: int = 4, dim_head: int = 48) -> None:
+        super().__init__()
+        inner = heads * dim_head
+        self.heads = heads
+        self.dim_head = dim_head
+        self.norm = nn.LayerNorm(dim)
+        self.to_qkv = nn.Linear(dim, 3 * inner, bias=False)
+        self.to_out: nn.Module = nn.Linear(inner, dim, bias=False) if inner != dim else nn.Identity()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, t, _ = x.shape
+        qkv = self.to_qkv(self.norm(x)).chunk(3, dim=-1)
+        q, k, v = (u.view(b, t, self.heads, self.dim_head).transpose(1, 2) for u in qkv)
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        return self.to_out(y.transpose(1, 2).contiguous().view(b, t, -1))
+
+
+class _AdaLNConditionalBlock(nn.Module):
+    def __init__(self, dim: int, heads: int = 4, dim_head: int = 48, mlp_mult: int = 2) -> None:
+        super().__init__()
+        self.norm1 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
+        self.norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
+        self.attn = _CausalSelfAttention(dim, heads=heads, dim_head=dim_head)
+        self.mlp = nn.Sequential(
+            nn.Linear(dim, dim * mlp_mult), nn.GELU(), nn.Linear(dim * mlp_mult, dim)
+        )
+        self.modulation = nn.Sequential(nn.SiLU(), nn.Linear(dim, 6 * dim))
+        nn.init.zeros_(self.modulation[-1].weight)
+        nn.init.zeros_(self.modulation[-1].bias)
+
+    def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        s_a, sc_a, g_a, s_m, sc_m, g_m = self.modulation(cond).chunk(6, dim=-1)
+        x = x + g_a * self.attn(_modulate(self.norm1(x), s_a, sc_a))
+        x = x + g_m * self.mlp(_modulate(self.norm2(x), s_m, sc_m))
+        return x
+
+
+class CausalLatentPredictor(nn.Module):
+    def __init__(
+        self, d_jepa: int = 192, d_act: int = 128, depth: int = 2, heads: int = 4, predict_residual: bool = True
+    ) -> None:
+        super().__init__()
+        self.predict_residual = bool(predict_residual)
+        self.cond_proj = nn.Sequential(
+            nn.Linear(d_act, d_jepa), nn.SiLU(), nn.Linear(d_jepa, d_jepa)
+        )
+        self.blocks = nn.ModuleList(
+            [_AdaLNConditionalBlock(d_jepa, heads=heads, dim_head=d_jepa // heads, mlp_mult=2) for _ in range(depth)]
+        )
+        self.out_norm = nn.LayerNorm(d_jepa)
+        self.out_proj = nn.Linear(d_jepa, d_jepa)
+
+    def forward(self, z: torch.Tensor, act_emb: torch.Tensor) -> torch.Tensor:
+        cond = self.cond_proj(act_emb)
+        h = z
+        for blk in self.blocks:
+            h = blk(h, cond)
+        delta = self.out_proj(self.out_norm(h))
+        return (z + delta) if self.predict_residual else delta
+
+
+class MultiBlockFuturePredictor(nn.Module):
+    def __init__(
+        self, d_jepa: int = 192, n_blocks: int = 3, hidden_dim: int = 384, depth: int = 2
+    ) -> None:
+        super().__init__()
+        self.d_jepa = int(d_jepa)
+        self.n_blocks = int(n_blocks)
+        self.block_queries = nn.Parameter(torch.randn(n_blocks, d_jepa) * 0.02)
+        self.in_norm = nn.LayerNorm(d_jepa)
+        self.mod_layers = nn.ModuleList()
+        self.ffn_layers = nn.ModuleList()
+        for _ in range(depth):
+            mod = nn.Sequential(nn.SiLU(), nn.Linear(d_jepa, 3 * d_jepa))
+            nn.init.zeros_(mod[-1].weight)
+            nn.init.zeros_(mod[-1].bias)
+            self.mod_layers.append(mod)
+            self.ffn_layers.append(
+                nn.Sequential(
+                    nn.LayerNorm(d_jepa, elementwise_affine=False, eps=1e-6),
+                    nn.Linear(d_jepa, hidden_dim),
+                    nn.GELU(),
+                    nn.Linear(hidden_dim, d_jepa),
+                )
+            )
+        self.out_norm = nn.LayerNorm(d_jepa)
+        self.out_proj = nn.Linear(d_jepa, d_jepa)
+
+    def forward_block(self, z_ctx: torch.Tensor, block_idx: int) -> torch.Tensor:
+        q = self.block_queries[block_idx].to(dtype=z_ctx.dtype)
+        q_exp = q.view(*([1] * (z_ctx.ndim - 1)), self.d_jepa)
+        h = self.in_norm(z_ctx) + q_exp
+        for mod, ffn in zip(self.mod_layers, self.ffn_layers, strict=False):
+            shift, scale, gate = mod(q_exp).chunk(3, dim=-1)
+            h = h + gate * ffn(_modulate(h, shift, scale))
+        return z_ctx + self.out_proj(self.out_norm(h))
+
+    def forward_all(self, z_ctx: torch.Tensor) -> list[torch.Tensor]:
+        return [self.forward_block(z_ctx, k) for k in range(self.n_blocks)]
+
+
+class LatentIntentActor(nn.Module):
+    def __init__(
+        self,
+        d_jepa: int = 192,
+        d_act: int = 128,
+        d_vocab: int = 256,
+        hidden_dim: int = 512,
+        depth: int = 2,
+        enable_discrete: bool = True,
+        min_log_std: float = -5.0,
+        max_log_std: float = 2.0,
+    ) -> None:
+        super().__init__()
+        self.min_log_std = float(min_log_std)
+        self.max_log_std = float(max_log_std)
+        in_dim = 3 * d_jepa + d_act
+        layers: list[nn.Module] = [nn.Linear(in_dim, hidden_dim), nn.LayerNorm(hidden_dim), nn.GELU()]
+        for _ in range(max(0, depth - 1)):
+            layers.extend([nn.Linear(hidden_dim, hidden_dim), nn.LayerNorm(hidden_dim), nn.GELU()])
+        self.trunk = nn.Sequential(*layers)
+        self.cont_head = nn.Linear(hidden_dim, 2 * d_act)
+        self.disc_head: nn.Linear | None = nn.Linear(hidden_dim, d_vocab) if enable_discrete else None
+
+    def forward(
+        self, z: torch.Tensor, intent: torch.Tensor, prev_act_emb: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        feats = torch.cat([z, intent, z * intent, prev_act_emb], dim=-1)
+        h = self.trunk(feats)
+        mean, log_std = self.cont_head(h).chunk(2, dim=-1)
+        log_std = log_std.clamp(self.min_log_std, self.max_log_std)
+        h_disc = self.disc_head(h) if self.disc_head is not None else None
+        return mean, log_std, h_disc
+
+
+@dataclass
+class MultiSpanJepaConfig:
+    d_model: int = 256
+    d_vocab: int = 256
+    d_jepa: int = 192
+    d_act: int = 128
+    block_spans: tuple[tuple[int, int], ...] = ((1, 5), (5, 13), (13, 21))
+    block_hidden: int = 384
+    block_depth: int = 2
+    goal_block_idx: int = 1
+    use_ema_target: bool = True
+    ema_tau: float = 0.996
+    predictor_depth: int = 2
+    predictor_heads: int = 4
+    actor_hidden: int = 512
+    actor_depth: int = 2
+    goal_horizon: int = 8
+    intent_mode: str = "goal_displacement"
+    action_mode: str = "hybrid"
+    discrete_stride: int = 2
+    sigreg_knots: int = 17
+    sigreg_num_proj: int = 256
+    w_jepa_total: float = 0.4
+    w_block: float = 1.5
+    w_forward: float = 0.5
+    w_sigreg: float = 0.015
+    w_local: float = 0.1
+    w_goal: float = 0.05
+    w_disc_scale: float = 0.25
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> MultiSpanJepaConfig:
+        d = dict(raw)
+        if "block_spans" in d:
+            d["block_spans"] = tuple((int(a), int(b)) for a, b in d["block_spans"])
+        valid = {f for f in cls.__dataclass_fields__}
+        return cls(**{k: v for k, v in d.items() if k in valid})
+
+
+def pool_future_blocks(
+    z_tgt: torch.Tensor, block_spans: Sequence[tuple[int, int]], m_len: int
+) -> list[torch.Tensor]:
+    b, t_len, d = z_tgt.shape
+    csum = torch.zeros((b, t_len + 1, d), device=z_tgt.device, dtype=torch.float32)
+    csum[:, 1:, :] = torch.cumsum(z_tgt.float(), dim=1)
+    idx_base = torch.arange(m_len, device=z_tgt.device, dtype=torch.long)
+    pooled: list[torch.Tensor] = []
+    for s_off, e_off in block_spans:
+        s_idx = (idx_base + int(s_off)).clamp_max(t_len - 1)
+        e_idx = (idx_base + int(e_off)).clamp_max(t_len)
+        width = (e_idx - s_idx).clamp_min(1).to(torch.float32).view(1, m_len, 1)
+        pooled.append(((csum[:, e_idx, :] - csum[:, s_idx, :]) / width).to(dtype=z_tgt.dtype))
+    return pooled
+
+
+class MultiSpanJepaHead(nn.Module):
+    """Training-time multi-span EMA-JEPA + latent-intent auxiliary head (0 inference overhead)."""
+
+    def __init__(self, cfg: MultiSpanJepaConfig) -> None:
+        super().__init__()
+        self.cfg = copy.deepcopy(cfg)
+        self.state_proj = nn.Sequential(
+            nn.LayerNorm(cfg.d_model),
+            nn.Linear(cfg.d_model, cfg.d_jepa),
+            nn.GELU(),
+            nn.Linear(cfg.d_jepa, cfg.d_jepa),
+        )
+        if cfg.use_ema_target:
+            self.target_proj: nn.Module | None = copy.deepcopy(self.state_proj)
+            for p in self.target_proj.parameters():
+                p.requires_grad_(False)
+        else:
+            self.target_proj = None
+
+        self.action_enc = nn.Sequential(
+            nn.LayerNorm(cfg.d_model),
+            nn.Linear(cfg.d_model, cfg.d_act),
+            nn.SiLU(),
+            nn.Linear(cfg.d_act, cfg.d_act),
+        )
+        self.bos_act_emb = nn.Parameter(torch.zeros(1, 1, cfg.d_act))
+        self.block_predictor = MultiBlockFuturePredictor(
+            d_jepa=cfg.d_jepa,
+            n_blocks=len(cfg.block_spans),
+            hidden_dim=cfg.block_hidden,
+            depth=cfg.block_depth,
+        )
+        self.predictor = CausalLatentPredictor(
+            d_jepa=cfg.d_jepa,
+            d_act=cfg.d_act,
+            depth=cfg.predictor_depth,
+            heads=cfg.predictor_heads,
+            predict_residual=True,
+        )
+        self.actor = LatentIntentActor(
+            d_jepa=cfg.d_jepa,
+            d_act=cfg.d_act,
+            d_vocab=cfg.d_vocab,
+            hidden_dim=cfg.actor_hidden,
+            depth=cfg.actor_depth,
+            enable_discrete=(cfg.action_mode in ("discrete", "hybrid")),
+        )
+        self.sigreg = IsotropicGaussianReg(knots=cfg.sigreg_knots, num_proj=cfg.sigreg_num_proj)
+
+    @torch.no_grad()
+    def ema_update_(self, tau: float | None = None) -> None:
+        if self.target_proj is None:
+            return
+        t_val = float(self.cfg.ema_tau if tau is None else tau)
+        for p_t, p_s in zip(self.target_proj.parameters(), self.state_proj.parameters(), strict=False):
+            p_t.data.mul_(t_val).add_(p_s.data, alpha=1.0 - t_val)
+
+    @staticmethod
+    def _gaussian_nll(mean: torch.Tensor, log_std: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        m32, ls32, t32 = mean.float(), log_std.float(), target.float()
+        return 0.5 * ((t32 - m32).square() * torch.exp(-2.0 * ls32) + 2.0 * ls32).mean(dim=-1)
+
+    def compute_jepa_losses(
+        self,
+        model: SeedV0Model,
+        idx: torch.Tensor,
+        targets: torch.Tensor,
+        trunk_hidden: torch.Tensor,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        cfg = self.cfg
+        z = self.state_proj(trunk_hidden)
+        t_len = z.size(1)
+
+        max_end = max(e for _, e in cfg.block_spans)
+        m_blk = max(1, t_len - max_end) if t_len > max_end else max(1, t_len - 2)
+        with torch.no_grad():
+            z_tgt = (
+                self.target_proj(trunk_hidden.detach())
+                if self.target_proj is not None
+                else self.state_proj(trunk_hidden.detach())
+            )
+            blk_targets = pool_future_blocks(z_tgt, cfg.block_spans, m_blk)
+
+        blk_preds = self.block_predictor.forward_all(z[:, :m_blk])
+        loss_block = torch.stack(
+            [
+                F.smooth_l1_loss(
+                    F.layer_norm(yp.float(), (cfg.d_jepa,)),
+                    F.layer_norm(yt.detach().float(), (cfg.d_jepa,)),
+                )
+                for yp, yt in zip(blk_preds, blk_targets, strict=False)
+            ]
+        ).mean()
+
+        with torch.no_grad():
+            cur_tok_emb = model._embed_tokens(idx).detach()
+            tgt_tok_emb = model._embed_tokens(targets).detach()
+        act_prev = self.action_enc(cur_tok_emb)
+        act_curr = self.action_enc(tgt_tok_emb)
+
+        z_pred = self.predictor(z[:, :-1], act_curr[:, :-1])
+        loss_fwd = (z_pred.float() - z[:, 1:].float()).square().mean()
+        loss_sigreg = self.sigreg(z)
+
+        g_idx = min(max(0, int(cfg.goal_block_idx)), len(blk_targets) - 1)
+        g_tgt = blk_targets[g_idx]
+        m_len = min(t_len - 1, g_tgt.size(1))
+        z_cur = z[:, :m_len]
+        m_local = z[:, 1 : m_len + 1] - z_cur
+        m_goal = g_tgt[:, :m_len].detach() - z_cur
+        if cfg.intent_mode == "waypoint":
+            m_goal = m_goal / float(max(1, cfg.goal_horizon))
+
+        prev_a = act_prev[:, :m_len]
+        tgt_a_cont = act_curr[:, :m_len].detach()
+        tgt_toks = targets[:, :m_len]
+
+        b = z_cur.size(0)
+        mean_p, log_std_p, h_disc_p = self.actor(
+            torch.cat([z_cur, z_cur], dim=0),
+            torch.cat([m_local, m_goal], dim=0),
+            torch.cat([prev_a, prev_a], dim=0),
+        )
+
+        loss_local_cont = z.new_zeros((), dtype=torch.float32)
+        loss_goal_cont = z.new_zeros((), dtype=torch.float32)
+        if cfg.action_mode in ("continuous", "hybrid"):
+            loss_local_cont = self._gaussian_nll(mean_p[:b], log_std_p[:b], tgt_a_cont).mean()
+            loss_goal_cont = self._gaussian_nll(mean_p[b:], log_std_p[b:], tgt_a_cont).mean()
+
+        loss_local_disc = z.new_zeros((), dtype=torch.float32)
+        loss_goal_disc = z.new_zeros((), dtype=torch.float32)
+        if cfg.action_mode in ("discrete", "hybrid") and h_disc_p is not None:
+            stride = max(1, int(cfg.discrete_stride))
+            w_lm_det = model._lm_head_weight().detach()
+            y_s = tgt_toks[:, ::stride].contiguous()
+            loss_local_disc = chunked_linear_ce(
+                h_disc_p[:b, ::stride, :].contiguous(), w_lm_det, y_s
+            ).float()
+            loss_goal_disc = chunked_linear_ce(
+                h_disc_p[b:, ::stride, :].contiguous(), w_lm_det, y_s
+            ).float()
+
+        disc_s = float(cfg.w_disc_scale) if cfg.action_mode == "hybrid" else 1.0
+        loss_local = loss_local_cont + disc_s * loss_local_disc
+        loss_goal = loss_goal_cont + disc_s * loss_goal_disc
+        jepa_raw = (
+            float(cfg.w_block) * loss_block
+            + float(cfg.w_forward) * loss_fwd
+            + float(cfg.w_sigreg) * loss_sigreg
+            + float(cfg.w_local) * loss_local
+            + float(cfg.w_goal) * loss_goal
+        )
+        jepa_weighted = float(cfg.w_jepa_total) * jepa_raw
+        return jepa_weighted, {
+            "jepa_loss": float(jepa_weighted.detach().item()),
+            "block_sl1": float(loss_block.detach().item()),
+            "fwd_mse": float(loss_fwd.detach().item()),
+            "sigreg": float(loss_sigreg.detach().item()),
+            "local_loss": float(loss_local.detach().item()),
+            "goal_loss": float(loss_goal.detach().item()),
+        }
+
+    def save_safetensors(self, out_dir: str | Path) -> tuple[Path, Path]:
+        from safetensors.torch import save_file  # type: ignore[import-not-found]
+
+        dst = Path(out_dir)
+        dst.mkdir(parents=True, exist_ok=True)
+        wp = dst / "jepa_head.safetensors"
+        cp = dst / "jepa_head_config.json"
+        sd = {k: v.detach().cpu().contiguous() for k, v in self.state_dict().items()}
+        save_file(sd, str(wp))
+        cp.write_text(json.dumps(asdict(self.cfg), indent=2) + "\n", encoding="utf-8")
+        return wp, cp
+
+    @classmethod
+    def load_safetensors(
+        cls, ckpt_dir: str | Path, *, device: torch.device | str = "cpu"
+    ) -> MultiSpanJepaHead:
+        from safetensors.torch import load_file  # type: ignore[import-not-found]
+
+        root = Path(ckpt_dir)
+        cfg = MultiSpanJepaConfig.from_dict(
+            json.loads((root / "jepa_head_config.json").read_text(encoding="utf-8"))
+        )
+        head = cls(cfg)
+        sd = load_file(str(root / "jepa_head.safetensors"), device="cpu")
+        head.load_state_dict(sd, strict=True)
+        return head.to(device)

@@ -1,0 +1,228 @@
+"""Shape-batched 5-step Newton-Schulz Muon + Fused AdamW + High-LR Engram Optimizer."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+import torch.nn as nn
+
+from experiments.seed_v0_cpt.model import SeedV0Model
+
+
+def _batched_newton_schulz_5(grad_batch: torch.Tensor) -> torch.Tensor:
+    """Batched 5-step quintic Newton-Schulz orthogonalization for `[K, M, N]` 2D Muon weights."""
+    transpose = grad_batch.shape[1] > grad_batch.shape[2]
+    x = grad_batch.bfloat16() if grad_batch.is_cuda else grad_batch.float()
+    if transpose:
+        x = x.transpose(1, 2).contiguous()
+    norms = x.float().pow(2).sum(dim=(1, 2), keepdim=True).sqrt().to(x.dtype) + 1e-7
+    x = x / norms
+    for _ in range(5):
+        a = torch.bmm(x, x.transpose(1, 2))
+        b = -4.7750 * a + 2.0315 * torch.bmm(a, a)
+        x = 3.4445 * x + torch.bmm(b, x)
+    if transpose:
+        x = x.transpose(1, 2).contiguous()
+    return x.to(grad_batch.dtype)
+
+
+class BatchedMuonAdamW(torch.optim.Optimizer):
+    """Shape-batched Moonlight-scaled Muon + AdamW + 4x Gate & Engram table LR groups."""
+
+    def __init__(
+        self,
+        model: SeedV0Model,
+        *,
+        lr_muon: float = 9e-4,
+        lr_adamw: float = 4.5e-4,
+        weight_decay: float = 0.01,
+        gate_mult: float = 4.0,
+        engram_lr_mult: float = 4.0,
+    ) -> None:
+        muon_2d: list[nn.Parameter] = []
+        muon_exp_uv: list[nn.Parameter] = []
+        muon_exp_o: list[nn.Parameter] = []
+        adam_decay: list[nn.Parameter] = []
+        adam_nodecay: list[nn.Parameter] = []
+        adam_gates: list[nn.Parameter] = []
+        adam_engram: list[nn.Parameter] = []
+
+        gate_tokens = (
+            "alpha_",
+            "head_alphas",
+            "emb_v_alphas",
+            "head_v_alphas",
+            "chunk_alphas",
+            "in_alphas",
+            "group_alphas",
+            "gated_alphas",
+            "gamma_rings",
+            "site_alpha",
+            "gamma_k",
+            "alpha_v",
+            "conv_alpha",
+            "step_emb_alphas",
+            "pre_add_alphas",
+            "attn_scales",
+            "moe_scales",
+        )
+
+        for nm, p in model.named_parameters():
+            if not p.requires_grad:
+                continue
+            if nm.startswith("engram_banks.") and nm.endswith(".table.weight"):
+                adam_engram.append(p)
+            elif "router_beta" in nm or "v_res_logit" in nm:
+                adam_nodecay.append(p)
+            elif any(tok in nm for tok in gate_tokens):
+                adam_gates.append(p)
+            elif nm.endswith(".w_uv") and (".experts." in nm or ".gated_experts." in nm):
+                muon_exp_uv.append(p)
+            elif nm.endswith(".w_o") and (".experts." in nm or ".gated_experts." in nm):
+                muon_exp_o.append(p)
+            elif nm.startswith("block_layers.") and p.ndim == 2 and "router_rings" not in nm:
+                muon_2d.append(p)
+            elif p.ndim >= 2:
+                adam_decay.append(p)
+            else:
+                adam_nodecay.append(p)
+
+        groups = [
+            {
+                "params": muon_2d,
+                "kind": "muon_2d",
+                "tag": "muon",
+                "lr": lr_muon,
+                "base_lr": lr_muon,
+                "momentum": 0.95,
+                "weight_decay": weight_decay,
+            },
+            {
+                "params": muon_exp_uv,
+                "kind": "muon_exp_uv",
+                "tag": "muon_exp_uv",
+                "lr": lr_muon,
+                "base_lr": lr_muon,
+                "momentum": 0.95,
+                "weight_decay": weight_decay,
+            },
+            {
+                "params": muon_exp_o,
+                "kind": "muon_exp_o",
+                "tag": "muon_exp_o",
+                "lr": lr_muon,
+                "base_lr": lr_muon,
+                "momentum": 0.95,
+                "weight_decay": weight_decay,
+            },
+            {
+                "params": adam_decay,
+                "kind": "adamw",
+                "tag": "adamw",
+                "lr": lr_adamw,
+                "base_lr": lr_adamw,
+                "betas": (0.9, 0.95),
+                "eps": 1e-8,
+                "weight_decay": weight_decay,
+            },
+            {
+                "params": adam_nodecay,
+                "kind": "adamw",
+                "tag": "nodecay",
+                "lr": lr_adamw,
+                "base_lr": lr_adamw,
+                "betas": (0.9, 0.95),
+                "eps": 1e-8,
+                "weight_decay": 0.0,
+            },
+            {
+                "params": adam_gates,
+                "kind": "adamw",
+                "tag": "gate",
+                "lr": lr_adamw * gate_mult,
+                "base_lr": lr_adamw * gate_mult,
+                "betas": (0.9, 0.95),
+                "eps": 1e-8,
+                "weight_decay": 0.0,
+            },
+            {
+                "params": adam_engram,
+                "kind": "adamw",
+                "tag": "engram_table",
+                "lr": lr_adamw * engram_lr_mult,
+                "base_lr": lr_adamw * engram_lr_mult,
+                "betas": (0.9, 0.95),
+                "eps": 1e-8,
+                "weight_decay": 0.0,
+            },
+        ]
+        super().__init__(groups, {})
+
+    def set_lr_scale(self, scale: float) -> None:
+        for pg in self.param_groups:
+            pg["lr"] = float(pg["base_lr"]) * float(scale)
+
+    @torch.no_grad()
+    def step(self, closure=None):  # type: ignore[override]
+        loss = closure() if closure is not None else None
+        for pg in self.param_groups:
+            kind = pg["kind"]
+            lr = float(pg["lr"])
+            wd = float(pg["weight_decay"])
+            if kind in ("muon_2d", "muon_exp_uv", "muon_exp_o"):
+                beta = float(pg["momentum"])
+                buckets: dict[tuple[int, int, torch.device], list[tuple[torch.Tensor, torch.Tensor]]] = {}
+                for p in pg["params"]:
+                    if p.grad is None:
+                        continue
+                    g = p.grad
+                    st = self.state[p]
+                    if "buf" not in st:
+                        st["buf"] = torch.zeros_like(g, dtype=torch.float32)
+                    buf = st["buf"]
+                    buf.mul_(beta).add_(g.float())
+                    u_in = g.float().add(buf, alpha=beta)
+                    buckets.setdefault((u_in.shape[0], u_in.shape[1], p.device), []).append((p, u_in))
+                for (m_dim, n_dim, _dev), items in buckets.items():
+                    ps = [p for p, _ in items]
+                    if kind == "muon_exp_uv":
+                        d_exp = n_dim // 2
+                        scale = 0.2 * math.sqrt(float(max(m_dim, d_exp)))
+                        g_stack = torch.cat(
+                            [torch.stack([u[:, :d_exp], u[:, d_exp:]], dim=0) for _, u in items], dim=0
+                        )
+                        u2 = _batched_newton_schulz_5(g_stack).view(len(items), 2, m_dim, d_exp)
+                        us = [torch.cat((u2[i, 0], u2[i, 1]), dim=1).to(ps[i].dtype) for i in range(len(items))]
+                    else:
+                        scale = 0.2 * math.sqrt(float(max(m_dim, n_dim)))
+                        u_orth = _batched_newton_schulz_5(torch.stack([u for _, u in items], dim=0))
+                        us = [u_orth[i].to(ps[i].dtype) for i in range(len(items))]
+                    if wd != 0.0:
+                        torch._foreach_mul_(ps, 1.0 - lr * wd)
+                    torch._foreach_add_(ps, us, alpha=-lr * scale)
+            else:
+                b1, b2 = pg["betas"]
+                eps = float(pg["eps"])
+                for p in pg["params"]:
+                    if p.grad is None:
+                        continue
+                    g = p.grad.float()
+                    st = self.state[p]
+                    if "step" not in st:
+                        st["step"] = 0
+                        st["exp_avg"] = torch.zeros_like(g)
+                        st["exp_avg_sq"] = torch.zeros_like(g)
+                    st["step"] += 1
+                    m = st["exp_avg"]
+                    v = st["exp_avg_sq"]
+                    m.mul_(b1).add_(g, alpha=1.0 - b1)
+                    v.mul_(b2).addcmul_(g, g, value=1.0 - b2)
+                    bc1 = 1.0 - b1 ** st["step"]
+                    bc2 = 1.0 - b2 ** st["step"]
+                    denom = (v.sqrt() / math.sqrt(bc2)).add_(eps)
+                    step_size = lr / bc1
+                    if wd != 0.0:
+                        p.mul_(1.0 - lr * wd)
+                    p.add_((m / denom).to(p.dtype), alpha=-step_size)
+        return loss

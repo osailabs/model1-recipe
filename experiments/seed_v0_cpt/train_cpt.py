@@ -1,0 +1,630 @@
+"""Streaming Continued Pretraining (CPT) for Model 1 Seed-v0 over curated `OSAILABS` HF shards.
+
+Features:
+  - Loads private `OSAILABS/model1-seed-ckpt` (SafeTensors backbone + Engrams + JEPA head + 64K tokenizer)
+  - Streams curated Parquet shards directly from `OSAILABS/model1-pretrain-{math,code,web,science}`
+    with domain mixing weights, async background shard prefetching, and multi-threaded Rust `tiktoken`
+  - Uses each repo's deterministic 1% `eval/` holdout shards for leak-free per-domain validation
+  - Supports joint CE + Multi-Span EMA-JEPA, variable loop-depth curriculum, Engram bank dropout,
+    aux-free MoE `router_bias` load balancing, Batched Muon + AdamW, and periodic **private** HF sync
+
+Usage (Colab Blackwell G4):
+    python -m experiments.seed_v0_cpt.train_cpt \
+        --seed-tag seed-v0-rl \
+        --run-tag cpt-v1-500m \
+        --target-tokens 500000000 \
+        --use-jepa \
+        --hf-push-every 2000
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import queue
+import random
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+from experiments.seed_v0_cpt.hf_sync import (
+    DEFAULT_PRIVATE_CKPT_REPO,
+    download_seed_bundle,
+    upload_checkpoint_tag,
+)
+from experiments.seed_v0_cpt.jepa import MultiSpanJepaConfig, MultiSpanJepaHead
+from experiments.seed_v0_cpt.kernels import chunked_linear_ce
+from experiments.seed_v0_cpt.model import SeedV0Model
+from experiments.seed_v0_cpt.optim import BatchedMuonAdamW
+from experiments.seed_v0_cpt.tokenizer import Model1Tokenizer64K
+
+DEFAULT_DOMAIN_REPOS: dict[str, tuple[str, float]] = {
+    "math": ("OSAILABS/model1-pretrain-math", 0.35),
+    "code": ("OSAILABS/model1-pretrain-code", 0.25),
+    "web": ("OSAILABS/model1-pretrain-web", 0.25),
+    "science": ("OSAILABS/model1-pretrain-science", 0.15),
+}
+
+
+@dataclass(frozen=True)
+class DomainShardPool:
+    name: str
+    repo_id: str
+    weight: float
+    train_shards: list[str]
+    eval_shards: list[str]
+
+
+def discover_domain_pools(
+    domain_spec: dict[str, tuple[str, float]],
+    *,
+    tier_filter: str = "all",
+) -> list[DomainShardPool]:
+    """List train and 1%-holdout eval Parquet shards across `OSAILABS/model1-pretrain-*`."""
+    from huggingface_hub import HfApi  # type: ignore[import-not-found]
+
+    api = HfApi()
+    pools: list[DomainShardPool] = []
+    for name, (repo_id, weight) in domain_spec.items():
+        if weight <= 0.0:
+            continue
+        info = api.dataset_info(repo_id)
+        all_parquets = sorted(
+            s.rfilename for s in (info.siblings or []) if s.rfilename.endswith(".parquet")
+        )
+        eval_shards = [p for p in all_parquets if "/eval/" in p or p.startswith("eval/")]
+        train_shards = [p for p in all_parquets if p not in set(eval_shards)]
+        if tier_filter == "tier_s":
+            tier_s = [p for p in train_shards if "/tier_s/" in p or "tier_s" in p]
+            if tier_s:
+                train_shards = tier_s
+        if not train_shards:
+            continue
+        pools.append(
+            DomainShardPool(
+                name=name,
+                repo_id=repo_id,
+                weight=float(weight),
+                train_shards=train_shards,
+                eval_shards=eval_shards,
+            )
+        )
+    if not pools:
+        raise RuntimeError("No training Parquet shards discovered from configured HF datasets.")
+    return pools
+
+
+def _read_parquet_texts(local_path: str, max_rows: int | None = None) -> list[str]:
+    import pyarrow.parquet as pq  # type: ignore[import-not-found]
+
+    pf = pq.ParquetFile(local_path)
+    cols = pf.schema_arrow.names
+    text_col = "text" if "text" in cols else cols[0]
+    texts: list[str] = []
+    for batch in pf.iter_batches(batch_size=4096, columns=[text_col]):
+        col = batch.column(0).to_pylist()
+        for val in col:
+            if isinstance(val, str) and val:
+                texts.append(val)
+                if max_rows is not None and len(texts) >= max_rows:
+                    return texts
+    return texts
+
+
+class StreamingHFMixLoader:
+    """Background-prefetched, domain-weighted, EOD-packed token sequence streamer."""
+
+    def __init__(
+        self,
+        pools: list[DomainShardPool],
+        tokenizer: Model1Tokenizer64K,
+        *,
+        seq_len: int = 512,
+        batch_size: int = 64,
+        seed: int = 42,
+        tok_threads: int = 16,
+        prefetch_batches: int = 8,
+        cache_dir: str | Path = "/content/osai_cpt/hf_cache",
+    ) -> None:
+        self.pools = pools
+        self.tokenizer = tokenizer
+        self.seq_len = int(seq_len)
+        self.batch_size = int(batch_size)
+        self.seed = int(seed)
+        self.tok_threads = int(tok_threads)
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._queue: queue.Queue[tuple[np.ndarray, np.ndarray]] = queue.Queue(
+            maxsize=max(2, int(prefetch_batches))
+        )
+        self._stop = threading.Event()
+        self._err: BaseException | None = None
+        self._domain_tokens: dict[str, int] = {p.name: 0 for p in pools}
+        self._thread = threading.Thread(target=self._worker, daemon=True)
+        self._thread.start()
+
+    def _worker(self) -> None:
+        from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
+
+        try:
+            rng = random.Random(self.seed)
+            weights = [p.weight for p in self.pools]
+            cursors: dict[str, int] = {p.name: 0 for p in self.pools}
+            shuffled: dict[str, list[str]] = {}
+            for p in self.pools:
+                s = list(p.train_shards)
+                rng.shuffle(s)
+                shuffled[p.name] = s
+
+            eod = self.tokenizer.eod_id
+            chunk_len = self.seq_len + 1
+            need_per_batch = self.batch_size * chunk_len
+            buf: list[int] = []
+
+            while not self._stop.is_set():
+                pool = rng.choices(self.pools, weights=weights, k=1)[0]
+                idx = cursors[pool.name]
+                if idx >= len(shuffled[pool.name]):
+                    rng.shuffle(shuffled[pool.name])
+                    idx = 0
+                shard = shuffled[pool.name][idx]
+                cursors[pool.name] = idx + 1
+
+                local_path = hf_hub_download(
+                    repo_id=pool.repo_id,
+                    repo_type="dataset",
+                    filename=shard,
+                    cache_dir=str(self.cache_dir),
+                )
+                texts = _read_parquet_texts(local_path)
+                rng.shuffle(texts)
+
+                for i in range(0, len(texts), 2048):
+                    if self._stop.is_set():
+                        return
+                    sub = texts[i : i + 2048]
+                    encoded = self.tokenizer.encode_ordinary_batch(sub, num_threads=self.tok_threads)
+                    for ids in encoded:
+                        if not ids:
+                            continue
+                        buf.extend(ids)
+                        buf.append(eod)
+                        self._domain_tokens[pool.name] += len(ids) + 1
+
+                    while len(buf) >= need_per_batch and not self._stop.is_set():
+                        arr = np.asarray(buf[:need_per_batch], dtype=np.int64).reshape(
+                            self.batch_size, chunk_len
+                        )
+                        del buf[:need_per_batch]
+                        xb = arr[:, :-1].copy()
+                        yb = arr[:, 1:].copy()
+                        while not self._stop.is_set():
+                            try:
+                                self._queue.put((xb, yb), timeout=0.5)
+                                break
+                            except queue.Full:
+                                continue
+        except BaseException as exc:
+            self._err = exc
+
+    def next_batch(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        while True:
+            if self._err is not None:
+                raise RuntimeError("StreamingHFMixLoader worker failed") from self._err
+            try:
+                xb, yb = self._queue.get(timeout=0.5)
+                return (
+                    torch.from_numpy(xb).to(device, non_blocking=True),
+                    torch.from_numpy(yb).to(device, non_blocking=True),
+                )
+            except queue.Empty:
+                continue
+
+    def domain_mix_summary(self) -> dict[str, float]:
+        tot = max(1, sum(self._domain_tokens.values()))
+        return {k: round(100.0 * v / tot, 1) for k, v in self._domain_tokens.items()}
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+
+
+def build_eval_batches(
+    pools: list[DomainShardPool],
+    tokenizer: Model1Tokenizer64K,
+    *,
+    seq_len: int = 512,
+    eval_tokens_per_domain: int = 131072,
+    cache_dir: str | Path = "/content/osai_cpt/hf_cache",
+) -> dict[str, tuple[np.ndarray, float]]:
+    """Build deterministic per-domain held-out eval slices `(token_matrix [N, S+1], bytes_per_tok)`."""
+    from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
+
+    eval_data: dict[str, tuple[np.ndarray, float]] = {}
+    eod = tokenizer.eod_id
+    chunk_len = seq_len + 1
+
+    for pool in pools:
+        if not pool.eval_shards:
+            continue
+        shard = pool.eval_shards[0]
+        local_path = hf_hub_download(
+            repo_id=pool.repo_id,
+            repo_type="dataset",
+            filename=shard,
+            cache_dir=str(cache_dir),
+        )
+        texts = _read_parquet_texts(local_path, max_rows=2000)
+        toks: list[int] = []
+        n_bytes = 0
+        encoded = tokenizer.encode_ordinary_batch(texts, num_threads=8)
+        for text, ids in zip(texts, encoded, strict=False):
+            if not ids:
+                continue
+            toks.extend(ids)
+            toks.append(eod)
+            n_bytes += len(text.encode("utf-8")) + 2
+            if len(toks) >= eval_tokens_per_domain + chunk_len:
+                break
+        n_seq = len(toks) // chunk_len
+        if n_seq == 0:
+            continue
+        mat = np.asarray(toks[: n_seq * chunk_len], dtype=np.int64).reshape(n_seq, chunk_len)
+        bpt = float(n_bytes) / max(1.0, float(len(toks)))
+        eval_data[pool.name] = (mat, bpt)
+    return eval_data
+
+
+@torch.no_grad()
+def evaluate_domains(
+    model: SeedV0Model,
+    eval_data: dict[str, tuple[np.ndarray, float]],
+    *,
+    device: torch.device,
+    n_loops: int = 2,
+    batch_size: int = 32,
+) -> dict[str, dict[str, float]]:
+    """Evaluate CE loss, perplexity, and bits-per-byte (BPB) across held-out domain splits."""
+    was_training = model.training
+    model.eval()
+    results: dict[str, dict[str, float]] = {}
+    use_bf16 = device.type == "cuda"
+    ln2 = math.log(2.0)
+
+    for domain, (mat, bpt) in eval_data.items():
+        total_loss = 0.0
+        total_tok = 0
+        for i in range(0, mat.shape[0], batch_size):
+            batch = torch.from_numpy(mat[i : i + batch_size]).to(device)
+            xb, yb = batch[:, :-1], batch[:, 1:]
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                _, loss = model(xb, targets=yb, return_logits=False, n_loops=n_loops)
+            assert loss is not None
+            n_tok = int(yb.numel())
+            total_loss += float(loss.item()) * n_tok
+            total_tok += n_tok
+        mean_loss = total_loss / max(1, total_tok)
+        results[domain] = {
+            "loss": round(mean_loss, 4),
+            "ppl": round(math.exp(min(20.0, mean_loss)), 2),
+            "bpb": round(mean_loss / (ln2 * max(1e-6, bpt)), 4),
+        }
+
+    if results:
+        avg_loss = sum(v["loss"] for v in results.values()) / len(results)
+        avg_bpb = sum(v["bpb"] for v in results.values()) / len(results)
+        results["mean"] = {
+            "loss": round(avg_loss, 4),
+            "ppl": round(math.exp(min(20.0, avg_loss)), 2),
+            "bpb": round(avg_bpb, 4),
+        }
+
+    if was_training:
+        model.train()
+    return results
+
+
+def sample_loop_count(rng: random.Random, choices: tuple[int, ...], probs: tuple[float, ...]) -> int:
+    return rng.choices(choices, weights=probs, k=1)[0]
+
+
+def cosine_warmup_scale(step: int, total_steps: int, warmup_steps: int, min_ratio: float = 0.1) -> float:
+    if step < warmup_steps:
+        return float(step + 1) / float(max(1, warmup_steps))
+    prog = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+    prog = min(1.0, max(0.0, prog))
+    return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * prog))
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Model 1 Seed-v0 Continued Pretraining over OSAILABS HF datasets")
+    p.add_argument("--hf-ckpt-repo", type=str, default=DEFAULT_PRIVATE_CKPT_REPO)
+    p.add_argument("--seed-tag", type=str, default="seed-v0-rl")
+    p.add_argument("--run-tag", type=str, default="cpt-v1")
+    p.add_argument("--work-dir", type=Path, default=Path("/content/osai_cpt"))
+    p.add_argument("--local-ckpt-root", type=Path, default=Path("/content/checkpoints/model1-seed-ckpt"))
+    p.add_argument("--target-tokens", type=int, default=250_000_000)
+    p.add_argument("--seq-len", type=int, default=512)
+    p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--grad-accum", type=int, default=1)
+    p.add_argument("--lr-muon", type=float, default=9e-4)
+    p.add_argument("--lr-adamw", type=float, default=4.5e-4)
+    p.add_argument("--lr-jepa", type=float, default=1.5e-3)
+    p.add_argument("--weight-decay", type=float, default=0.01)
+    p.add_argument("--warmup-steps", type=int, default=300)
+    p.add_argument("--grad-clip", type=float, default=1.0)
+    p.add_argument("--moe-lb-gamma", type=float, default=1e-2)
+    p.add_argument("--use-jepa", action="store_true", help="Enable joint Multi-Span EMA-JEPA loss")
+    p.add_argument("--loop-choices", type=str, default="2,3,4")
+    p.add_argument("--loop-probs", type=str, default="0.5,0.35,0.15")
+    p.add_argument("--tier-filter", type=str, choices=["all", "tier_s"], default="all")
+    p.add_argument("--math-weight", type=float, default=0.35)
+    p.add_argument("--code-weight", type=float, default=0.25)
+    p.add_argument("--web-weight", type=float, default=0.25)
+    p.add_argument("--science-weight", type=float, default=0.15)
+    p.add_argument("--log-every", type=int, default=50)
+    p.add_argument("--eval-every", type=int, default=500)
+    p.add_argument("--hf-push-every", type=int, default=2000, help="Push private checkpoint every N steps (0=end only)")
+    p.add_argument("--no-hf-push", action="store_true", help="Disable private HF checkpoint upload")
+    p.add_argument("--eval-only", action="store_true", help="Only evaluate seed checkpoint on HF val splits")
+    p.add_argument("--tok-threads", type=int, default=16)
+    p.add_argument("--seed", type=int, default=42)
+    return p.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    rng = random.Random(args.seed)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
+        print(f"Device: {torch.cuda.get_device_name(0)} (sm_{torch.cuda.get_device_capability(0)[0]}{torch.cuda.get_device_capability(0)[1]})")
+    else:
+        print("Device: CPU")
+
+    # 1. Load seed checkpoint + tokenizer (download from private HF if not already cached locally)
+    ckpt_dir = args.local_ckpt_root / "checkpoints" / args.seed_tag
+    tok_dir = args.local_ckpt_root / "tokenizer"
+    if not (ckpt_dir / "model.safetensors").exists() or not (tok_dir / "tokenizer_config.json").exists():
+        print(f"Downloading private seed {args.hf_ckpt_repo} [{args.seed_tag}]...")
+        ckpt_dir, tok_dir = download_seed_bundle(
+            repo_id=args.hf_ckpt_repo, tag=args.seed_tag, local_dir=args.local_ckpt_root
+        )
+
+    tokenizer = Model1Tokenizer64K(tok_dir)
+    print(f"Tokenizer loaded: vocab={tokenizer.vocab_size}, eod={tokenizer.eod_id}, backend={tokenizer.backend}")
+
+    model, seed_meta = SeedV0Model.load_safetensors_dir(ckpt_dir, device=device, load_engrams=True)
+    seed_tokens = int(seed_meta.get("tokens_seen", 0))
+    seed_step = int(seed_meta.get("step", 0))
+    backbone_params = sum(p.numel() for n, p in model.named_parameters() if not n.startswith("engram_banks."))
+    engram_params = sum(p.numel() for n, p in model.named_parameters() if n.startswith("engram_banks."))
+    print(
+        f"Loaded [{args.seed_tag}]: backbone={backbone_params:,} params, engrams={engram_params:,} params "
+        f"({[b.spec.name for b in model.engram_banks]}), trained_loops={model.trained_loop_passes}, "
+        f"seed_tokens={seed_tokens:,}, seed_step={seed_step:,}"
+    )
+
+    jepa_head: MultiSpanJepaHead | None = None
+    jepa_opt: torch.optim.Optimizer | None = None
+    if args.use_jepa:
+        if (ckpt_dir / "jepa_head.safetensors").exists():
+            jepa_head = MultiSpanJepaHead.load_safetensors(ckpt_dir, device=device)
+            print(f"Loaded JEPA head: {sum(p.numel() for p in jepa_head.parameters()):,} params")
+        else:
+            jepa_head = MultiSpanJepaHead(
+                MultiSpanJepaConfig(d_model=model.d_model, d_vocab=model.d_vocab)
+            ).to(device)
+            print(f"Initialized fresh JEPA head: {sum(p.numel() for p in jepa_head.parameters()):,} params")
+        jepa_opt = torch.optim.AdamW(
+            [p for p in jepa_head.parameters() if p.requires_grad],
+            lr=args.lr_jepa,
+            betas=(0.9, 0.95),
+            weight_decay=args.weight_decay,
+        )
+
+    # 2. Discover OSAILABS HF domain pools + build deterministic held-out eval sets
+    domain_spec = {
+        "math": (DEFAULT_DOMAIN_REPOS["math"][0], args.math_weight),
+        "code": (DEFAULT_DOMAIN_REPOS["code"][0], args.code_weight),
+        "web": (DEFAULT_DOMAIN_REPOS["web"][0], args.web_weight),
+        "science": (DEFAULT_DOMAIN_REPOS["science"][0], args.science_weight),
+    }
+    pools = discover_domain_pools(domain_spec, tier_filter=args.tier_filter)
+    for pool in pools:
+        print(
+            f"  Domain [{pool.name:7s}] weight={pool.weight:.2f} | "
+            f"train_shards={len(pool.train_shards):3d} | eval_shards={len(pool.eval_shards):2d} | {pool.repo_id}"
+        )
+
+    eval_data = build_eval_batches(
+        pools, tokenizer, seq_len=args.seq_len, cache_dir=args.work_dir / "hf_cache"
+    )
+    print("\n--- Baseline Held-Out Evaluation (R=2 and R=3) ---")
+    base_r2 = evaluate_domains(model, eval_data, device=device, n_loops=2)
+    base_r3 = evaluate_domains(model, eval_data, device=device, n_loops=3)
+    print("  Baseline R=2:", json.dumps(base_r2))
+    print("  Baseline R=3:", json.dumps(base_r3))
+
+    if args.eval_only:
+        return 0
+
+    # 3. Setup streaming loader, optimizer & training loop
+    toks_per_step = args.batch_size * args.seq_len * args.grad_accum
+    total_steps = max(1, math.ceil(args.target_tokens / toks_per_step))
+    loop_choices = tuple(int(x) for x in args.loop_choices.split(","))
+    loop_probs = tuple(float(x) for x in args.loop_probs.split(","))
+
+    loader = StreamingHFMixLoader(
+        pools,
+        tokenizer,
+        seq_len=args.seq_len,
+        batch_size=args.batch_size,
+        seed=args.seed,
+        tok_threads=args.tok_threads,
+        cache_dir=args.work_dir / "hf_cache",
+    )
+    optimizer = BatchedMuonAdamW(
+        model,
+        lr_muon=args.lr_muon,
+        lr_adamw=args.lr_adamw,
+        weight_decay=args.weight_decay,
+    )
+
+    run_out_dir = args.work_dir / "runs" / args.run_tag
+    run_out_dir.mkdir(parents=True, exist_ok=True)
+    log_path = run_out_dir / "train_metrics.jsonl"
+
+    def save_and_maybe_push(step_i: int, new_toks: int, val_r2: dict[str, Any], suffix: str = "") -> None:
+        tag = f"{args.run_tag}{suffix}"
+        ckpt_out = run_out_dir / "ckpt_latest"
+        model.save_safetensors_dir(
+            ckpt_out,
+            tag=tag,
+            stage="continued_pretrain",
+            tokens_seen=seed_tokens + new_toks,
+            step=seed_step + step_i,
+            notes=f"CPT from {args.seed_tag} (+{new_toks:,} tokens on OSAILABS curated corpus, use_jepa={args.use_jepa}).",
+            extra={
+                "parent_tag": args.seed_tag,
+                "cpt_steps": step_i,
+                "cpt_tokens": new_toks,
+                "val_r2": val_r2,
+                "domain_mix_pct": loader.domain_mix_summary(),
+            },
+        )
+        if jepa_head is not None:
+            jepa_head.save_safetensors(ckpt_out)
+        if not args.no_hf_push:
+            oid = upload_checkpoint_tag(
+                ckpt_out,
+                tag=tag,
+                repo_id=args.hf_ckpt_repo,
+                commit_message=(
+                    f"Private CPT checkpoint {tag}: +{new_toks/1e6:.1f}M tok "
+                    f"(val_r2_loss={val_r2.get('mean', {}).get('loss', 0.0):.4f})"
+                ),
+            )
+            print(f"  >>> Pushed private HF checkpoint {args.hf_ckpt_repo}/checkpoints/{tag} @ {oid[:10]}")
+
+    print(
+        f"\nStarting CPT [{args.run_tag}] from [{args.seed_tag}]: "
+        f"target={args.target_tokens:,} tok ({total_steps:,} steps @ {toks_per_step:,} tok/step), "
+        f"loops={loop_choices}/{loop_probs}, use_jepa={args.use_jepa}"
+    )
+
+    model.train()
+    if jepa_head is not None:
+        jepa_head.train()
+
+    use_bf16 = device.type == "cuda"
+    t_start = time.perf_counter()
+    new_tokens = 0
+    ce_ema = 0.0
+    jepa_ema = 0.0
+    last_val_r2 = base_r2
+
+    try:
+        for step_i in range(1, total_steps + 1):
+            lr_scale = cosine_warmup_scale(step_i - 1, total_steps, args.warmup_steps, min_ratio=0.1)
+            optimizer.set_lr_scale(lr_scale)
+            if jepa_opt is not None:
+                for pg in jepa_opt.param_groups:
+                    pg["lr"] = args.lr_jepa * lr_scale
+
+            optimizer.zero_grad(set_to_none=True)
+            if jepa_opt is not None:
+                jepa_opt.zero_grad(set_to_none=True)
+
+            cur_r = sample_loop_count(rng, loop_choices, loop_probs)
+            step_ce = 0.0
+            step_jepa = 0.0
+
+            for _ in range(args.grad_accum):
+                xb, yb = loader.next_batch(device)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                    h_vocab, trunk_partial = model.run_trunk(xb, n_loops=cur_r)
+                    ce_loss = chunked_linear_ce(h_vocab, model._lm_head_weight(), yb)
+                    total_loss = ce_loss
+                    if jepa_head is not None:
+                        j_loss, _ = jepa_head.compute_jepa_losses(model, xb, yb, trunk_partial)
+                        total_loss = total_loss + j_loss
+                        step_jepa += float(j_loss.detach().item()) / args.grad_accum
+                    step_ce += float(ce_loss.detach().item()) / args.grad_accum
+                (total_loss / args.grad_accum).backward()
+                new_tokens += int(yb.numel())
+
+            nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+            optimizer.step()
+            model.update_moe_load_balance_(gamma=args.moe_lb_gamma)
+
+            if jepa_head is not None and jepa_opt is not None:
+                nn.utils.clip_grad_norm_(jepa_head.parameters(), args.grad_clip)
+                jepa_opt.step()
+                jepa_head.ema_update_()
+
+            ce_ema = step_ce if step_i == 1 else (0.95 * ce_ema + 0.05 * step_ce)
+            jepa_ema = step_jepa if step_i == 1 else (0.95 * jepa_ema + 0.05 * step_jepa)
+
+            if step_i % args.log_every == 0 or step_i == 1:
+                elapsed = max(1e-3, time.perf_counter() - t_start)
+                tps = new_tokens / elapsed
+                moe_s = model.moe_balance_summary()
+                rec = {
+                    "step": step_i,
+                    "new_tokens": new_tokens,
+                    "total_tokens": seed_tokens + new_tokens,
+                    "r": cur_r,
+                    "ce": round(step_ce, 4),
+                    "ce_ema": round(ce_ema, 4),
+                    "jepa_ema": round(jepa_ema, 4),
+                    "lr_scale": round(lr_scale, 4),
+                    "tok_per_s": round(tps, 1),
+                    "moe": moe_s,
+                }
+                with log_path.open("a", encoding="utf-8") as lf:
+                    lf.write(json.dumps(rec) + "\n")
+                print(
+                    f"  step={step_i:6d}/{total_steps} | +{new_tokens/1e6:7.2f}M tok | "
+                    f"R={cur_r} | ce={ce_ema:.4f} | jepa={jepa_ema:.4f} | "
+                    f"{tps/1e3:6.1f}k tok/s | moe={moe_s} | {elapsed/60:.1f}m",
+                    flush=True,
+                )
+
+            if args.eval_every > 0 and (step_i % args.eval_every == 0 or step_i == total_steps):
+                val_r2 = evaluate_domains(model, eval_data, device=device, n_loops=2)
+                val_r3 = evaluate_domains(model, eval_data, device=device, n_loops=3)
+                last_val_r2 = val_r2
+                print(
+                    f"  [EVAL step={step_i}] R2={val_r2.get('mean')} | R3={val_r3.get('mean')} | "
+                    f"domains_R2={ {k: v['loss'] for k, v in val_r2.items() if k != 'mean'} }",
+                    flush=True,
+                )
+                with log_path.open("a", encoding="utf-8") as lf:
+                    lf.write(json.dumps({"eval_step": step_i, "val_r2": val_r2, "val_r3": val_r3}) + "\n")
+
+            if args.hf_push_every > 0 and step_i % args.hf_push_every == 0 and step_i < total_steps:
+                save_and_maybe_push(step_i, new_tokens, last_val_r2)
+
+        save_and_maybe_push(total_steps, new_tokens, last_val_r2)
+    finally:
+        loader.close()
+
+    print(f"DONE CPT [{args.run_tag}]: +{new_tokens:,} tokens (total={seed_tokens + new_tokens:,})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

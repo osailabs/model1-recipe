@@ -1,0 +1,1500 @@
+"""Model 1 Seed-v0 backbone: Ring-Factored Looped QuatGP MoE + Separable Engrams.
+
+Preserves exact weight-key and mathematical parity with `seed-v0` SafeTensors checkpoints
+while supporting 6-axis zero-shock progressive growth (`grow_width_`, `grow_vocab_rank_`,
+`grow_heads_`, `grow_hub_`, `add_expert_`, `split_expert_`, `graft_experts_`).
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from experiments.seed_v0_cpt.engram import EngramBank, EngramBankSpec
+from experiments.seed_v0_cpt.kernels import (
+    chunked_linear_ce,
+    fast_sdpa,
+    grouped_expert_mm,
+    quat_swiglu_packed,
+    ring_rmsnorm,
+    swiglu_packed,
+)
+
+
+@dataclass
+class SeedV0Config:
+    vocab_size: int = 65536
+    d_vocab: int = 128
+    n_vocab_rings: int = 2
+    n_rings: int = 1
+    d_ring: int = 256
+    n_layers: int = 10
+    n_blocks: int = 4
+    n_heads: int = 4
+    n_kv_heads: int = 2
+    n_head_groups: int = 1
+    k_hub: int = 1
+    d_hub: int = 128
+    n_experts: int = 8
+    active_k: int = 1
+    d_exp: int = 256
+    max_seq_len: int = 512
+    mlp_mode: str = "quat_gp"
+    moe_every: int = 1
+    n_preamble: int = 1
+    n_core: int = 4
+    n_coda: int = 1
+    n_loops: int = 2
+    max_loop_adapters: int = 4
+    loop_extrap_decay: float = 0.80
+    loop_extrap_norm_cap: float = 1.05
+    loop_extrap_replace_hist: bool = True
+    loop_extrap_skip_step_bias: bool = True
+    use_value_residual: bool = True
+    engram_sites: tuple[int, ...] = (0, 1)
+    mtp_depth: int = 0
+    mtp_weight: float = 0.3
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> SeedV0Config:
+        d = dict(raw)
+        if "engram_sites" in d:
+            d["engram_sites"] = tuple(int(x) for x in d["engram_sites"])
+        valid = {f for f in cls.__dataclass_fields__}
+        return cls(**{k: v for k, v in d.items() if k in valid})
+
+
+@dataclass
+class SeedV0Budget:
+    max_rings: int = 32
+    max_vocab_rings: int = 16
+    max_head_groups: int = 32
+    max_layers: int = 128
+    max_k_hub: int = 8
+    max_experts_per_layer: int = 256
+    max_total_params: int = 2_000_000_000
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> SeedV0Budget:
+        valid = {f for f in cls.__dataclass_fields__}
+        return cls(**{k: v for k, v in raw.items() if k in valid})
+
+
+def _act_packed(uv: torch.Tensor, mlp_mode: str) -> torch.Tensor:
+    if mlp_mode == "quat_gp":
+        return quat_swiglu_packed(uv)
+    if mlp_mode == "swiglu":
+        return swiglu_packed(uv)
+    raise ValueError(f"Unsupported mlp_mode={mlp_mode!r}")
+
+
+def register_new_params_in_optimizer(
+    optimizer: torch.optim.Optimizer | None,
+    added: Sequence[tuple[nn.Parameter, str]],
+) -> None:
+    if optimizer is None or not added:
+        return
+    existing = {id(p) for pg in optimizer.param_groups for p in pg["params"]}
+    by_kind: dict[str, list[nn.Parameter]] = {}
+    for p, kind in added:
+        if id(p) not in existing and p.requires_grad:
+            by_kind.setdefault(kind, []).append(p)
+            existing.add(id(p))
+    for kind, ps in by_kind.items():
+        target_pg = next((pg for pg in optimizer.param_groups if pg.get("tag") == kind), None)
+        if target_pg is None:
+            for pg in optimizer.param_groups:
+                if (kind == "muon" and pg.get("kind") == "muon_2d") or (
+                    kind != "muon" and pg.get("kind") == "adamw"
+                ):
+                    target_pg = pg
+                    break
+        if target_pg is not None:
+            target_pg["params"].extend(ps)
+        else:
+            optimizer.add_param_group({"params": ps})
+
+
+def replace_param_in_optimizer(
+    optimizer: torch.optim.Optimizer | None,
+    old_p: nn.Parameter,
+    new_p: nn.Parameter,
+    pad_fn: Any,
+) -> None:
+    if optimizer is None:
+        return
+    for pg in optimizer.param_groups:
+        for i, p in enumerate(pg["params"]):
+            if p is old_p:
+                pg["params"][i] = new_p
+                break
+    if old_p in optimizer.state:
+        old_st = optimizer.state.pop(old_p)
+        optimizer.state[new_p] = {
+            k: (pad_fn(v) if isinstance(v, torch.Tensor) and v.shape == old_p.shape else v)
+            for k, v in old_st.items()
+        }
+
+
+class RingRMSNorm(nn.Module):
+    """Ring-local RMSNorm: each `d_ring` channel ring normalizes independently."""
+
+    def __init__(self, n_rings: int, d_ring: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.n_rings = n_rings
+        self.d_ring = d_ring
+        self.eps = eps
+        self.ring_weights = nn.ParameterList(
+            [nn.Parameter(torch.ones(d_ring, dtype=torch.float32)) for _ in range(n_rings)]
+        )
+
+    def grow_rings_(self, delta_c: int, optimizer: torch.optim.Optimizer | None = None) -> None:
+        dev = self.ring_weights[0].device
+        dt = self.ring_weights[0].dtype
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(delta_c):
+            w = nn.Parameter(torch.ones(self.d_ring, device=dev, dtype=dt))
+            self.ring_weights.append(w)
+            added.append((w, "nodecay"))
+        self.n_rings += delta_c
+        register_new_params_in_optimizer(optimizer, added)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = (
+            self.ring_weights[0].unsqueeze(0)
+            if self.n_rings == 1
+            else torch.stack(list(self.ring_weights), dim=0)
+        )
+        return ring_rmsnorm(x, w, self.eps)
+
+
+class BlockAttnResQuery(nn.Module):
+    """Ring-isolated Block Attention Residual depth query."""
+
+    def __init__(self, n_rings: int, d_ring: int) -> None:
+        super().__init__()
+        self.n_rings = n_rings
+        self.d_ring = d_ring
+        self.q_rings = nn.ParameterList(
+            [nn.Parameter(torch.zeros(d_ring, dtype=torch.float32)) for _ in range(n_rings)]
+        )
+        self.gamma_rings = nn.ParameterList(
+            [
+                nn.Parameter(
+                    torch.ones(1, dtype=torch.float32) if c == 0 else torch.zeros(1, dtype=torch.float32)
+                )
+                for c in range(n_rings)
+            ]
+        )
+        self.k_norm = RingRMSNorm(n_rings, d_ring)
+
+    def grow_rings_(self, delta_c: int, optimizer: torch.optim.Optimizer | None = None) -> None:
+        dev = self.q_rings[0].device
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(delta_c):
+            q = nn.Parameter(torch.randn(self.d_ring, device=dev, dtype=torch.float32) * 0.02)
+            g = nn.Parameter(torch.zeros(1, device=dev, dtype=torch.float32))
+            self.q_rings.append(q)
+            self.gamma_rings.append(g)
+            added.extend([(q, "nodecay"), (g, "gate")])
+        self.n_rings += delta_c
+        self.k_norm.grow_rings_(delta_c, optimizer=optimizer)
+        register_new_params_in_optimizer(optimizer, added)
+
+    def forward(self, sources: list[torch.Tensor]) -> torch.Tensor:
+        if len(sources) == 1:
+            return sources[0]
+        n_src = len(sources)
+        v_stack = torch.stack(sources, dim=0)
+        k_norm = self.k_norm(v_stack).view(n_src, *v_stack.shape[1:-1], self.n_rings, self.d_ring)
+        if self.n_rings == 1:
+            q = (self.q_rings[0] * self.gamma_rings[0]).view(1, 1, 1, 1, self.d_ring)
+        else:
+            q = torch.stack(
+                [self.q_rings[c] * self.gamma_rings[c] for c in range(self.n_rings)], dim=0
+            ).view(1, 1, 1, self.n_rings, self.d_ring)
+        logits = (k_norm.float() * q.float()).sum(dim=(-2, -1)) / math.sqrt(float(self.d_ring))
+        weights = F.softmax(logits, dim=0).to(v_stack.dtype).unsqueeze(-1)
+        return (weights * v_stack).sum(dim=0)
+
+
+class _RingGQAGroup(nn.Module):
+    """Single ring-growable 2D-RoPE GQA head group with optional Layer-0 value residual."""
+
+    def __init__(
+        self,
+        n_rings: int,
+        d_ring: int,
+        n_heads: int,
+        n_kv_heads: int,
+        n_layers: int,
+        max_seq_len: int = 512,
+        use_value_residual: bool = False,
+        zero_init_vres: bool = False,
+    ) -> None:
+        super().__init__()
+        self.n_rings = n_rings
+        self.d_ring = d_ring
+        self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads
+        self.d_attn = d_ring
+        self.d_head = self.d_attn // n_heads
+        self.d_kv = n_kv_heads * self.d_head
+        self.n_layers = n_layers
+        self.max_seq_len = max_seq_len
+        self.use_value_residual = use_value_residual
+
+        res_std = 0.02 / math.sqrt(2.0 * max(1, n_layers))
+        self.wqkv_rings = nn.ModuleList()
+        self.wo_rings = nn.ModuleList()
+        self.alpha_in = nn.ParameterList()
+        for c in range(n_rings):
+            w_qkv = nn.Linear(d_ring, self.d_attn + 2 * self.d_kv, bias=False)
+            w_o = nn.Linear(self.d_attn, d_ring, bias=False)
+            nn.init.normal_(w_qkv.weight, std=0.02)
+            nn.init.normal_(w_o.weight, std=res_std)
+            self.wqkv_rings.append(w_qkv)
+            self.wo_rings.append(w_o)
+            self.alpha_in.append(nn.Parameter(torch.ones(1) if c == 0 else torch.zeros(1)))
+
+        if use_value_residual:
+            init_v = -10.0 if zero_init_vres else -3.0
+            self.v_res_logit: nn.Parameter | None = nn.Parameter(
+                torch.full((1, n_kv_heads, 1, 1), init_v, dtype=torch.float32)
+            )
+        else:
+            self.register_parameter("v_res_logit", None)
+
+        inv_f = 1.0 / (10000.0 ** (torch.arange(0, self.d_head, 2, dtype=torch.float32) / self.d_head))
+        self.register_buffer("rope_inv_f", inv_f, persistent=False)
+
+    def grow_rings_(self, delta_c: int, optimizer: torch.optim.Optimizer | None = None) -> None:
+        dev = self.wqkv_rings[0].weight.device
+        dt = self.wqkv_rings[0].weight.dtype
+        res_std = 0.02 / math.sqrt(2.0 * max(1, self.n_layers))
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(delta_c):
+            w_qkv = nn.Linear(self.d_ring, self.d_attn + 2 * self.d_kv, bias=False).to(
+                device=dev, dtype=dt
+            )
+            w_o = nn.Linear(self.d_attn, self.d_ring, bias=False).to(device=dev, dtype=dt)
+            nn.init.normal_(w_qkv.weight, std=0.02)
+            nn.init.normal_(w_o.weight, std=res_std)
+            a = nn.Parameter(torch.zeros(1, device=dev, dtype=torch.float32))
+            self.wqkv_rings.append(w_qkv)
+            self.wo_rings.append(w_o)
+            self.alpha_in.append(a)
+            added.extend([(w_qkv.weight, "muon"), (w_o.weight, "muon"), (a, "gate")])
+        self.n_rings += delta_c
+        register_new_params_in_optimizer(optimizer, added)
+
+    def _rope(self, x: torch.Tensor) -> torch.Tensor:
+        t_len = x.shape[2]
+        t = torch.arange(t_len, device=x.device, dtype=torch.float32)
+        ang = torch.outer(t, self.rope_inv_f.to(x.device))
+        c = torch.cos(ang).to(x.dtype).view(1, 1, t_len, -1)
+        s = torch.sin(ang).to(x.dtype).view(1, 1, t_len, -1)
+        x1, x2 = x[..., ::2], x[..., 1::2]
+        return torch.stack((x1 * c - x2 * s, x1 * s + x2 * c), dim=-1).flatten(-2)
+
+    def forward(
+        self, x: torch.Tensor, v0: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        b_size, t_len, _ = x.shape
+        if self.n_rings == 1:
+            qkv = F.linear(x * self.alpha_in[0].to(x.dtype), self.wqkv_rings[0].weight)
+        else:
+            alphas = torch.cat(list(self.alpha_in), dim=0).to(x.dtype)
+            x_sc = (
+                x.view(b_size, t_len, self.n_rings, self.d_ring)
+                * alphas.view(1, 1, self.n_rings, 1)
+            ).reshape(b_size, t_len, -1)
+            w_cat = torch.cat([r.weight for r in self.wqkv_rings], dim=1)
+            qkv = F.linear(x_sc, w_cat)
+
+        q, k, v = qkv.split((self.d_attn, self.d_kv, self.d_kv), dim=-1)
+        q = self._rope(q.view(b_size, t_len, self.n_heads, self.d_head).transpose(1, 2))
+        k = self._rope(k.view(b_size, t_len, self.n_kv_heads, self.d_head).transpose(1, 2))
+        v = v.view(b_size, t_len, self.n_kv_heads, self.d_head).transpose(1, 2)
+        v_raw = v
+        if self.use_value_residual and v0 is not None and self.v_res_logit is not None:
+            lam = torch.sigmoid(self.v_res_logit).to(v.dtype)
+            v = (1.0 - lam) * v + lam * v0.to(v.dtype)
+
+        y = fast_sdpa(q, k, v, is_causal=True).transpose(1, 2).reshape(b_size, t_len, self.d_attn)
+        if self.n_rings == 1:
+            out = F.linear(y, self.wo_rings[0].weight)
+        else:
+            w_o_cat = torch.cat([r.weight for r in self.wo_rings], dim=0)
+            out = F.linear(y, w_o_cat)
+        return out, v_raw
+
+
+class RingGQA(nn.Module):
+    """Ring- and Head-Group-growable 2D-RoPE Grouped-Query Attention."""
+
+    def __init__(
+        self,
+        n_rings: int,
+        d_ring: int,
+        n_heads: int,
+        n_kv_heads: int,
+        n_layers: int,
+        max_seq_len: int = 512,
+        n_head_groups: int = 1,
+        use_value_residual: bool = False,
+        zero_init_vres: bool = False,
+    ) -> None:
+        super().__init__()
+        self.n_rings = n_rings
+        self.d_ring = d_ring
+        self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads
+        self.n_layers = n_layers
+        self.max_seq_len = max_seq_len
+        self.use_value_residual = use_value_residual
+
+        self.head_groups = nn.ModuleList(
+            [
+                _RingGQAGroup(
+                    n_rings,
+                    d_ring,
+                    n_heads,
+                    n_kv_heads,
+                    n_layers,
+                    max_seq_len=max_seq_len,
+                    use_value_residual=use_value_residual,
+                    zero_init_vres=zero_init_vres,
+                )
+                for _ in range(n_head_groups)
+            ]
+        )
+        self.group_alphas = nn.ParameterList(
+            [nn.Parameter(torch.ones(1) if g == 0 else torch.zeros(1)) for g in range(n_head_groups)]
+        )
+
+    @property
+    def n_head_groups(self) -> int:
+        return len(self.head_groups)
+
+    def grow_rings_(self, delta_c: int, optimizer: torch.optim.Optimizer | None = None) -> None:
+        for grp in self.head_groups:
+            grp.grow_rings_(delta_c, optimizer=optimizer)
+        self.n_rings += delta_c
+
+    def grow_heads_(self, delta_groups: int = 1, optimizer: torch.optim.Optimizer | None = None) -> None:
+        dev = self.head_groups[0].wqkv_rings[0].weight.device
+        dt = self.head_groups[0].wqkv_rings[0].weight.dtype
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(delta_groups):
+            grp = _RingGQAGroup(
+                self.n_rings,
+                self.d_ring,
+                self.n_heads,
+                self.n_kv_heads,
+                self.n_layers,
+                max_seq_len=self.max_seq_len,
+                use_value_residual=self.use_value_residual,
+                zero_init_vres=True,
+            ).to(device=dev, dtype=dt)
+            with torch.no_grad():
+                for a in grp.alpha_in:
+                    a.fill_(1.0)
+            ga = nn.Parameter(torch.zeros(1, device=dev, dtype=torch.float32))
+            self.head_groups.append(grp)
+            self.group_alphas.append(ga)
+            for nm, p in grp.named_parameters():
+                if "v_res_logit" in nm:
+                    added.append((p, "nodecay"))
+                elif "alpha_in" in nm:
+                    added.append((p, "gate"))
+                else:
+                    added.append((p, "muon"))
+            added.append((ga, "gate"))
+        register_new_params_in_optimizer(optimizer, added)
+
+    def forward(
+        self, x: torch.Tensor, v0_list: list[torch.Tensor] | None = None
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        if len(self.head_groups) == 1:
+            v0 = None if (v0_list is None or len(v0_list) == 0) else v0_list[0]
+            out, v_raw = self.head_groups[0](x, v0=v0)
+            return out * self.group_alphas[0].to(out.dtype), [v_raw]
+        total: torch.Tensor | None = None
+        v_raws: list[torch.Tensor] = []
+        for gi, (grp, ga) in enumerate(zip(self.head_groups, self.group_alphas, strict=False)):
+            v0 = None if (v0_list is None or gi >= len(v0_list)) else v0_list[gi]
+            yg, vr = grp(x, v0=v0)
+            v_raws.append(vr)
+            yg = yg * ga.to(yg.dtype)
+            total = yg if total is None else (total + yg)
+        assert total is not None
+        return total, v_raws
+
+
+class SharedQuatHub(nn.Module):
+    """Ring- and chunk-growable shared QuatGP / SwiGLU FFN hub."""
+
+    def __init__(
+        self,
+        n_rings: int,
+        d_ring: int,
+        k_hub: int,
+        d_hub: int,
+        n_layers: int,
+        mlp_mode: str = "quat_gp",
+    ) -> None:
+        super().__init__()
+        self.n_rings = n_rings
+        self.d_ring = d_ring
+        self.k_hub = k_hub
+        self.d_hub = d_hub
+        self.n_layers = n_layers
+        self.mlp_mode = mlp_mode
+        res_std = 0.02 / math.sqrt(2.0 * max(1, n_layers))
+
+        self.in_alphas = nn.ParameterList(
+            [nn.Parameter(torch.ones(1) if c == 0 else torch.zeros(1)) for c in range(n_rings)]
+        )
+        self.chunk_alphas = nn.ParameterList([nn.Parameter(torch.ones(1)) for _ in range(k_hub)])
+        self.w_uv_chunks = nn.ModuleList()
+        self.w_o_chunks = nn.ModuleList()
+        for _ in range(k_hub):
+            uv_c = nn.ModuleList()
+            o_c = nn.ModuleList()
+            for _ in range(n_rings):
+                l_uv = nn.Linear(d_ring, 2 * d_hub, bias=False)
+                l_o = nn.Linear(d_hub, d_ring, bias=False)
+                nn.init.normal_(l_uv.weight, std=0.02)
+                nn.init.normal_(l_o.weight, std=res_std)
+                uv_c.append(l_uv)
+                o_c.append(l_o)
+            self.w_uv_chunks.append(uv_c)
+            self.w_o_chunks.append(o_c)
+
+    def grow_rings_(self, delta_c: int, optimizer: torch.optim.Optimizer | None = None) -> None:
+        dev = self.w_uv_chunks[0][0].weight.device
+        dt = self.w_uv_chunks[0][0].weight.dtype
+        res_std = 0.02 / math.sqrt(2.0 * max(1, self.n_layers))
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(delta_c):
+            a = nn.Parameter(torch.zeros(1, device=dev, dtype=torch.float32))
+            self.in_alphas.append(a)
+            added.append((a, "gate"))
+            for k in range(self.k_hub):
+                l_uv = nn.Linear(self.d_ring, 2 * self.d_hub, bias=False).to(device=dev, dtype=dt)
+                l_o = nn.Linear(self.d_hub, self.d_ring, bias=False).to(device=dev, dtype=dt)
+                nn.init.normal_(l_uv.weight, std=0.02)
+                nn.init.normal_(l_o.weight, std=res_std)
+                self.w_uv_chunks[k].append(l_uv)
+                self.w_o_chunks[k].append(l_o)
+                added.extend([(l_uv.weight, "muon"), (l_o.weight, "muon")])
+        self.n_rings += delta_c
+        register_new_params_in_optimizer(optimizer, added)
+
+    def grow_hub_(self, delta_k: int, optimizer: torch.optim.Optimizer | None = None) -> None:
+        dev = self.w_uv_chunks[0][0].weight.device
+        dt = self.w_uv_chunks[0][0].weight.dtype
+        res_std = 0.02 / math.sqrt(2.0 * max(1, self.n_layers))
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(delta_k):
+            ca = nn.Parameter(torch.zeros(1, device=dev, dtype=torch.float32))
+            self.chunk_alphas.append(ca)
+            added.append((ca, "gate"))
+            uv_c = nn.ModuleList()
+            o_c = nn.ModuleList()
+            for _ in range(self.n_rings):
+                l_uv = nn.Linear(self.d_ring, 2 * self.d_hub, bias=False).to(device=dev, dtype=dt)
+                l_o = nn.Linear(self.d_hub, self.d_ring, bias=False).to(device=dev, dtype=dt)
+                nn.init.normal_(l_uv.weight, std=0.02)
+                nn.init.normal_(l_o.weight, std=res_std)
+                uv_c.append(l_uv)
+                o_c.append(l_o)
+                added.extend([(l_uv.weight, "muon"), (l_o.weight, "muon")])
+            self.w_uv_chunks.append(uv_c)
+            self.w_o_chunks.append(o_c)
+        self.k_hub += delta_k
+        register_new_params_in_optimizer(optimizer, added)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b_size, t_len, _ = x.shape
+        if self.n_rings == 1:
+            x_sc = x * self.in_alphas[0].to(x.dtype)
+        else:
+            alphas = torch.cat(list(self.in_alphas), dim=0).to(x.dtype)
+            x_sc = (
+                x.view(b_size, t_len, self.n_rings, self.d_ring)
+                * alphas.view(1, 1, self.n_rings, 1)
+            ).reshape(b_size, t_len, -1)
+
+        out: torch.Tensor | None = None
+        for k in range(self.k_hub):
+            w_uv = (
+                self.w_uv_chunks[k][0].weight
+                if self.n_rings == 1
+                else torch.cat([m.weight for m in self.w_uv_chunks[k]], dim=1)
+            )
+            w_o = (
+                self.w_o_chunks[k][0].weight
+                if self.n_rings == 1
+                else torch.cat([m.weight for m in self.w_o_chunks[k]], dim=0)
+            )
+            h = _act_packed(F.linear(x_sc, w_uv), self.mlp_mode)
+            yk = F.linear(h, w_o) * self.chunk_alphas[k].to(h.dtype)
+            out = yk if out is None else (out + yk)
+        assert out is not None
+        return out
+
+
+class ExpertLeaf(nn.Module):
+    """Graftable flat routed expert (`w_uv: [d_in, 2*d_exp]`, `w_o: [d_exp, d_in]`)."""
+
+    def __init__(
+        self, in_rings: int, d_ring: int, d_exp: int, n_layers: int, mlp_mode: str = "quat_gp"
+    ) -> None:
+        super().__init__()
+        self.in_rings = in_rings
+        self.d_ring = d_ring
+        self.d_exp = d_exp
+        self.n_layers = n_layers
+        self.mlp_mode = mlp_mode
+        d_in = in_rings * d_ring
+        res_std = 0.02 / math.sqrt(2.0 * max(1, n_layers))
+        w_uv = torch.empty(d_in, 2 * d_exp)
+        w_o = torch.empty(d_exp, d_in)
+        nn.init.normal_(w_uv, std=0.02)
+        nn.init.normal_(w_o, std=res_std)
+        self.w_uv = nn.Parameter(w_uv)
+        self.w_o = nn.Parameter(w_o)
+
+    def graft_rings_(self, target_rings: int, optimizer: torch.optim.Optimizer | None = None) -> bool:
+        if target_rings <= self.in_rings:
+            return False
+        add_d = (target_rings - self.in_rings) * self.d_ring
+        dev, dt = self.w_uv.device, self.w_uv.dtype
+        old_uv, old_o = self.w_uv, self.w_o
+        new_uv = nn.Parameter(
+            torch.cat([old_uv.data, torch.zeros((add_d, old_uv.shape[1]), device=dev, dtype=dt)], dim=0)
+        )
+        new_o = nn.Parameter(
+            torch.cat([old_o.data, torch.zeros((old_o.shape[0], add_d), device=dev, dtype=dt)], dim=1)
+        )
+        self.w_uv = new_uv
+        self.w_o = new_o
+        replace_param_in_optimizer(
+            optimizer,
+            old_uv,
+            new_uv,
+            lambda v: torch.cat([v, torch.zeros((add_d, v.shape[1]), device=v.device, dtype=v.dtype)], dim=0),
+        )
+        replace_param_in_optimizer(
+            optimizer,
+            old_o,
+            new_o,
+            lambda v: torch.cat([v, torch.zeros((v.shape[0], add_d), device=v.device, dtype=v.dtype)], dim=1),
+        )
+        self.in_rings = target_rings
+        return True
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        d_in = self.in_rings * self.d_ring
+        h = _act_packed(x[:, :d_in] @ self.w_uv.to(x.dtype), self.mlp_mode)
+        return h @ self.w_o.to(x.dtype)
+
+
+class SparseQuatMoE(nn.Module):
+    """Sparse QuatGP MoE with bounded cosine ring router & aux-free `router_bias` balancing."""
+
+    def __init__(
+        self,
+        n_rings: int,
+        d_ring: int,
+        k_hub: int,
+        d_hub: int,
+        n_experts: int,
+        active_k: int,
+        d_exp: int,
+        n_layers: int,
+        mlp_mode: str = "quat_gp",
+    ) -> None:
+        super().__init__()
+        self.n_rings = n_rings
+        self.d_ring = d_ring
+        self.d_exp = d_exp
+        self.active_k = active_k
+        self.n_layers = n_layers
+        self.mlp_mode = mlp_mode
+
+        self.shared_hub = SharedQuatHub(n_rings, d_ring, k_hub, d_hub, n_layers, mlp_mode=mlp_mode)
+        self.router_rings = nn.ParameterList(
+            [nn.Parameter(torch.randn(n_experts, d_ring) * 0.05) for _ in range(n_rings)]
+        )
+        self.router_beta = nn.ParameterList(
+            [nn.Parameter(torch.full((1,), 4.0) if c == 0 else torch.zeros(1)) for c in range(n_rings)]
+        )
+        self.register_buffer("router_bias", torch.zeros(n_experts, dtype=torch.float32))
+        self.register_buffer(
+            "_last_expert_counts", torch.zeros(n_experts, dtype=torch.float32), persistent=False
+        )
+        self.experts = nn.ModuleList(
+            [ExpertLeaf(n_rings, d_ring, d_exp, n_layers, mlp_mode=mlp_mode) for _ in range(n_experts)]
+        )
+        self.gated_experts = nn.ModuleList()
+        self.gated_alphas = nn.ParameterList()
+
+    def grow_rings_(self, delta_c: int, optimizer: torch.optim.Optimizer | None = None) -> None:
+        self.shared_hub.grow_rings_(delta_c, optimizer=optimizer)
+        dev, dt = self.router_rings[0].device, self.router_rings[0].dtype
+        n_slots = self.router_bias.numel()
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(delta_c):
+            rr = nn.Parameter(torch.randn(n_slots, self.d_ring, device=dev, dtype=dt) * 0.05)
+            rb = nn.Parameter(torch.zeros(1, device=dev, dtype=torch.float32))
+            self.router_rings.append(rr)
+            self.router_beta.append(rb)
+            added.extend([(rr, "adamw"), (rb, "nodecay")])
+        self.n_rings += delta_c
+        register_new_params_in_optimizer(optimizer, added)
+
+    def graft_experts_(self, optimizer: torch.optim.Optimizer | None = None) -> int:
+        n = 0
+        for exp in self.experts:
+            if exp.graft_rings_(self.n_rings, optimizer=optimizer):
+                n += 1
+        for ge in self.gated_experts:
+            if ge.graft_rings_(self.n_rings, optimizer=optimizer):
+                n += 1
+        return n
+
+    @torch.no_grad()
+    def update_load_balance_(self, gamma: float = 1e-2, clamp_val: float = 4.0) -> None:
+        if gamma <= 0.0 or len(self.experts) <= self.active_k:
+            return
+        cnt = self._last_expert_counts
+        if cnt.numel() != self.router_bias.numel():
+            return
+        tot = cnt.sum()
+        elig = self.router_bias > (-clamp_val - 0.5)
+        n_elig = elig.float().sum().clamp_min(1.0)
+        target = tot / n_elig
+        err = target - cnt
+        step = torch.where((tot > 0.0) & elig, err.sign() * float(gamma), torch.zeros_like(err))
+        updated = (self.router_bias + step).clamp(-clamp_val, clamp_val)
+        mean_elig = torch.where(elig, updated, torch.zeros_like(updated)).sum() / n_elig
+        updated = torch.where(elig, updated - mean_elig, self.router_bias)
+        self.router_bias.copy_(updated)
+
+    def _compute_scores(self, xf: torch.Tensor) -> torch.Tensor:
+        n_tok = xf.shape[0]
+        x3 = xf.view(n_tok, self.n_rings, self.d_ring).float()
+        betas = [self.router_beta[c].float() for c in range(self.n_rings)]
+        beta_sum = betas[0].abs()
+        for c in range(1, self.n_rings):
+            beta_sum = beta_sum + betas[c].abs()
+        temp_scale = 4.0 / beta_sum.clamp_min(4.0)
+        scores = torch.zeros((n_tok, self.router_bias.numel()), device=xf.device, dtype=torch.float32)
+        for c in range(self.n_rings):
+            xn = F.normalize(x3[:, c, :], dim=-1, eps=1e-6)
+            wn = F.normalize(self.router_rings[c].float(), dim=-1, eps=1e-6)
+            scores = scores + (xn @ wn.t()) * (betas[c] * temp_scale)
+        return scores
+
+    def _run_leaf_bucket(
+        self,
+        leaves: list[ExpertLeaf],
+        xf: torch.Tensor,
+        flat_local_e: torch.Tensor,
+        flat_tok: torch.Tensor,
+        flat_w: torch.Tensor,
+        routed_out: torch.Tensor,
+        in_rings: int,
+    ) -> None:
+        if flat_local_e.numel() == 0:
+            return
+        e_b = len(leaves)
+        d_in = in_rings * self.d_ring
+        order = torch.argsort(flat_local_e, stable=True)
+        se = flat_local_e.index_select(0, order)
+        st = flat_tok.index_select(0, order)
+        sw = flat_w.index_select(0, order)
+        x_s = xf[:, :d_in].index_select(0, st).contiguous()
+
+        ids = torch.arange(e_b, device=se.device, dtype=se.dtype)
+        offs = torch.searchsorted(se, ids, right=True, out_int32=True)
+        dt = x_s.dtype
+        w_uv = torch.stack([lf.w_uv for lf in leaves], dim=0).to(dt)
+        w_o = torch.stack([lf.w_o for lf in leaves], dim=0).to(dt)
+        uv = grouped_expert_mm(x_s, w_uv, offs)
+        h = _act_packed(uv, self.mlp_mode)
+        y_s = grouped_expert_mm(h, w_o, offs) * sw.unsqueeze(-1)
+        routed_out[:, :d_in].index_add_(0, st, y_s.to(routed_out.dtype))
+
+    def forward(self, x: torch.Tensor, accum_counts: bool = False) -> torch.Tensor:
+        b_size, t_len, d_model = x.shape
+        n_tok = b_size * t_len
+        xf = x.reshape(n_tok, d_model)
+        out = self.shared_hub(x).reshape(n_tok, d_model)
+
+        scores = self._compute_scores(xf)
+        sel = torch.sort(scores + self.router_bias, dim=-1, descending=True, stable=True).indices[
+            :, : self.active_k
+        ]
+        if self.training and self._last_expert_counts.numel() == scores.size(1):
+            with torch.no_grad():
+                flat_s = sel.reshape(-1)
+                if not accum_counts:
+                    self._last_expert_counts.zero_()
+                self._last_expert_counts.scatter_add_(
+                    0, flat_s, torch.ones_like(flat_s, dtype=torch.float32)
+                )
+        if self.active_k == 1 and scores.size(1) > 1:
+            p_sel = F.softmax(scores, dim=-1).gather(1, sel)
+            w = (1.0 - p_sel.detach()) + p_sel
+        else:
+            w = F.softmax(scores.gather(1, sel), dim=-1)
+
+        flat_e = sel.reshape(-1)
+        flat_tok = torch.arange(n_tok, device=x.device).unsqueeze(1).expand(n_tok, self.active_k).reshape(-1)
+        flat_w = w.reshape(-1).to(xf.dtype)
+        routed = torch.zeros_like(xf)
+
+        buckets: dict[int, list[tuple[int, ExpertLeaf]]] = {}
+        for ei, mod in enumerate(self.experts):
+            assert isinstance(mod, ExpertLeaf)
+            buckets.setdefault(mod.in_rings, []).append((ei, mod))
+
+        if len(buckets) == 1:
+            in_r, items = next(iter(buckets.items()))
+            self._run_leaf_bucket(
+                [lf for _, lf in items], xf, flat_e, flat_tok, flat_w, routed, in_r
+            )
+        else:
+            for in_r, items in buckets.items():
+                leaves = [lf for _, lf in items]
+                g2l = torch.full((len(self.experts),), -1, device=x.device, dtype=torch.long)
+                for loc_i, (glob_i, _) in enumerate(items):
+                    g2l[glob_i] = loc_i
+                loc = g2l[flat_e]
+                mask = loc >= 0
+                if mask.any():
+                    self._run_leaf_bucket(
+                        leaves, xf, loc[mask], flat_tok[mask], flat_w[mask], routed, in_r
+                    )
+
+        for ge, ga in zip(self.gated_experts, self.gated_alphas, strict=False):
+            d_in = ge.in_rings * self.d_ring
+            routed[:, :d_in] = routed[:, :d_in] + (ge(xf) * ga.to(routed.dtype)).to(routed.dtype)
+
+        return (out + routed).view(b_size, t_len, d_model)
+
+
+class SeedV0Layer(nn.Module):
+    """Single Seed-v0 decoder layer: BlockAttnRes + RingRMSNorm + RingGQA + SparseQuatMoE."""
+
+    def __init__(self, cfg: SeedV0Config, use_moe: bool = True, zero_init_gates: bool = False) -> None:
+        super().__init__()
+        self.use_moe = use_moe
+        self.attn_res_q = BlockAttnResQuery(cfg.n_rings, cfg.d_ring)
+        self.ln1 = RingRMSNorm(cfg.n_rings, cfg.d_ring)
+        self.attn = RingGQA(
+            cfg.n_rings,
+            cfg.d_ring,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.n_layers,
+            max_seq_len=cfg.max_seq_len,
+            n_head_groups=cfg.n_head_groups,
+            use_value_residual=cfg.use_value_residual,
+            zero_init_vres=zero_init_gates,
+        )
+        self.alpha_attn = nn.Parameter(torch.zeros(1) if zero_init_gates else torch.ones(1))
+
+        self.moe_res_q = BlockAttnResQuery(cfg.n_rings, cfg.d_ring)
+        self.ln2 = RingRMSNorm(cfg.n_rings, cfg.d_ring)
+        if use_moe:
+            self.moe: SparseQuatMoE | SharedQuatHub = SparseQuatMoE(
+                cfg.n_rings,
+                cfg.d_ring,
+                cfg.k_hub,
+                cfg.d_hub,
+                cfg.n_experts,
+                cfg.active_k,
+                cfg.d_exp,
+                cfg.n_layers,
+                mlp_mode=cfg.mlp_mode,
+            )
+        else:
+            self.moe = SharedQuatHub(
+                cfg.n_rings, cfg.d_ring, cfg.k_hub, cfg.d_hub, cfg.n_layers, mlp_mode=cfg.mlp_mode
+            )
+        self.alpha_moe = nn.Parameter(torch.zeros(1) if zero_init_gates else torch.ones(1))
+        self.pre_add_rings = nn.ParameterList()
+        self.pre_add_alphas = nn.ParameterList()
+
+    def grow_rings_(self, delta_c: int, optimizer: torch.optim.Optimizer | None = None) -> None:
+        self.attn_res_q.grow_rings_(delta_c, optimizer=optimizer)
+        self.ln1.grow_rings_(delta_c, optimizer=optimizer)
+        self.attn.grow_rings_(delta_c, optimizer=optimizer)
+        self.moe_res_q.grow_rings_(delta_c, optimizer=optimizer)
+        self.ln2.grow_rings_(delta_c, optimizer=optimizer)
+        self.moe.grow_rings_(delta_c, optimizer=optimizer)
+
+    def forward(
+        self,
+        partial: torch.Tensor,
+        block_hist: list[torch.Tensor],
+        v0_list: list[torch.Tensor] | None = None,
+        attn_res_q_ov: BlockAttnResQuery | None = None,
+        moe_res_q_ov: BlockAttnResQuery | None = None,
+        attn_scale_ov: torch.Tensor | None = None,
+        moe_scale_ov: torch.Tensor | None = None,
+        accum_moe_counts: bool = False,
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        if len(self.pre_add_rings) > 0:
+            bias = (
+                torch.cat([r * a for r, a in zip(self.pre_add_rings, self.pre_add_alphas, strict=False)], dim=0)
+                .to(partial.dtype)
+                .view(1, 1, -1)
+            )
+            partial = partial + bias
+
+        q_a = self.attn_res_q if attn_res_q_ov is None else attn_res_q_ov
+        q_m = self.moe_res_q if moe_res_q_ov is None else moe_res_q_ov
+
+        h_in = q_a([*block_hist, partial])
+        attn_y, v_raws = self.attn(self.ln1(h_in), v0_list=v0_list)
+        a_mult = self.alpha_attn.to(partial.dtype)
+        if attn_scale_ov is not None:
+            a_mult = a_mult * attn_scale_ov.to(partial.dtype)
+        partial = partial + attn_y * a_mult
+
+        h_in2 = q_m([*block_hist, partial])
+        if isinstance(self.moe, SparseQuatMoE):
+            moe_y = self.moe(self.ln2(h_in2), accum_counts=accum_moe_counts)
+        else:
+            moe_y = self.moe(self.ln2(h_in2))
+        m_mult = self.alpha_moe.to(partial.dtype)
+        if moe_scale_ov is not None:
+            m_mult = m_mult * moe_scale_ov.to(partial.dtype)
+        partial = partial + moe_y * m_mult
+        return partial, v_raws
+
+
+class LoopPassAdapter(nn.Module):
+    """Per-pass BlockAttnRes queries, step bias, and residual contraction scales."""
+
+    def __init__(self, n_core: int, n_rings: int, d_ring: int) -> None:
+        super().__init__()
+        self.n_core = n_core
+        self.n_rings = n_rings
+        self.d_ring = d_ring
+        self.step_emb_rings = nn.ParameterList(
+            [nn.Parameter(torch.randn(d_ring, dtype=torch.float32) * 0.01) for _ in range(n_rings)]
+        )
+        self.step_emb_alphas = nn.ParameterList(
+            [nn.Parameter(torch.ones(1) if c == 0 else torch.zeros(1)) for c in range(n_rings)]
+        )
+        self.attn_res_qs = nn.ModuleList([BlockAttnResQuery(n_rings, d_ring) for _ in range(n_core)])
+        self.moe_res_qs = nn.ModuleList([BlockAttnResQuery(n_rings, d_ring) for _ in range(n_core)])
+        self.attn_scales = nn.ParameterList([nn.Parameter(torch.ones(1)) for _ in range(n_core)])
+        self.moe_scales = nn.ParameterList([nn.Parameter(torch.ones(1)) for _ in range(n_core)])
+
+    def grow_rings_(self, delta_c: int, optimizer: torch.optim.Optimizer | None = None) -> None:
+        dev = self.step_emb_rings[0].device
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(delta_c):
+            se = nn.Parameter(torch.randn(self.d_ring, device=dev, dtype=torch.float32) * 0.01)
+            sa = nn.Parameter(torch.zeros(1, device=dev, dtype=torch.float32))
+            self.step_emb_rings.append(se)
+            self.step_emb_alphas.append(sa)
+            added.extend([(se, "nodecay"), (sa, "gate")])
+        for q in self.attn_res_qs:
+            q.grow_rings_(delta_c, optimizer=optimizer)
+        for q in self.moe_res_qs:
+            q.grow_rings_(delta_c, optimizer=optimizer)
+        self.n_rings += delta_c
+        register_new_params_in_optimizer(optimizer, added)
+
+    def step_bias(self, dtype: torch.dtype) -> torch.Tensor:
+        if self.n_rings == 1:
+            return (self.step_emb_rings[0] * self.step_emb_alphas[0]).to(dtype).view(1, 1, -1)
+        return (
+            torch.cat([r * a for r, a in zip(self.step_emb_rings, self.step_emb_alphas, strict=False)], dim=0)
+            .to(dtype)
+            .view(1, 1, -1)
+        )
+
+    @torch.no_grad()
+    def is_untrained(self) -> bool:
+        for s in self.attn_scales:
+            if float((s - 1.0).abs().max().item()) > 0.0:
+                return False
+        for s in self.moe_scales:
+            if float((s - 1.0).abs().max().item()) > 0.0:
+                return False
+        if len(self.step_emb_alphas) > 0 and float((self.step_emb_alphas[0] - 1.0).abs().max().item()) > 0.0:
+            return False
+        for q in self.attn_res_qs:
+            if float(q.q_rings[0].abs().max().item()) > 0.0:
+                return False
+        return all(float(q.q_rings[0].abs().max().item()) <= 0.0 for q in self.moe_res_qs)
+
+
+class SeedV0Model(nn.Module):
+    """OSAI Labs Model 1 Seed-v0: Ring-Factored Looped QuatGP MoE + Separable Engrams."""
+
+    def __init__(
+        self,
+        cfg: SeedV0Config,
+        budget: SeedV0Budget | None = None,
+        engram_specs: Sequence[EngramBankSpec] | None = None,
+    ) -> None:
+        super().__init__()
+        self.cfg = copy.deepcopy(cfg)
+        self.budget = budget or SeedV0Budget()
+        self.vocab_size = cfg.vocab_size
+
+        self.tok_emb_rings = nn.ModuleList()
+        self.emb_up_v = nn.ModuleList()
+        self.emb_v_alphas = nn.ParameterList()
+        self.head_down_v = nn.ModuleList()
+        self.head_v_alphas = nn.ParameterList()
+        self.head_alphas = nn.ParameterList(
+            [nn.Parameter(torch.ones(1) if c == 0 else torch.zeros(1)) for c in range(cfg.n_rings)]
+        )
+        self.lm_head_rings = nn.ModuleList()
+
+        for v in range(cfg.n_vocab_rings):
+            te = nn.Embedding(cfg.vocab_size, cfg.d_vocab)
+            nn.init.normal_(te.weight, std=0.02)
+            self.tok_emb_rings.append(te)
+
+            eu_c = nn.ModuleList()
+            hd_c = nn.ModuleList()
+            for _ in range(cfg.n_rings):
+                eu = nn.Linear(cfg.d_vocab, cfg.d_ring, bias=False)
+                hd = nn.Linear(cfg.d_ring, cfg.d_vocab, bias=False)
+                nn.init.normal_(eu.weight, std=1.0 / math.sqrt(float(cfg.d_vocab)))
+                nn.init.normal_(hd.weight, std=1.0 / math.sqrt(float(cfg.d_ring)))
+                eu_c.append(eu)
+                hd_c.append(hd)
+            self.emb_up_v.append(eu_c)
+            self.head_down_v.append(hd_c)
+            self.emb_v_alphas.append(nn.Parameter(torch.ones(1) if v == 0 else torch.zeros(1)))
+            self.head_v_alphas.append(nn.Parameter(torch.ones(1) if v == 0 else torch.zeros(1)))
+
+            lm = nn.Linear(cfg.d_vocab, cfg.vocab_size, bias=False)
+            nn.init.normal_(lm.weight, std=0.02)
+            self.lm_head_rings.append(lm)
+
+        self.block_layers = nn.ModuleList()
+        self.loop_adapters = nn.ModuleList()
+        if cfg.n_core > 0:
+            self.cfg.n_layers = cfg.n_preamble + cfg.n_loops * cfg.n_core + cfg.n_coda
+            li = 0
+            for cnt in (cfg.n_preamble, cfg.n_core, cfg.n_coda):
+                bl = nn.ModuleList()
+                for _ in range(cnt):
+                    use_moe = (cfg.moe_every > 0) and ((li + 1) % cfg.moe_every == 0)
+                    bl.append(SeedV0Layer(self.cfg, use_moe=use_moe, zero_init_gates=False))
+                    li += 1
+                self.block_layers.append(bl)
+            for _ in range(max(cfg.max_loop_adapters, cfg.n_loops)):
+                self.loop_adapters.append(LoopPassAdapter(cfg.n_core, cfg.n_rings, cfg.d_ring))
+        else:
+            n_blk = max(1, min(cfg.n_blocks, cfg.n_layers))
+            base_per, rem = divmod(cfg.n_layers, n_blk)
+            li = 0
+            for b in range(n_blk):
+                bl = nn.ModuleList()
+                for _ in range(base_per + (1 if b < rem else 0)):
+                    use_moe = (cfg.moe_every > 0) and ((li + 1) % cfg.moe_every == 0)
+                    bl.append(SeedV0Layer(cfg, use_moe=use_moe, zero_init_gates=False))
+                    li += 1
+                self.block_layers.append(bl)
+
+        self.final_norm = RingRMSNorm(cfg.n_rings, cfg.d_ring)
+        self.ln_head = RingRMSNorm(cfg.n_vocab_rings, cfg.d_vocab)
+        self.engram_banks = nn.ModuleList()
+        if engram_specs:
+            n_sites = max(1, len(cfg.engram_sites))
+            for sp in engram_specs:
+                self.engram_banks.append(EngramBank(sp, cfg.n_rings, cfg.d_ring, n_sites=n_sites))
+
+        self._max_trained_loops: int = 0
+
+    @property
+    def d_vocab(self) -> int:
+        return self.cfg.n_vocab_rings * self.cfg.d_vocab
+
+    @property
+    def d_model(self) -> int:
+        return self.cfg.n_rings * self.cfg.d_ring
+
+    @property
+    def is_looped(self) -> bool:
+        return self.cfg.n_core > 0
+
+    def all_layers(self) -> list[SeedV0Layer]:
+        return [ly for blk in self.block_layers for ly in blk]
+
+    @torch.no_grad()
+    def infer_trained_loop_passes_(self) -> int:
+        if not self.is_looped or len(self.loop_adapters) == 0:
+            self._max_trained_loops = 0
+            return 0
+        highest = 0
+        for idx, ad in enumerate(self.loop_adapters):
+            if not ad.is_untrained():
+                highest = idx + 1
+        self._max_trained_loops = highest
+        return highest
+
+    @property
+    def trained_loop_passes(self) -> int:
+        if not self.is_looped or len(self.loop_adapters) == 0:
+            return 0
+        if self._max_trained_loops > 0:
+            return min(self._max_trained_loops, len(self.loop_adapters))
+        return self.infer_trained_loop_passes_()
+
+    def active_loop_limit(self, training: bool | None = None) -> int:
+        n_ad = len(self.loop_adapters)
+        if n_ad == 0:
+            return 0
+        is_tr = self.training if training is None else bool(training)
+        if is_tr:
+            return n_ad
+        mtl = self.trained_loop_passes
+        if mtl > 0:
+            return min(mtl, n_ad)
+        return min(max(1, int(self.cfg.n_loops)), n_ad)
+
+    def resolve_loop_pass(self, r: int, training: bool | None = None) -> tuple[int, bool, float]:
+        limit = self.active_loop_limit(training=training)
+        last_idx = max(0, limit - 1)
+        is_extrap = r >= limit
+        ad_idx = min(r, last_idx)
+        extra = max(0, r - last_idx)
+        decay = float(self.cfg.loop_extrap_decay)
+        scale = (decay**extra) if (is_extrap and decay != 1.0) else 1.0
+        return ad_idx, is_extrap, scale
+
+    @torch.no_grad()
+    def update_moe_load_balance_(self, gamma: float = 1e-2, clamp_val: float = 4.0) -> None:
+        for ly in self.all_layers():
+            if isinstance(ly.moe, SparseQuatMoE):
+                ly.moe.update_load_balance_(gamma=gamma, clamp_val=clamp_val)
+
+    def moe_balance_summary(self) -> dict[str, float]:
+        actives, max_pcts = [], []
+        for ly in self.all_layers():
+            if isinstance(ly.moe, SparseQuatMoE):
+                c = ly.moe._last_expert_counts.detach().cpu().tolist()
+                tot = sum(c)
+                if tot > 0:
+                    actives.append(sum(1 for x in c if x > 0))
+                    max_pcts.append(max(c) / tot * 100.0)
+        if not actives:
+            return {}
+        return {
+            "min_active": float(min(actives)),
+            "mean_active": round(sum(actives) / len(actives), 1),
+            "max_top1_pct": round(max(max_pcts), 1),
+        }
+
+    def attach_engram_bank_(
+        self, bank: EngramBank, zero_init: bool = False, optimizer: torch.optim.Optimizer | None = None
+    ) -> None:
+        assert bank.n_rings == self.cfg.n_rings and bank.d_ring == self.cfg.d_ring
+        dev = self.tok_emb_rings[0].weight.device
+        dt = self.tok_emb_rings[0].weight.dtype
+        bank = bank.to(device=dev, dtype=dt)
+        if zero_init:
+            bank.zero_init_gates_()
+        self.engram_banks.append(bank)
+        if optimizer is not None:
+            added: list[tuple[nn.Parameter, str]] = [(bank.table.weight, "engram_table")]
+            for nm, p in bank.site_gates.named_parameters():
+                if not p.requires_grad:
+                    continue
+                if any(k in nm for k in ("site_alpha", "gamma_k", "alpha_v", "conv_alpha")):
+                    added.append((p, "gate"))
+                elif p.ndim >= 2:
+                    added.append((p, "adamw"))
+                else:
+                    added.append((p, "nodecay"))
+            register_new_params_in_optimizer(optimizer, added)
+
+    def make_bank_gates(
+        self,
+        device: torch.device,
+        active_names: Sequence[str] | None = None,
+        apply_dropout: bool = False,
+    ) -> torch.Tensor | None:
+        if len(self.engram_banks) == 0:
+            return None
+        name_set = None if active_names is None else set(active_names)
+        vals: list[float] = []
+        for bank in self.engram_banks:
+            if name_set is not None:
+                vals.append(1.0 if bank.spec.name in name_set else 0.0)
+            elif apply_dropout and bank.spec.dropout_p > 0.0:
+                p = float(bank.spec.dropout_p)
+                keep = float(torch.rand(1).item()) >= p
+                vals.append((1.0 / (1.0 - p)) if keep else 0.0)
+            else:
+                vals.append(1.0)
+        return torch.tensor(vals, device=device, dtype=torch.float32)
+
+    def grow_width_(self, delta_c: int = 1, optimizer: torch.optim.Optimizer | None = None) -> bool:
+        """Zero-shock trunk width expansion (`n_rings -> n_rings + delta_c`)."""
+        if self.cfg.n_rings + delta_c > self.budget.max_rings:
+            return False
+        dev = self.tok_emb_rings[0].weight.device
+        dt = self.tok_emb_rings[0].weight.dtype
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(delta_c):
+            for v in range(self.cfg.n_vocab_rings):
+                eu = nn.Linear(self.cfg.d_vocab, self.cfg.d_ring, bias=False).to(device=dev, dtype=dt)
+                hd = nn.Linear(self.cfg.d_ring, self.cfg.d_vocab, bias=False).to(device=dev, dtype=dt)
+                nn.init.normal_(eu.weight, std=1.0 / math.sqrt(float(self.cfg.d_vocab)))
+                nn.init.normal_(hd.weight, std=1.0 / math.sqrt(float(self.cfg.d_ring)))
+                self.emb_up_v[v].append(eu)
+                self.head_down_v[v].append(hd)
+                added.extend([(eu.weight, "adamw"), (hd.weight, "adamw")])
+            ha = nn.Parameter(torch.zeros(1, device=dev, dtype=torch.float32))
+            self.head_alphas.append(ha)
+            added.append((ha, "gate"))
+        for ly in self.all_layers():
+            ly.grow_rings_(delta_c, optimizer=optimizer)
+        for la in self.loop_adapters:
+            la.grow_rings_(delta_c, optimizer=optimizer)
+        for bank in self.engram_banks:
+            added.extend(bank.grow_rings_(delta_c))
+        self.final_norm.grow_rings_(delta_c, optimizer=optimizer)
+        self.cfg.n_rings += delta_c
+        register_new_params_in_optimizer(optimizer, added)
+        return True
+
+    def _embed_tokens(self, idx: torch.Tensor) -> torch.Tensor:
+        if self.cfg.n_vocab_rings == 1:
+            e0 = self.tok_emb_rings[0](idx)
+            if self.cfg.n_rings == 1:
+                return self.emb_up_v[0][0](e0) * self.emb_v_alphas[0].to(e0.dtype)
+            w_eu = torch.cat([r.weight for r in self.emb_up_v[0]], dim=0)
+            return F.linear(e0, w_eu) * self.emb_v_alphas[0].to(e0.dtype)
+
+        x_tot: torch.Tensor | None = None
+        for v in range(self.cfg.n_vocab_rings):
+            ev = self.tok_emb_rings[v](idx)
+            if self.cfg.n_rings == 1:
+                xv = self.emb_up_v[v][0](ev)
+            else:
+                w_eu = torch.cat([r.weight for r in self.emb_up_v[v]], dim=0)
+                xv = F.linear(ev, w_eu)
+            xv = xv * self.emb_v_alphas[v].to(xv.dtype)
+            x_tot = xv if x_tot is None else (x_tot + xv)
+        assert x_tot is not None
+        return x_tot
+
+    def _project_to_vocab_space(self, h_trunk: torch.Tensor) -> torch.Tensor:
+        xn = self.final_norm(h_trunk)
+        b_size, t_len, _ = xn.shape
+        if self.cfg.n_rings == 1:
+            x_sc = xn * self.head_alphas[0].to(xn.dtype)
+        else:
+            alphas = torch.cat(list(self.head_alphas), dim=0).to(xn.dtype)
+            x_sc = (
+                xn.view(b_size, t_len, self.cfg.n_rings, self.cfg.d_ring)
+                * alphas.view(1, 1, self.cfg.n_rings, 1)
+            ).reshape(b_size, t_len, -1)
+
+        if self.cfg.n_vocab_rings == 1:
+            w_hd = (
+                self.head_down_v[0][0].weight
+                if self.cfg.n_rings == 1
+                else torch.cat([r.weight for r in self.head_down_v[0]], dim=1)
+            )
+            h_v = F.linear(x_sc, w_hd)
+            return self.ln_head(h_v) * self.head_v_alphas[0].to(h_v.dtype)
+
+        parts = []
+        for v in range(self.cfg.n_vocab_rings):
+            w_hd = (
+                self.head_down_v[v][0].weight
+                if self.cfg.n_rings == 1
+                else torch.cat([r.weight for r in self.head_down_v[v]], dim=1)
+            )
+            parts.append(F.linear(x_sc, w_hd))
+        h_cat = self.ln_head(torch.cat(parts, dim=-1))
+        va = torch.cat(list(self.head_v_alphas), dim=0).to(h_cat.dtype).view(
+            1, 1, self.cfg.n_vocab_rings, 1
+        )
+        return (h_cat.view(b_size, t_len, self.cfg.n_vocab_rings, self.cfg.d_vocab) * va).reshape(
+            b_size, t_len, -1
+        )
+
+    def _apply_engram_site(
+        self,
+        site_idx: int,
+        partial: torch.Tensor,
+        bank_embs: list[torch.Tensor],
+        bank_gates: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if not bank_embs or bank_gates is None:
+            return partial
+        for bi, (bank, eb) in enumerate(zip(self.engram_banks, bank_embs, strict=False)):
+            if site_idx < bank.n_sites:
+                partial = partial + bank.apply_site(site_idx, partial, eb, bank_gates[bi])
+        return partial
+
+    def _lm_head_weight(self) -> torch.Tensor:
+        if self.cfg.n_vocab_rings == 1:
+            return self.lm_head_rings[0].weight
+        return torch.cat([m.weight for m in self.lm_head_rings], dim=1)
+
+    def run_trunk(
+        self,
+        idx: torch.Tensor,
+        *,
+        n_loops: int | None = None,
+        bank_gates: torch.Tensor | None = None,
+        active_engrams: Sequence[str] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run full trunk returning `(h_vocab [B, T, d_vocab], trunk_partial [B, T, d_model])`."""
+        cur_loops = self.cfg.n_loops if n_loops is None else int(n_loops)
+        if self.is_looped and self.training and len(self.loop_adapters) > 0:
+            self._max_trained_loops = max(
+                self._max_trained_loops, min(cur_loops, len(self.loop_adapters))
+            )
+
+        x = self._embed_tokens(idx)
+        bank_embs = [bank.lookup(idx) for bank in self.engram_banks]
+        if bank_embs and bank_gates is None:
+            bank_gates = self.make_bank_gates(
+                x.device,
+                active_names=active_engrams,
+                apply_dropout=(self.training and active_engrams is None),
+            )
+
+        block_hist: list[torch.Tensor] = [x]
+        partial = x
+        v0_list: list[torch.Tensor] | None = None
+
+        if self.is_looped:
+            for ly in self.block_layers[0]:
+                partial, v_raws = ly(partial, block_hist, v0_list=v0_list)
+                if self.cfg.use_value_residual and v0_list is None:
+                    v0_list = v_raws
+            block_hist.append(partial)
+            partial = self._apply_engram_site(0, partial, bank_embs, bank_gates)
+
+            limit = self.active_loop_limit()
+            last_idx = max(0, limit - 1)
+            norm_cap = float(self.cfg.loop_extrap_norm_cap)
+            need_anchor = (cur_loops > limit) and (norm_cap > 0.0)
+            anchor_rms: torch.Tensor | None = None
+            for r in range(cur_loops):
+                ad_idx, is_extrap, scale = self.resolve_loop_pass(r)
+                ad = self.loop_adapters[ad_idx]
+                if not (is_extrap and self.cfg.loop_extrap_skip_step_bias):
+                    sb = ad.step_bias(partial.dtype)
+                    partial = partial + (sb * scale if scale != 1.0 else sb)
+                for i, ly in enumerate(self.block_layers[1]):
+                    a_sc = ad.attn_scales[i] * scale if scale != 1.0 else ad.attn_scales[i]
+                    m_sc = ad.moe_scales[i] * scale if scale != 1.0 else ad.moe_scales[i]
+                    partial, v_raws = ly(
+                        partial,
+                        block_hist,
+                        v0_list=v0_list,
+                        attn_res_q_ov=ad.attn_res_qs[i],
+                        moe_res_q_ov=ad.moe_res_qs[i],
+                        attn_scale_ov=a_sc,
+                        moe_scale_ov=m_sc,
+                        accum_moe_counts=(r > 0),
+                    )
+                    if self.cfg.use_value_residual and v0_list is None:
+                        v0_list = v_raws
+                if need_anchor and r == last_idx:
+                    anchor_rms = (
+                        partial.float().pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
+                    )
+                elif is_extrap and need_anchor and anchor_rms is not None:
+                    cur_rms = partial.float().pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
+                    ratio = ((anchor_rms * norm_cap) / cur_rms).clamp_max(1.0).to(partial.dtype)
+                    partial = partial * ratio
+                if is_extrap and self.cfg.loop_extrap_replace_hist:
+                    block_hist[-1] = partial
+                else:
+                    block_hist.append(partial)
+                if r == 0:
+                    partial = self._apply_engram_site(1, partial, bank_embs, bank_gates)
+
+            for ly in self.block_layers[2]:
+                partial, _ = ly(partial, block_hist, v0_list=v0_list)
+            block_hist.append(partial)
+        else:
+            site_map = {int(b): s for s, b in enumerate(self.cfg.engram_sites)}
+            for bi, blk in enumerate(self.block_layers):
+                for ly in blk:
+                    partial, v_raws = ly(partial, block_hist, v0_list=v0_list)
+                    if self.cfg.use_value_residual and v0_list is None:
+                        v0_list = v_raws
+                block_hist.append(partial)
+                if bi in site_map:
+                    partial = self._apply_engram_site(site_map[bi], partial, bank_embs, bank_gates)
+
+        h_vocab = self._project_to_vocab_space(partial)
+        return h_vocab, partial
+
+    def forward(
+        self,
+        idx: torch.Tensor,
+        targets: torch.Tensor | None = None,
+        *,
+        return_logits: bool = True,
+        n_loops: int | None = None,
+        bank_gates: torch.Tensor | None = None,
+        active_engrams: Sequence[str] | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        h_vocab, _ = self.run_trunk(
+            idx, n_loops=n_loops, bank_gates=bank_gates, active_engrams=active_engrams
+        )
+        w_lm = self._lm_head_weight()
+        if targets is not None and not return_logits:
+            loss = chunked_linear_ce(h_vocab, w_lm, targets)
+            return None, loss
+        logits = F.linear(h_vocab, w_lm.to(h_vocab.dtype))
+        loss = None
+        if targets is not None:
+            loss = F.cross_entropy(logits.float().reshape(-1, self.vocab_size), targets.long().reshape(-1))
+        return logits, loss
+
+    def export_topology(self) -> dict[str, Any]:
+        blocks_meta = []
+        for blk in self.block_layers:
+            b_meta = []
+            for ly in blk:
+                use_moe = isinstance(ly.moe, SparseQuatMoE)
+                l_meta: dict[str, Any] = {
+                    "n_head_groups": ly.attn.n_head_groups,
+                    "has_pre_add": len(ly.pre_add_rings) > 0,
+                    "use_moe": use_moe,
+                    "k_hub": ly.moe.shared_hub.k_hub if use_moe else ly.moe.k_hub,
+                }
+                if use_moe:
+                    assert isinstance(ly.moe, SparseQuatMoE)
+                    l_meta["experts"] = [{"kind": "leaf", "in_rings": e.in_rings} for e in ly.moe.experts]
+                    l_meta["gated_experts"] = [
+                        {"kind": "leaf", "in_rings": e.in_rings} for e in ly.moe.gated_experts
+                    ]
+                b_meta.append(l_meta)
+            blocks_meta.append(b_meta)
+        return {
+            "cfg": asdict(self.cfg),
+            "budget": asdict(self.budget),
+            "blocks": blocks_meta,
+            "n_loop_adapters": len(self.loop_adapters),
+            "max_trained_loops": self.trained_loop_passes,
+            "engram_specs": [],
+        }
+
+    def save_safetensors_dir(
+        self,
+        out_dir: str | Path,
+        *,
+        tag: str,
+        stage: str,
+        tokens_seen: int,
+        step: int,
+        notes: str = "",
+        extra: dict[str, Any] | None = None,
+    ) -> Path:
+        from safetensors.torch import save_file  # type: ignore[import-not-found]
+
+        dst = Path(out_dir)
+        dst.mkdir(parents=True, exist_ok=True)
+        sd = {
+            k: v.detach().cpu().contiguous()
+            for k, v in self.state_dict().items()
+            if not k.startswith("engram_banks.")
+        }
+        save_file(sd, str(dst / "model.safetensors"))
+
+        engram_dir = dst / "engrams"
+        for bank in self.engram_banks:
+            bank.save_safetensors(engram_dir)
+
+        meta: dict[str, Any] = {
+            "architecture": "model1_seed_v0",
+            "tag": tag,
+            "stage": stage,
+            "notes": notes,
+            "tokens_seen": int(tokens_seen),
+            "step": int(step),
+            "backbone_params": sum(v.numel() for v in sd.values()),
+            "tokenizer_path": "tokenizer/tokenizer_config.json",
+            "topology": self.export_topology(),
+        }
+        if extra:
+            meta["extra"] = extra
+        (dst / "config.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        return dst
+
+    @classmethod
+    def load_safetensors_dir(
+        cls,
+        ckpt_dir: str | Path,
+        *,
+        device: torch.device | str = "cpu",
+        load_engrams: bool = True,
+    ) -> tuple[SeedV0Model, dict[str, Any]]:
+        from safetensors.torch import load_file  # type: ignore[import-not-found]
+
+        root = Path(ckpt_dir)
+        meta: dict[str, Any] = json.loads((root / "config.json").read_text(encoding="utf-8"))
+        topo = meta["topology"]
+        cfg = SeedV0Config.from_dict(topo["cfg"])
+        budget = SeedV0Budget.from_dict(topo.get("budget", {}))
+        model = cls(cfg=cfg, budget=budget)
+
+        # Match dynamically grown head groups / hub chunks / partial-ring experts if present
+        for bi, b_meta in enumerate(topo.get("blocks", [])):
+            for li, l_meta in enumerate(b_meta):
+                ly = model.block_layers[bi][li]
+                if l_meta.get("n_head_groups", 1) > ly.attn.n_head_groups:
+                    ly.attn.grow_heads_(l_meta["n_head_groups"] - ly.attn.n_head_groups)
+                if isinstance(ly.moe, SparseQuatMoE):
+                    if l_meta.get("k_hub", 1) > ly.moe.shared_hub.k_hub:
+                        ly.moe.shared_hub.grow_hub_(l_meta["k_hub"] - ly.moe.shared_hub.k_hub)
+                    for ei, em in enumerate(l_meta.get("experts", [])):
+                        if ei < len(ly.moe.experts) and em.get("in_rings", cfg.n_rings) != cfg.n_rings:
+                            ly.moe.experts[ei] = ExpertLeaf(
+                                int(em["in_rings"]), cfg.d_ring, cfg.d_exp, cfg.n_layers, cfg.mlp_mode
+                            )
+
+        sd = load_file(str(root / "model.safetensors"), device="cpu")
+        model.load_state_dict(sd, strict=True)
+        saved_mtl = int(topo.get("max_trained_loops", 0))
+        if model.is_looped and saved_mtl > 0:
+            model._max_trained_loops = min(saved_mtl, len(model.loop_adapters))
+        else:
+            model.infer_trained_loop_passes_()
+        model = model.to(device)
+
+        if load_engrams and (root / "engrams").is_dir():
+            for meta_file in sorted((root / "engrams").glob("*.json")):
+                bank = EngramBank.load_safetensors(meta_file, device=device)
+                model.attach_engram_bank_(bank, zero_init=False)
+
+        return model, meta
