@@ -565,3 +565,37 @@ def test_kv_cache_exact_parity_and_rl_tasks() -> None:
         )
         res = comp.score(Trajectory((), (), metadata=task.verifier_metadata(resp)))
         assert res.passed, f"Reference solution failed verifier for {task.task_id}: {res.diagnostics}"
+
+    # Verify Base-RLVR safe AST evaluator & all procedural task gold solutions (train & OOD)
+    import random as _rand
+
+    from experiments.seed_v0_cpt.train_base_rl import safe_eval_py_expr, sample_base_task
+
+    ok, val = safe_eval_py_expr("sum(x for x in nums if x % 2 == 0)", {"nums": [1, 2, 3, 4]})
+    assert ok and val == 6
+    ok_s, val_s = safe_eval_py_expr("s[::-1]", {"s": "abc"})
+    assert ok_s and val_s == "cba"
+    ok_bad, _ = safe_eval_py_expr("__import__('os').system('echo hi')", {})
+    assert not ok_bad
+
+    rng = _rand.Random(17)
+    for fam in (
+        "math_arith_s1",
+        "math_arith_s2",
+        "math_algebra",
+        "code_func_s1",
+        "code_func_s2",
+        "logic_bind",
+        "counterfactual",
+    ):
+        for is_ood in (False, True):
+            for _ in range(4):
+                t = sample_base_task(fam, rng, ood=is_ood)
+                if t.py_tests is not None:
+                    for env, expected in t.py_tests:
+                        ok_e, got_e = safe_eval_py_expr(t.gold, env)
+                        assert ok_e, f"AST eval failed for {fam} gold={t.gold!r}"
+                        if isinstance(expected, float):
+                            assert abs(float(got_e) - expected) < 1e-6
+                        else:
+                            assert got_e == expected
