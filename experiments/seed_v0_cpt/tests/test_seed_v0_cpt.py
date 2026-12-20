@@ -320,11 +320,20 @@ def test_vision_tower_jepa_bridge_and_multimodal_trunk(tmp_path: Path) -> None:
         assert lg_a is not None and lg_b is not None
         assert float((lg_a - lg_b).abs().max().item()) == 0.0
 
-    # V3: Joint Image I-JEPA + Cross-Modal Vision<->Text JEPA + Multimodal Text CE backward + EMA + SafeTensors
+    # V3: Joint Image I-JEPA + Cross-Modal Vision<->Text JEPA + Connector Isometry + Multimodal CE
+    from experiments.seed_v0_cpt.vision_jepa import connector_isometry_loss
+
     model.train()
     vbridge.train()
     jepa_head.train()
-    vis_emb, _, _ = vbridge.encode_for_trunk(img_sq)
+    vis_emb, z_vis, pred_t = vbridge.encode_for_trunk(img_sq)
+    loss_iso, post_cos = connector_isometry_loss(vis_emb, z_vis, pred_t)
+    assert torch.isfinite(loss_iso) and -1.0 <= post_cos <= 1.0
+    # Collapsed constant soft-prompt must trigger a large isometry penalty
+    collapsed = vis_emb.mean(dim=0, keepdim=True).expand_as(vis_emb)
+    loss_iso_col, col_cos = connector_isometry_loss(collapsed, z_vis, pred_t)
+    assert col_cos > 0.99 and float(loss_iso_col.item()) > float(loss_iso.item())
+
     targets = torch.randint(0, 128, (2, 15))
     targets[:, :6] = -100  # compute text CE only on post-vision text tokens
 
@@ -343,7 +352,7 @@ def test_vision_tower_jepa_bridge_and_multimodal_trunk(tmp_path: Path) -> None:
         img_sq, z_txt_on, z_txt_tgt, text_mask=~vis_mask
     )
 
-    total = loss_ce + loss_img_jepa + loss_xm_jepa
+    total = loss_ce + loss_img_jepa + loss_xm_jepa + loss_iso
     assert torch.isfinite(total) and "img_jepa_sl1" in s_img and "v2t_sl1" in s_xm
     total.backward()
     assert vbridge.vision_encoder.patch_embed.weight.grad is not None

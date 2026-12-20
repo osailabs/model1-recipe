@@ -65,6 +65,7 @@ from experiments.seed_v0_cpt.vision_jepa import (
     VISION_START_ID,
     VisionJepaBridge,
     VisionJepaConfig,
+    connector_isometry_loss,
     connector_variance_loss,
 )
 
@@ -195,11 +196,10 @@ def _extract_image_text_pairs(
                 for turn in convs:
                     frm = str(turn.get("from", "")).lower()
                     val = str(turn.get("value", "")).replace("<image>", "").strip()
-                    if frm in ("human", "user") and val:
-                        prompt = val
-                    elif frm in ("gpt", "assistant") and val:
+                    if frm in ("gpt", "assistant") and val:
                         target = val
                         break
+                # LLaVA-ReCap-558K is pure captioning: train directly as [VIS] -> Caption
                 if len(target) >= 12:
                     pairs.append((img_bytes, prompt, target))
                     if max_rows is not None and len(pairs) >= max_rows:
@@ -518,12 +518,14 @@ def evaluate_vision_jepa(
     r5_sum = 0.0
     v2t_sum = 0.0
     img_sl1_sum = 0.0
+    vcos_sum = 0.0
     n_b = max(1, len(eval_batches))
 
     for raw in eval_batches:
         b = {k: torch.from_numpy(v).to(device) for k, v in raw.items()}
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-            vis_embeds, z_vis, _ = vbridge.encode_for_trunk(b["images"])
+            vis_embeds, z_vis, pred_t = vbridge.encode_for_trunk(b["images"])
+            _, post_off_cos = connector_isometry_loss(vis_embeds, z_vis, pred_t)
             _, loss_real = model(
                 b["mm_ids"],
                 targets=b["mm_targets"],
@@ -557,7 +559,6 @@ def evaluate_vision_jepa(
             )
 
             # Image -> Text retrieval R@1 and R@5 using cross-attended JEPA predictor `pred_t`
-            pred_t = vbridge.predict_text_latent(z_vis)
             v_vec = F.normalize(pred_t.float(), dim=-1, eps=1e-6)
             w_m = b["txt_mask"].float().unsqueeze(-1)
             t_pool = (z_txt.float() * w_m).sum(dim=1) / w_m.sum(dim=1).clamp_min(1.0)
@@ -575,6 +576,7 @@ def evaluate_vision_jepa(
         r5_sum += r5
         v2t_sum += s_xm["v2t_sl1"]
         img_sl1_sum += s_img["img_jepa_sl1"]
+        vcos_sum += post_off_cos
 
     if was_m:
         model.train()
@@ -589,6 +591,7 @@ def evaluate_vision_jepa(
         "vlm_ce_real": round(ce_r, 4),
         "vlm_ce_shuf": round(ce_s, 4),
         "grounding_gap": round(ce_s - ce_r, 4),
+        "vis_off_cos": round(vcos_sum / n_b, 4),
         "ret_r1_pct": round(r1_sum / n_b, 2),
         "ret_r5_pct": round(r5_sum / n_b, 2),
         "v2t_sl1": round(v2t_sum / n_b, 4),
@@ -681,6 +684,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--w-img-jepa", type=float, default=1.0)
     p.add_argument("--w-xm-jepa", type=float, default=1.0)
     p.add_argument("--w-conn-var", type=float, default=0.5)
+    p.add_argument("--w-conn-iso", type=float, default=4.0)
+    p.add_argument(
+        "--reset-connector",
+        action="store_true",
+        help="Keep pretrained Vision+JEPA weights from --seed-tag while re-initializing trunk_connector",
+    )
     p.add_argument(
         "--init-vision-from",
         type=Path,
@@ -780,8 +789,21 @@ def main() -> int:
             f"(loaded={n_loaded} tensors, fresh connector={n_fresh} tensors)"
         )
     elif (ckpt_dir / "vision_jepa.safetensors").exists():
-        vbridge = VisionJepaBridge.load_safetensors(ckpt_dir, device=device)
-        print(f"Resumed Vision-JEPA bridge from [{args.seed_tag}]")
+        if args.reset_connector:
+            vcfg = VisionJepaConfig(
+                d_jepa=jepa_head.cfg.d_jepa,
+                n_rings=model.cfg.n_rings,
+                d_ring=model.cfg.d_ring,
+            )
+            vbridge = VisionJepaBridge(vcfg).to(device)
+            n_loaded, n_fresh = vbridge.load_pretrained_vision_only_(ckpt_dir)
+            print(
+                f"Resumed Vision+JEPA from [{args.seed_tag}] with fresh trunk_connector "
+                f"(loaded={n_loaded} tensors, fresh={n_fresh} tensors)"
+            )
+        else:
+            vbridge = VisionJepaBridge.load_safetensors(ckpt_dir, device=device)
+            print(f"Resumed Vision-JEPA bridge from [{args.seed_tag}]")
     else:
         vcfg = VisionJepaConfig(
             d_jepa=jepa_head.cfg.d_jepa,
@@ -1004,9 +1026,10 @@ def main() -> int:
                     b["images"], z_txt_on, z_txt_tgt, text_mask=b["txt_mask"]
                 )
 
-                # 3. Multimodal Caption/QA CE + Connector Variance Hinge (prevents mean-bias collapse!)
-                vis_embeds, _, _ = vbridge.encode_for_trunk(b["images"])
+                # 3. Multimodal Caption/QA CE + Scale-Invariant JEPA Isometry (prevents soft-prompt collapse!)
+                vis_embeds, z_vis_m, pred_t_m = vbridge.encode_for_trunk(b["images"])
                 loss_cvar = connector_variance_loss(vis_embeds, target_std=0.25)
+                loss_iso, post_off_cos = connector_isometry_loss(vis_embeds, z_vis_m, pred_t_m)
                 h_vocab, _ = model.run_trunk(
                     b["mm_ids"],
                     n_loops=2,
@@ -1022,6 +1045,7 @@ def main() -> int:
                     + float(args.w_img_jepa) * loss_img
                     + float(args.w_xm_jepa) * loss_xm
                     + float(args.w_conn_var) * loss_cvar
+                    + float(args.w_conn_iso) * loss_iso
                 )
 
             total_loss.backward()
@@ -1077,15 +1101,18 @@ def main() -> int:
                     "t2v_sl1": round(s_xm["t2v_sl1"], 4),
                     "nce": round(s_xm["align_nce"], 4),
                     "vis_bstd": round(vis_bstd, 4),
+                    "vis_cos": round(post_off_cos, 4),
+                    "iso": round(float(loss_iso.detach().item()), 4),
                     "imgs_per_s": round(ips, 1),
                 }
                 with log_path.open("a", encoding="utf-8") as lf:
                     lf.write(json.dumps(rec) + "\n")
                 print(
                     f"  step={step_i:5d}/{args.steps} | imgs={images_seen:7,d} | "
-                    f"ce={rec['vlm_ce']:.4f} | img_jepa={rec['img_sl1']:.4f} | "
-                    f"v2t={rec['v2t_sl1']:.4f} | nce={rec['nce']:.3f} | "
-                    f"bstd={rec['vis_bstd']:.3f} | {ips:6.1f} img/s | {elapsed/60:.1f}m",
+                    f"ce={rec['vlm_ce']:.4f} | v2t={rec['v2t_sl1']:.4f} | "
+                    f"nce={rec['nce']:.3f} | bstd={rec['vis_bstd']:.3f} | "
+                    f"vcos={rec['vis_cos']:.3f} | iso={rec['iso']:.3f} | "
+                    f"{ips:6.1f} img/s | {elapsed/60:.1f}m",
                     flush=True,
                 )
 
