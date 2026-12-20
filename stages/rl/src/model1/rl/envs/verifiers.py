@@ -274,7 +274,7 @@ class MathVerifier:
     """Deterministic mathematical reasoning verifier with optional format shaping."""
 
     name: str = "math"
-    format_bonus: float = 0.10
+    format_bonus: float = 0.02
     repetition_penalty: float = 0.25
     strict_eval: bool = False
 
@@ -462,7 +462,7 @@ class PythonCodeVerifier:
 
     name: str = "code"
     timeout_s: float = 2.0
-    format_bonus: float = 0.05
+    format_bonus: float = 0.02
     strict_eval: bool = False
 
     def score(self, trajectory: Trajectory) -> RewardResult:
@@ -489,6 +489,7 @@ class PythonCodeVerifier:
                     "passed_tests": n_pass,
                     "total_tests": n_tot,
                     "err": err,
+                    "format_ok": fmt_ok,
                 },
             )
 
@@ -565,7 +566,7 @@ class MCQVerifier:
     """Multiple-choice science/reasoning verifier (ARC-Challenge, ARC-Easy, SciQ)."""
 
     name: str = "science"
-    format_bonus: float = 0.10
+    format_bonus: float = 0.02
     repetition_penalty: float = 0.25
     strict_eval: bool = False
 
@@ -624,7 +625,7 @@ class LogicVerifier:
     """Deterministic verifier for Boolean logic, sequence deduction, and code-state tracing."""
 
     name: str = "logic"
-    format_bonus: float = 0.10
+    format_bonus: float = 0.02
     repetition_penalty: float = 0.25
     strict_eval: bool = False
 
@@ -668,7 +669,7 @@ class LogicVerifier:
             return RewardResult(
                 reward=1.0 if correct else 0.0,
                 passed=correct,
-                diagnostics={"pred": pred, "gold": gold, "source": source},
+                diagnostics={"pred": pred, "gold": gold, "source": source, "format_ok": fmt_ok},
             )
 
         reward = (1.0 if correct else 0.0) + (self.format_bonus if fmt_ok else 0.0)

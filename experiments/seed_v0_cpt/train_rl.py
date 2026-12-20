@@ -293,11 +293,11 @@ def _set_lr_scale(opt: BatchedMuonAdamW, base_lrs: list[float], scale: float) ->
 def build_train_pools(*, use_hf: bool = True) -> dict[str, list[RLTask]]:
     """Build strictly separated training task pools across all 4 verifiable domains."""
     pools: dict[str, list[RLTask]] = {
-        "math_prog_easy": build_programmatic_math_tasks(2400, seed=100_001, difficulty=1),
-        "math_prog_hard": build_programmatic_math_tasks(3200, seed=100_002, difficulty=2),
-        "logic_prog": build_programmatic_logic_tasks(2400, seed=100_003, difficulty=2),
-        "logic_hard": build_programmatic_logic_tasks(1200, seed=100_004, difficulty=3),
-        "code_synth": build_programmatic_code_tasks(1000, seed=100_005, split="train"),
+        "math_prog_easy": build_programmatic_math_tasks(6000, seed=100_001, difficulty=1),
+        "math_prog_hard": build_programmatic_math_tasks(6000, seed=100_002, difficulty=2),
+        "logic_prog": build_programmatic_logic_tasks(4000, seed=100_003, difficulty=2),
+        "logic_hard": build_programmatic_logic_tasks(2000, seed=100_004, difficulty=3),
+        "code_synth": build_programmatic_code_tasks(2400, seed=100_005, split="train"),
     }
     if use_hf:
         pools["gsm8k_train"] = load_hf_gsm8k("train", seed=100_006)
@@ -334,15 +334,15 @@ def run_r0_sft(
     # Pre-tokenize all SFT examples per pool (filtering anything > seq_len)
     weighted_pools: list[tuple[str, float, list[tuple[list[int], int]]]] = []
     weights = [
-        ("math_prog_easy", 0.14),
-        ("math_prog_hard", 0.18),
-        ("gsm8k_train", 0.22),
-        ("math_comp_train", 0.08),
-        ("code_synth", 0.07),
-        ("mbpp_train", 0.09),
-        ("arc_train", 0.06),
-        ("sciq_train", 0.06),
-        ("logic_prog", 0.06),
+        ("math_prog_easy", 0.20),
+        ("math_prog_hard", 0.16),
+        ("gsm8k_train", 0.16),
+        ("math_comp_train", 0.05),
+        ("code_synth", 0.10),
+        ("mbpp_train", 0.06),
+        ("arc_train", 0.07),
+        ("sciq_train", 0.08),
+        ("logic_prog", 0.08),
         ("logic_hard", 0.04),
     ]
     for name, w in weights:
@@ -507,6 +507,7 @@ def run_grpo_round(
         clip_eps_low=0.20,
         clip_eps_high=0.28,
         kl_coef=kl_coef,
+        min_reward_span=0.40,
         adv_clip=4.0,
     )
 
@@ -572,7 +573,10 @@ def run_grpo_round(
         passed_np = np.array([1.0 if r.passed else 0.0 for r in results], dtype=np.float32)
 
         adv_np, active_groups = compute_group_advantages_np(
-            rewards_np, algo=hp.algo, adv_clip=hp.adv_clip
+            rewards_np,
+            algo=hp.algo,
+            adv_clip=hp.adv_clip,
+            min_reward_span=hp.min_reward_span,
         )
         active_frac = float(active_groups.mean())
         mean_r = float(rewards_np.mean())
@@ -797,13 +801,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-hf-datasets", action="store_true")
 
     # Round budgets
-    p.add_argument("--sft-steps", type=int, default=450)
+    p.add_argument("--sft-steps", type=int, default=1800)
     p.add_argument("--sft-batch-size", type=int, default=64)
-    p.add_argument("--r1-steps", type=int, default=120)
-    p.add_argument("--r2-steps", type=int, default=120)
+    p.add_argument("--r1-steps", type=int, default=140)
+    p.add_argument("--r2-steps", type=int, default=140)
     p.add_argument("--r3-steps", type=int, default=80)
-    p.add_argument("--prompts-per-step", type=int, default=24)
-    p.add_argument("--group-size", type=int, default=8)
+    p.add_argument("--prompts-per-step", type=int, default=20)
+    p.add_argument("--group-size", type=int, default=12)
     p.add_argument("--max-new-tokens", type=int, default=192)
     p.add_argument("--eval-pass-k", type=int, default=8)
     p.add_argument("--seed", type=int, default=42)
@@ -885,13 +889,14 @@ def main() -> None:
             push_hf=args.push_hf,
         )
 
-    # Round 1: Targeted Math RLVR (Dr. GRPO + DAPO Clip-Higher + k3 KL)
+    # Round 1: Targeted Math & Logic RLVR (Correctness-Gated Dr. GRPO + DAPO Clip-Higher + k3 KL)
     if args.round in ("r1_math", "all"):
         math_weights = [
-            ("math_prog_easy", 0.15),
-            ("math_prog_hard", 0.30),
-            ("gsm8k_train", 0.40),
-            ("math_comp_train", 0.15),
+            ("math_prog_easy", 0.30),
+            ("math_prog_hard", 0.25),
+            ("gsm8k_train", 0.25),
+            ("math_comp_train", 0.05),
+            ("logic_prog", 0.15),
         ]
         r1_stats = run_grpo_round(
             model,
@@ -904,10 +909,10 @@ def main() -> None:
             group_size=args.group_size,
             max_new_tokens=args.max_new_tokens,
             n_loops=2,
-            lr_muon=8.0e-5,
-            lr_adam=3.0e-5,
-            kl_coef=0.02,
-            rft_coef=0.12,
+            lr_muon=1.2e-4,
+            lr_adam=4.0e-5,
+            kl_coef=0.015,
+            rft_coef=0.15,
             seed=args.seed + 101,
         )
         r1_eval = evaluate_suite(model, tok, eval_suite, n_loops=2, max_new_tokens=args.max_new_tokens)
@@ -930,13 +935,13 @@ def main() -> None:
     # Round 2: Multi-Domain Targeted RLVR (Math + Sandboxed Code + Science + Logic)
     if args.round in ("r2_multi", "all"):
         multi_weights = [
-            ("math_prog_hard", 0.14),
-            ("gsm8k_train", 0.18),
-            ("math_comp_train", 0.08),
-            ("code_synth", 0.10),
-            ("mbpp_train", 0.15),
-            ("arc_train", 0.10),
-            ("sciq_train", 0.10),
+            ("math_prog_easy", 0.10),
+            ("math_prog_hard", 0.12),
+            ("gsm8k_train", 0.13),
+            ("code_synth", 0.14),
+            ("mbpp_train", 0.11),
+            ("arc_train", 0.12),
+            ("sciq_train", 0.13),
             ("logic_prog", 0.09),
             ("logic_hard", 0.06),
         ]
@@ -951,10 +956,10 @@ def main() -> None:
             group_size=args.group_size,
             max_new_tokens=args.max_new_tokens,
             n_loops=2,
-            lr_muon=6.0e-5,
-            lr_adam=2.5e-5,
-            kl_coef=0.025,
-            rft_coef=0.10,
+            lr_muon=8.0e-5,
+            lr_adam=3.0e-5,
+            kl_coef=0.02,
+            rft_coef=0.12,
             seed=args.seed + 202,
         )
         r2_eval = evaluate_suite(model, tok, eval_suite, n_loops=2, max_new_tokens=args.max_new_tokens)

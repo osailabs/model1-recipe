@@ -22,6 +22,7 @@ class GRPOHyperparams:
     kl_coef: float = 0.02
     entropy_coef: float = 0.001
     min_group_std: float = 1e-4  # Dynamic sampling threshold (zero-variance filter)
+    min_reward_span: float = 0.40  # Require genuine correctness spread (ignore format-only noise)
     adv_clip: float = 5.0
 
 
@@ -45,6 +46,7 @@ def compute_group_advantages_np(
     algo: str = "dr_grpo",
     eps: float = 1e-6,
     adv_clip: float = 5.0,
+    min_reward_span: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute group-relative advantages for `[P, G]` rewards + `[P]` active-group mask.
 
@@ -53,6 +55,10 @@ def compute_group_advantages_np(
         batch-level scale across active groups (avoids per-group std-division difficulty bias).
       - `grpo`: Classic per-group z-score `(r - mean(r_g)) / (std(r_g) + eps)`.
       - `rloo`: Leave-one-out unbiased baseline `r_i - mean_{j != i}(r_j)`.
+
+    When `min_reward_span > 0`, groups whose `max(r) - min(r) < min_reward_span` (e.g.
+    all-wrong groups differing only by a small format bonus) are filtered out so policy
+    gradients stay 100% focused on genuine correctness breakthroughs.
     """
     r = np.asarray(rewards, dtype=np.float64)
     if r.ndim != 2:
@@ -63,7 +69,8 @@ def compute_group_advantages_np(
 
     group_mean = r.mean(axis=1, keepdims=True)
     group_std = r.std(axis=1, keepdims=True)
-    active_mask = (group_std[:, 0] > 1e-6)
+    group_span = r.max(axis=1) - r.min(axis=1)
+    active_mask = (group_std[:, 0] > 1e-6) & (group_span >= float(min_reward_span))
 
     if algo == "dr_grpo":
         adv = r - group_mean

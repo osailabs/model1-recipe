@@ -39,13 +39,13 @@ def test_math_verifier_equivalence_format_and_antihack() -> None:
 
     v = MathVerifier()
     good = v.score(_traj("<think>17 + 28 = 45</think>\n#### 45", answer="45"))
-    assert good.passed and good.reward == 1.1
+    assert good.passed and abs(good.reward - 1.02) < 1e-6
 
     no_fmt = v.score(_traj("The answer is 45.", answer="45"))
     assert no_fmt.passed and no_fmt.reward == 1.0
 
     wrong_fmt = v.score(_traj("<think>17 + 28 = 44</think>\n#### 44", answer="45"))
-    assert not wrong_fmt.passed and wrong_fmt.reward == 0.1
+    assert not wrong_fmt.passed and abs(wrong_fmt.reward - 0.02) < 1e-6
 
     loop_text = " ".join(["17 + 28 = 45 therefore"] * 8)
     assert detect_repetition_loop(loop_text)
@@ -87,7 +87,7 @@ def test_python_code_verifier_sandbox_and_partial_credit() -> None:
 def test_mcq_logic_and_composite_verifiers() -> None:
     mcq = MCQVerifier()
     r1 = mcq.score(_traj("<think>Mars has iron oxide dust.</think>\n#### B", answer="B"))
-    assert r1.passed and r1.reward == 1.1
+    assert r1.passed and abs(r1.reward - 1.02) < 1e-6
 
     # Dumping all letters must NOT cheat matching
     r_dump = mcq.score(_traj("A B C D are all options", answer="B"))
@@ -95,7 +95,7 @@ def test_mcq_logic_and_composite_verifiers() -> None:
 
     logic = LogicVerifier()
     r_bool = logic.score(_traj("<think>True and not False is True.</think>\n#### True", answer="true"))
-    assert r_bool.passed and r_bool.reward == 1.1
+    assert r_bool.passed and abs(r_bool.reward - 1.02) < 1e-6
 
     comp = CompositeVerifier(strict_eval=True)
     assert comp.score(_traj("<think>ok</think>\n#### 12", domain="math", answer="12")).reward == 1.0
@@ -124,6 +124,20 @@ def test_dr_grpo_advantages_dynamic_filter_and_k3_kl() -> None:
     adv_rloo, active_rloo = compute_group_advantages_np(rewards, algo="rloo")
     assert active_rloo.tolist() == [False, False, True, True]
     assert adv_rloo[3, 1] > adv_rloo[3, 0] > adv_rloo[3, 2]
+
+    # min_reward_span filters out format-only noise groups (e.g. 0.00 vs 0.02)
+    noisy_rewards = np.array(
+        [
+            [0.0, 0.02, 0.02, 0.02],  # format-only noise -> filtered when min_reward_span=0.40
+            [0.02, 1.02, 0.02, 0.02],  # genuine correctness breakthrough -> kept
+        ],
+        dtype=np.float32,
+    )
+    adv_span, active_span = compute_group_advantages_np(
+        noisy_rewards, algo="dr_grpo", min_reward_span=0.40
+    )
+    assert active_span.tolist() == [False, True]
+    assert np.all(adv_span[0] == 0.0) and adv_span[1, 1] > 0.0
 
     # Schulman k3 KL is strictly >= 0 and equals 0 when policy == ref
     lp = np.array([-1.2, -0.3, -2.5], dtype=np.float32)

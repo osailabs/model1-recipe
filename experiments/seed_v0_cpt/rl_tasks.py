@@ -764,7 +764,7 @@ def build_programmatic_code_tasks(n: int, *, seed: int, split: str = "train") ->
         return tasks
 
     for i in range(n):
-        kind = i % 10
+        kind = i % 16
         if kind == 0:
             k = rng.randint(2, 7)
             fn = f"sum_div_{k}"
@@ -929,7 +929,7 @@ def build_programmatic_code_tasks(n: int, *, seed: int, split: str = "train") ->
                 f"assert {fn}([5, -2, 3]) == [5, 3, 6]",
                 f"assert {fn}([0, 0, 1]) == [0, 0, 1]",
             )
-        else:
+        elif kind == 9:
             fn = "is_prime"
             header = f"def {fn}(n):"
             prompt = (
@@ -953,6 +953,112 @@ def build_programmatic_code_tasks(n: int, *, seed: int, split: str = "train") ->
                 f"assert {fn}(1) is False",
                 f"assert {fn}(29) is True",
                 f"assert {fn}(49) is False",
+            )
+        elif kind == 10:
+            c = rng.randint(2, 9)
+            fn = f"scale_by_{c}"
+            header = f"def {fn}(nums):"
+            prompt = (
+                f"Write a Python function `{header}` that returns a new list with each element "
+                f"of `nums` multiplied by {c}."
+            )
+            code = f"def {fn}(nums):\n    return [x * {c} for x in nums]"
+            cot = f"Multiply every element x in nums by {c} using a list comprehension."
+            tests = (
+                f"assert {fn}([1, 2, 3]) == [{c}, {2 * c}, {3 * c}]",
+                f"assert {fn}([]) == []",
+                f"assert {fn}([-1, 0]) == [-{c}, 0]",
+                f"assert {fn}([5]) == [{5 * c}]",
+            )
+        elif kind == 11:
+            lo = rng.randint(0, 5)
+            hi = lo + rng.randint(5, 15)
+            fn = f"clamp_{lo}_{hi}"
+            header = f"def {fn}(nums):"
+            prompt = (
+                f"Write a Python function `{header}` that clamps every number in `nums` into "
+                f"the inclusive range [{lo}, {hi}]."
+            )
+            code = f"def {fn}(nums):\n    return [max({lo}, min({hi}, x)) for x in nums]"
+            cot = f"For each x in nums, clamp with max({lo}, min({hi}, x))."
+            tests = (
+                f"assert {fn}([{lo - 5}, {lo}, {lo + 2}, {hi + 4}]) == [{lo}, {lo}, {lo + 2}, {hi}]",
+                f"assert {fn}([]) == []",
+                f"assert {fn}([{hi}]) == [{hi}]",
+                f"assert {fn}([{lo - 1}, {hi + 1}]) == [{lo}, {hi}]",
+            )
+        elif kind == 12:
+            fn = "range_span"
+            header = f"def {fn}(nums):"
+            prompt = (
+                f"Write a Python function `{header}` that returns max(nums) - min(nums), "
+                "or 0 if `nums` is empty."
+            )
+            code = f"def {fn}(nums):\n    return max(nums) - min(nums) if nums else 0"
+            cot = "Return 0 when nums is empty, else compute max(nums) - min(nums)."
+            tests = (
+                f"assert {fn}([3, 1, 9, 4]) == 8",
+                f"assert {fn}([7]) == 0",
+                f"assert {fn}([]) == 0",
+                f"assert {fn}([-4, 6]) == 10",
+            )
+        elif kind == 13:
+            fn = "fib_n"
+            header = f"def {fn}(n):"
+            prompt = (
+                f"Write a Python function `{header}` that returns the n-th Fibonacci number "
+                "(with fib_n(0) == 0 and fib_n(1) == 1)."
+            )
+            code = (
+                f"def {fn}(n):\n"
+                "    a, b = 0, 1\n"
+                "    for _ in range(n):\n"
+                "        a, b = b, a + b\n"
+                "    return a"
+            )
+            cot = "Iteratively advance (a, b) = (b, a + b) n times starting from (0, 1)."
+            tests = (
+                f"assert {fn}(0) == 0",
+                f"assert {fn}(1) == 1",
+                f"assert {fn}(7) == 13",
+                f"assert {fn}(10) == 55",
+            )
+        elif kind == 14:
+            ch = rng.choice(["a", "e", "s", "t", "r"])
+            fn = f"count_letter_{ch}"
+            header = f"def {fn}(s):"
+            prompt = (
+                f"Write a Python function `{header}` that counts occurrences of letter '{ch}' "
+                "in string `s` (case-insensitive)."
+            )
+            code = f"def {fn}(s):\n    return s.lower().count('{ch}')"
+            cot = f"Convert s to lowercase and return s.lower().count('{ch}')."
+            tests = (
+                f"assert {fn}('{ch}{ch.upper()}x') == 2",
+                f"assert {fn}('') == 0",
+                f"assert {fn}('xyz') == 0",
+                f"assert {fn}('{ch}1{ch}2{ch}') == 3",
+            )
+        else:
+            fn = "merge_sum_dicts"
+            header = f"def {fn}(d1, d2):"
+            prompt = (
+                f"Write a Python function `{header}` that merges two numeric dictionaries `d1` "
+                "and `d2`, summing values for shared keys."
+            )
+            code = (
+                f"def {fn}(d1, d2):\n"
+                "    out = dict(d1)\n"
+                "    for k, v in d2.items():\n"
+                "        out[k] = out.get(k, 0) + v\n"
+                "    return out"
+            )
+            cot = "Copy d1 into out, then add each (k, v) from d2 into out[k]."
+            tests = (
+                f"assert {fn}({{'a': 1, 'b': 2}}, {{'b': 3, 'c': 4}}) == {{'a': 1, 'b': 5, 'c': 4}}",
+                f"assert {fn}({{}}, {{'x': 9}}) == {{'x': 9}}",
+                f"assert {fn}({{'k': 5}}, {{}}) == {{'k': 5}}",
+                f"assert {fn}({{'a': -2}}, {{'a': 2}}) == {{'a': 0}}",
             )
 
         tasks.append(
@@ -1218,7 +1324,8 @@ def load_hf_sciq(split: str = "train", limit: int | None = None, seed: int = 42)
 
 def build_heldout_eval_suite(
     *,
-    n_arith: int = 80,
+    n_arith_found: int = 80,
+    n_arith_hard: int = 80,
     n_gsm8k: int = 120,
     n_math_comp: int = 60,
     n_code_synth: int = 40,
@@ -1230,7 +1337,8 @@ def build_heldout_eval_suite(
 ) -> dict[str, list[RLTask]]:
     """Construct the fixed, deterministic held-out multi-domain benchmark suite."""
     suite: dict[str, list[RLTask]] = {
-        "math_prog": build_programmatic_math_tasks(n_arith, seed=900_001, difficulty=2),
+        "math_found": build_programmatic_math_tasks(n_arith_found, seed=900_000, difficulty=1),
+        "math_hard": build_programmatic_math_tasks(n_arith_hard, seed=900_001, difficulty=2),
         "logic_prog": build_programmatic_logic_tasks(n_logic, seed=900_002, difficulty=2),
         "code_synth": build_programmatic_code_tasks(n_code_synth, seed=900_003, split="test"),
     }
