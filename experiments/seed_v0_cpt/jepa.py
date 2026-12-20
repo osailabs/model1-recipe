@@ -362,7 +362,8 @@ class MultiSpanJepaHead(nn.Module):
 
         with torch.no_grad():
             cur_tok_emb = model._embed_tokens(idx).detach()
-            tgt_tok_emb = model._embed_tokens(targets).detach()
+            safe_targets = targets.clamp(0, model.vocab_size - 1)
+            tgt_tok_emb = model._embed_tokens(safe_targets).detach()
         act_prev = self.action_enc(cur_tok_emb)
         act_curr = self.action_enc(tgt_tok_emb)
 
