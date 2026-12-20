@@ -13,6 +13,10 @@ from model1.kernels.triton.block_attn_res import (
     block_attn_res_torch_ref,
     block_attn_res_triton,
 )
+from model1.kernels.triton.cut_cross_entropy import (
+    cut_linear_ce_torch_ref,
+    cut_linear_ce_triton,
+)
 from model1.kernels.triton.ring_rmsnorm import ring_rmsnorm_torch_ref, ring_rmsnorm_triton
 
 __all__ = [
@@ -20,6 +24,8 @@ __all__ = [
     "HAS_TRITON",
     "block_attn_res_torch_ref",
     "block_attn_res_triton",
+    "cut_linear_ce_torch_ref",
+    "cut_linear_ce_triton",
     "get_num_sms",
     "quat_swiglu_packed_torch_ref",
     "quat_swiglu_packed_triton",

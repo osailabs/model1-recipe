@@ -13,6 +13,8 @@ import torch.nn.functional as F
 from model1.kernels.triton import HAS_TRITON
 from model1.kernels.triton import block_attn_res_torch_ref as block_attn_res_ref
 from model1.kernels.triton import block_attn_res_triton as block_attn_res
+from model1.kernels.triton import cut_linear_ce_torch_ref as cut_linear_ce_ref
+from model1.kernels.triton import cut_linear_ce_triton as cut_linear_ce
 from model1.kernels.triton import quat_swiglu_packed_torch_ref as quat_swiglu_packed_ref
 from model1.kernels.triton import quat_swiglu_packed_triton as quat_swiglu_packed
 from model1.kernels.triton import ring_rmsnorm_torch_ref as ring_rmsnorm_ref
@@ -27,6 +29,8 @@ __all__ = [
     "block_attn_res",
     "block_attn_res_ref",
     "chunked_linear_ce",
+    "cut_linear_ce",
+    "cut_linear_ce_ref",
     "fast_sdpa",
     "grouped_expert_mm",
     "quat_swiglu_packed",
@@ -136,9 +140,23 @@ def chunked_linear_ce(
     ignore_index: int = -100,
     chunk_size: int = 2048,
 ) -> torch.Tensor:
-    """Memory-efficient exact Linear + Cross-Entropy (`[N, D] x [V, D] -> scalar`)."""
+    """Memory-efficient exact Linear + Cross-Entropy (`[N, D] x [V, D] -> scalar`).
+
+    Dispatches to zero-HBM Blackwell Triton Cut Cross-Entropy (`cut_linear_ce`) on CUDA
+    BF16/FP16 when `V >= 1024`, falling back to chunked PyTorch on CPU/FP32 or tiny vocabs.
+    """
     x_2d = x.reshape(-1, x.shape[-1])
     y_1d = targets.reshape(-1)
+    if (
+        HAS_TRITON
+        and x_2d.is_cuda
+        and weight.is_cuda
+        and y_1d.is_cuda
+        and x_2d.dtype in (torch.bfloat16, torch.float16)
+        and x_2d.shape[-1] >= 16
+        and weight.shape[0] >= 1024
+    ):
+        return cut_linear_ce(x_2d, weight, y_1d, ignore_index=ignore_index)
     if x_2d.shape[0] <= chunk_size and weight.shape[0] < 8192:
         logits = F.linear(x_2d, weight.to(x_2d.dtype)).float()
         return F.cross_entropy(logits, y_1d.long(), ignore_index=ignore_index)
