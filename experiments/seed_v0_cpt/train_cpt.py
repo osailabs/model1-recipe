@@ -503,6 +503,11 @@ def parse_args() -> argparse.Namespace:
         help="Attach zero-shock fused Pin(4) chiral reflection bridges to all layer RMSNorms",
     )
     p.add_argument(
+        "--unlock-dead-gates",
+        action="store_true",
+        help="Break multiplicative 0*0 gate saddles (e.g. dead core attention/hub gates) with 0.0 Step-0 drift",
+    )
+    p.add_argument(
         "--attach-spin4-heads",
         type=int,
         default=0,
@@ -632,6 +637,13 @@ def main() -> int:
         print(
             f"Attached zero-shock PLE: d_ple={args.ple_dim}, layers={ple_cfg.n_physical_layers}, "
             f"params={sum(p.numel() for p in ple_bank.parameters()):,}"
+        )
+
+    if args.unlock_dead_gates:
+        ul = model.unlock_dead_gates_()
+        print(
+            f"Unlocked dead multiplicative gate saddles (0.0 Step-0 drift): "
+            f"attn_layers={ul['attn_unlocked']}, shared_hubs={ul['hub_unlocked']}"
         )
 
     if args.attach_pin4 and not model.cfg.use_pin4_norm:

@@ -1010,3 +1010,31 @@ def test_jepa_active_inference_symmetry_teleportation_and_eigen_swa() -> None:
     assert swa_stats["n_adamw"] > 0 and swa_stats["n_muon_kron"] > 0
     assert all(torch.isfinite(p).all() for p in m_swa.parameters())
 
+    # 4. Zero-shock dead-gate saddle unlock (`0 * 0 * 0` -> exact 0.0 Step-0 drift + Step-1 wakeup)
+    m_dead = SeedV0Model(cfg)
+    ly_dead = m_dead.all_layers()[1]
+    with torch.no_grad():
+        ly_dead.alpha_attn.zero_()
+        ly_dead.attn.group_alphas[0].zero_()
+        ly_dead.attn.head_groups[0].alpha_in[0].zero_()
+        ly_dead.moe.shared_hub.in_alphas[0].zero_()
+        ly_dead.moe.shared_hub.chunk_alphas[0].zero_()
+    m_dead.eval()
+    with torch.no_grad():
+        lg_before_ul, _ = m_dead(x, return_logits=True, n_loops=2)
+    ul_stats = m_dead.unlock_dead_gates_()
+    assert ul_stats == {"attn_unlocked": 1, "hub_unlocked": 1}
+    with torch.no_grad():
+        lg_after_ul, _ = m_dead(x, return_logits=True, n_loops=2)
+    assert lg_before_ul is not None and lg_after_ul is not None
+    assert float((lg_before_ul - lg_after_ul).abs().max().item()) == 0.0
+    m_dead.train()
+    _, l_ul = m_dead(x, targets=y, return_logits=False, n_loops=2)
+    assert l_ul is not None
+    l_ul.backward()
+    assert ly_dead.alpha_attn.grad is not None and float(ly_dead.alpha_attn.grad.abs().max()) > 0.0
+    assert (
+        ly_dead.moe.shared_hub.chunk_alphas[0].grad is not None
+        and float(ly_dead.moe.shared_hub.chunk_alphas[0].grad.abs().max()) > 0.0
+    )
+

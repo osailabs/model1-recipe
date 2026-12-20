@@ -1603,6 +1603,54 @@ class SeedV0Model(nn.Module):
         self.cfg.spin4_pos_mode = str(pos_mode)
         return n_attached
 
+    @torch.no_grad()
+    def unlock_dead_gates_(
+        self,
+        *,
+        dead_thresh: float = 1e-2,
+        attn_in_init: float = 0.30,
+        hub_in_init: float = 0.50,
+    ) -> dict[str, int]:
+        """Break multiplicative double/triple-zero gate saddles with exact `0.000e+00` Step-0 drift.
+
+        When an attention sub-layer is trapped with `|alpha_attn| < thresh` AND (`|group_alphas[0]| < thresh`
+        or `|alpha_in[0]| < thresh`), gradient flow vanishes identically. Lifting the inner multipliers
+        (`group_alphas[0] -> 1.0`, `alpha_in[0] -> attn_in_init`) while zeroing the single outer gate
+        `alpha_attn -> 0.0` preserves exact `0.0` Step-0 output while restoring full Step-1 gradient wakeup.
+        Similarly, for a `SharedQuatHub` trapped with `|in_alphas[0]| < thresh` AND `|chunk_alphas[k]| < thresh`,
+        lifting `in_alphas[0] -> hub_in_init` and setting `chunk_alphas[k] -> 0.0` restores Step-1 wakeup
+        with exact `0.0` Step-0 output drift.
+        """
+        n_attn_unlocked = 0
+        n_hub_unlocked = 0
+        for ly in self.all_layers():
+            grp0 = ly.attn.head_groups[0]
+            assert isinstance(grp0, _RingGQAGroup)
+            a_attn = abs(float(ly.alpha_attn.item()))
+            g0 = abs(float(ly.attn.group_alphas[0].item()))
+            a_in0 = abs(float(grp0.alpha_in[0].item()))
+            if (a_attn < dead_thresh and (g0 < dead_thresh or a_in0 < dead_thresh)) or (
+                g0 < dead_thresh and a_in0 < dead_thresh
+            ):
+                ly.alpha_attn.zero_()
+                ly.attn.group_alphas[0].fill_(1.0)
+                if a_in0 < dead_thresh:
+                    grp0.alpha_in[0].fill_(float(attn_in_init))
+                n_attn_unlocked += 1
+
+            hub = ly.moe.shared_hub if isinstance(ly.moe, SparseQuatMoE) else ly.moe
+            assert isinstance(hub, SharedQuatHub)
+            h_in0 = abs(float(hub.in_alphas[0].item()))
+            h_chk0 = abs(float(hub.chunk_alphas[0].item()))
+            if h_in0 < dead_thresh and h_chk0 < dead_thresh:
+                hub.in_alphas[0].fill_(float(hub_in_init))
+                for ca in hub.chunk_alphas:
+                    if abs(float(ca.item())) < dead_thresh:
+                        ca.zero_()
+                n_hub_unlocked += 1
+
+        return {"attn_unlocked": n_attn_unlocked, "hub_unlocked": n_hub_unlocked}
+
     def make_bank_gates(
         self,
         device: torch.device,
