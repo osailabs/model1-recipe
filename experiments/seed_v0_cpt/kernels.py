@@ -11,6 +11,8 @@ import torch
 import torch.nn.functional as F
 
 from model1.kernels.triton import HAS_TRITON
+from model1.kernels.triton import block_attn_res_torch_ref as block_attn_res_ref
+from model1.kernels.triton import block_attn_res_triton as block_attn_res
 from model1.kernels.triton import quat_swiglu_packed_torch_ref as quat_swiglu_packed_ref
 from model1.kernels.triton import quat_swiglu_packed_triton as quat_swiglu_packed
 from model1.kernels.triton import ring_rmsnorm_torch_ref as ring_rmsnorm_ref
@@ -22,6 +24,8 @@ from model1.kernels.triton import swiglu_packed_triton as swiglu_packed
 
 __all__ = [
     "HAS_TRITON",
+    "block_attn_res",
+    "block_attn_res_ref",
     "chunked_linear_ce",
     "fast_sdpa",
     "grouped_expert_mm",

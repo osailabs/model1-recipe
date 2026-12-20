@@ -21,6 +21,7 @@ import torch.nn.functional as F
 
 from experiments.seed_v0_cpt.engram import EngramBank, EngramBankSpec
 from experiments.seed_v0_cpt.kernels import (
+    block_attn_res,
     chunked_linear_ce,
     fast_sdpa,
     grouped_expert_mm,
@@ -214,18 +215,15 @@ class BlockAttnResQuery(nn.Module):
     def forward(self, sources: list[torch.Tensor]) -> torch.Tensor:
         if len(sources) == 1:
             return sources[0]
-        n_src = len(sources)
-        v_stack = torch.stack(sources, dim=0)
-        k_norm = self.k_norm(v_stack).view(n_src, *v_stack.shape[1:-1], self.n_rings, self.d_ring)
         if self.n_rings == 1:
-            q = (self.q_rings[0] * self.gamma_rings[0]).view(1, 1, 1, 1, self.d_ring)
+            q_w = self.q_rings[0].unsqueeze(0)
+            g_w = self.gamma_rings[0]
+            n_w = self.k_norm.ring_weights[0].unsqueeze(0)
         else:
-            q = torch.stack(
-                [self.q_rings[c] * self.gamma_rings[c] for c in range(self.n_rings)], dim=0
-            ).view(1, 1, 1, self.n_rings, self.d_ring)
-        logits = (k_norm.float() * q.float()).sum(dim=(-2, -1)) / math.sqrt(float(self.d_ring))
-        weights = F.softmax(logits, dim=0).to(v_stack.dtype).unsqueeze(-1)
-        return (weights * v_stack).sum(dim=0)
+            q_w = torch.stack(list(self.q_rings), dim=0)
+            g_w = torch.cat(list(self.gamma_rings), dim=0)
+            n_w = torch.stack(list(self.k_norm.ring_weights), dim=0)
+        return block_attn_res(sources, q_w, g_w, n_w, self.k_norm.eps)
 
 
 class _RingGQAGroup(nn.Module):
