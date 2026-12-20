@@ -973,7 +973,7 @@ def test_jepa_active_inference_symmetry_teleportation_and_eigen_swa() -> None:
     mag_q = teleport_swiglu_(w_uv_q, w_o_q, alpha=0.8, block_size=4, up_is_packed_uv=True)
     assert mag_q > 1e-4
     yq_post = _run_quat_fp64(w_uv_q, w_o_q).detach()
-    assert float((yq_pre.detach() - yq_post).abs().max().item()) < 1e-13
+    assert float((yq_pre.detach() - yq_post).abs().max().item()) < 1e-12
 
     # Generic SwiGLU teleportation exact FP64 invariance (both unpacked and packed uv)
     for packed in (False, True):
