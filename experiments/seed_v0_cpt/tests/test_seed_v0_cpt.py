@@ -434,3 +434,134 @@ def test_mtp_head_and_best_fit_document_packing(tmp_path: Path) -> None:
     with torch.no_grad():
         assert float((mtp.compute_loss(model, tp.detach(), y, eod_id=120) - mtp_rel.compute_loss(model, tp.detach(), y, eod_id=120)).abs().item()) < 1e-6
     assert lg0 is not None
+
+
+def test_kv_cache_exact_parity_and_rl_tasks() -> None:
+    """Verify exact logit parity of batched left-padded KV-cache (Engrams+dwconv+PLE+R=3) & RL tasks."""
+    torch = pytest.importorskip("torch")
+    from experiments.seed_v0_cpt.engram import EngramBankSpec
+    from experiments.seed_v0_cpt.kv_cache import (
+        SeedV0KVCache,
+        forward_step_cached,
+        generate_batched_kv,
+        sequence_token_logprobs,
+    )
+    from experiments.seed_v0_cpt.model import SeedV0Config, SeedV0Model
+    from experiments.seed_v0_cpt.ple import PerLayerEmbeddingBank, PLEConfig
+    from experiments.seed_v0_cpt.rl_tasks import (
+        build_programmatic_code_tasks,
+        build_programmatic_logic_tasks,
+        build_programmatic_math_tasks,
+    )
+    from model1.rl.algos import dapo_policy_loss_torch
+    from model1.rl.envs import CompositeVerifier, Trajectory
+
+    torch.manual_seed(99)
+    cfg = SeedV0Config(
+        vocab_size=128,
+        d_vocab=16,
+        n_vocab_rings=2,
+        n_rings=1,
+        d_ring=32,
+        n_heads=2,
+        n_kv_heads=1,
+        k_hub=1,
+        d_hub=16,
+        n_experts=4,
+        active_k=1,
+        d_exp=32,
+        max_seq_len=64,
+        n_preamble=1,
+        n_core=2,
+        n_coda=1,
+        n_loops=2,
+        max_loop_adapters=3,
+        use_value_residual=True,
+    )
+    specs = [
+        EngramBankSpec(name="bg", ngrams=((0, 1),), n_heads=2, n_buckets=64, d_head=8, conv_kernel=4),
+        EngramBankSpec(name="tg", ngrams=((0, 1, 2),), n_heads=2, n_buckets=64, d_head=8, conv_kernel=4),
+    ]
+    model = SeedV0Model(cfg, engram_specs=specs)
+    # Give non-zero causal dwconv1d weights and active PLE to test every stateful codepath
+    with torch.no_grad():
+        for bank in model.engram_banks:
+            for sg in bank.site_gates:
+                for conv in sg.dwconv_rings:
+                    conv.weight.normal_(std=0.1)
+    ple = PerLayerEmbeddingBank(
+        PLEConfig(vocab_size=128, n_physical_layers=len(model.all_layers()), d_ple=16, alpha_init=0.25),
+        n_rings=1,
+        d_ring=32,
+    )
+    model.attach_ple_bank_(ple)
+    model.eval()
+
+    # Variable-length prompts batched with left-padding (lengths 5 and 9) + 5 decode steps at R=3
+    p0 = [11, 22, 33, 44, 55]
+    p1 = [7, 14, 21, 28, 35, 42, 49, 56, 63]
+    new_toks = [[19, 25, 31, 37, 43], [12, 18, 24, 30, 36]]
+    max_p = 9
+    pad_lens = torch.tensor([max_p - len(p0), max_p - len(p1)], dtype=torch.long)
+    prefill = torch.zeros((2, max_p), dtype=torch.long)
+    prefill[0, max_p - len(p0) :] = torch.tensor(p0)
+    prefill[1, max_p - len(p1) :] = torch.tensor(p1)
+
+    cache = SeedV0KVCache(model, batch_size=2, max_seq_len=32, n_loops=3, device=torch.device("cpu"), dtype=torch.float32)
+    lg_prefill = forward_step_cached(model, prefill, cache, pad_lens=pad_lens)
+
+    with torch.no_grad():
+        ref0, _ = model(torch.tensor([p0]), return_logits=True, n_loops=3)
+        ref1, _ = model(torch.tensor([p1]), return_logits=True, n_loops=3)
+        assert ref0 is not None and ref1 is not None
+        assert float((lg_prefill[0] - ref0[0, -1]).abs().max().item()) < 1e-4
+        assert float((lg_prefill[1] - ref1[0, -1]).abs().max().item()) < 1e-4
+
+        cur0, cur1 = list(p0), list(p1)
+        for st in range(5):
+            step_t = torch.tensor([[new_toks[0][st]], [new_toks[1][st]]], dtype=torch.long)
+            lg_step = forward_step_cached(model, step_t, cache)
+            cur0.append(new_toks[0][st])
+            cur1.append(new_toks[1][st])
+            r0, _ = model(torch.tensor([cur0]), return_logits=True, n_loops=3)
+            r1, _ = model(torch.tensor([cur1]), return_logits=True, n_loops=3)
+            assert r0 is not None and r1 is not None
+            assert float((lg_step[0] - r0[0, -1]).abs().max().item()) < 1e-4
+            assert float((lg_step[1] - r1[0, -1]).abs().max().item()) < 1e-4
+
+    # Batched generation & chunked logprobs parity + DAPO loss backward
+    gen = generate_batched_kv(model, [p0, p1], max_new_tokens=6, temperature=0.0, stop_token_ids=(127,), n_loops=2)
+    assert len(gen.response_ids) == 2 and all(len(r) > 0 for r in gen.response_ids)
+
+    x_in = torch.tensor([cur0[:-1], cur1[: len(cur0) - 1]], dtype=torch.long)
+    y_tg = torch.tensor([cur0[1:], cur1[1 : len(cur0)]], dtype=torch.long)
+    msk = torch.ones_like(y_tg, dtype=torch.float32)
+    lp_chunk, ent = sequence_token_logprobs(model, x_in, y_tg, msk, n_loops=2, chunk_tokens=4)
+    with torch.no_grad():
+        bank_ones = torch.ones((len(model.engram_banks),), dtype=torch.float32)
+        lg_full, _ = model(x_in, return_logits=True, n_loops=2, bank_gates=bank_ones)
+        assert lg_full is not None
+        lp_ref = torch.log_softmax(lg_full.float(), dim=-1).gather(-1, y_tg.unsqueeze(-1)).squeeze(-1)
+        assert float((lp_chunk.detach() - lp_ref).abs().max().item()) < 1e-5
+    assert torch.isfinite(ent)
+
+    adv = torch.tensor([1.0, -1.0], dtype=torch.float32)
+    loss, m = dapo_policy_loss_torch(lp_chunk, lp_chunk.detach(), adv, msk, logp_ref=lp_chunk.detach())
+    assert abs(m["kl_loss"]) < 1e-6 and m["clip_frac"] == 0.0
+    loss.backward()
+
+    # Verify programmatic math, logic & code reference solutions pass their own verifiers 100%
+    comp = CompositeVerifier(strict_eval=True, code_timeout_s=3.0)
+    for task in (
+        build_programmatic_math_tasks(8, seed=1, difficulty=2)
+        + build_programmatic_logic_tasks(6, seed=2, difficulty=2)
+        + build_programmatic_code_tasks(4, seed=3, split="train")
+        + build_programmatic_code_tasks(6, seed=4, split="test")
+    ):
+        resp = (
+            f"<think>\n{task.reference_cot}\n</think>\n```python\n{task.answer}\n```"
+            if task.domain == "code"
+            else f"<think>\n{task.reference_cot}\n</think>\n#### {task.answer}"
+        )
+        res = comp.score(Trajectory((), (), metadata=task.verifier_metadata(resp)))
+        assert res.passed, f"Reference solution failed verifier for {task.task_id}: {res.diagnostics}"
