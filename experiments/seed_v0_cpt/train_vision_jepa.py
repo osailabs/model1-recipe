@@ -978,6 +978,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lr-connector", type=float, default=1e-3)
     p.add_argument("--lr-muon", type=float, default=1.2e-4)
     p.add_argument("--lr-adamw", type=float, default=6e-5)
+    p.add_argument(
+        "--lr-jepa",
+        type=float,
+        default=None,
+        help="Optional LR for Text JEPA head during joint stage (defaults to 2 * lr-adamw with unfreeze ramp)",
+    )
+    p.add_argument(
+        "--text-seq-len",
+        type=int,
+        default=256,
+        help="Sequence length for interleaved OSAILABS text CPT steps and text retention eval",
+    )
     p.add_argument("--ortho-mode", type=str, choices=["polar_express", "ns5"], default="polar_express")
     p.add_argument("--cautious-wd", action="store_true")
     p.add_argument("--normuon", action="store_true")
@@ -1179,9 +1191,10 @@ def main() -> int:
             cautious_wd=args.cautious_wd,
             use_normuon=args.normuon,
         )
+        lr_jepa = float(args.lr_jepa) if args.lr_jepa is not None else float(args.lr_adamw) * 2.0
         jepa_opt = torch.optim.AdamW(
             [p for p in jepa_head.parameters() if p.requires_grad],
-            lr=args.lr_vision,
+            lr=lr_jepa,
             betas=(0.9, 0.95),
             weight_decay=0.01,
             fused=(device.type == "cuda"),
@@ -1189,19 +1202,24 @@ def main() -> int:
         if args.text_interleave_every > 0 and text_loader is None:
             t_pools = discover_domain_pools(DEFAULT_DOMAIN_REPOS)
             text_eval_data = build_eval_batches(
-                t_pools, tokenizer, seq_len=256, eval_tokens_per_domain=65536, cache_dir=args.work_dir / "hf_cache"
+                t_pools,
+                tokenizer,
+                seq_len=args.text_seq_len,
+                eval_tokens_per_domain=65536,
+                cache_dir=args.work_dir / "hf_cache",
             )
             text_loader = StreamingHFMixLoader(
                 t_pools,
                 tokenizer,
-                seq_len=256,
+                seq_len=args.text_seq_len,
                 batch_size=args.batch_size,
                 seed=args.seed + 7,
                 tok_threads=12,
+                prefetch_batches=12,
                 cache_dir=args.work_dir / "hf_cache",
             )
             t_base = evaluate_domains(model, text_eval_data, device=device, n_loops=2)
-            print(f"  [Joint Stage Text Baseline R2] {json.dumps(t_base.get('mean'))}", flush=True)
+            print(f"  [Joint Stage Text Baseline R2 (seq={args.text_seq_len})] {json.dumps(t_base.get('mean'))}", flush=True)
 
     if backbone_unfrozen:
         enable_joint_training()
@@ -1274,6 +1292,7 @@ def main() -> int:
         batch_size=args.batch_size,
         seed=args.seed,
         decode_workers=args.decode_workers,
+        prefetch_batches=10,
         cache_dir=args.work_dir / "hf_vision_cache",
     )
 
@@ -1281,7 +1300,7 @@ def main() -> int:
     run_dir.mkdir(parents=True, exist_ok=True)
     log_path = run_dir / "vision_metrics.jsonl"
 
-    def save_and_push(step_i: int, n_imgs: int, metrics: dict[str, float]) -> None:
+    def save_and_push(step_i: int, n_imgs: int, n_txt_tok: int, metrics: dict[str, float]) -> None:
         if not math.isfinite(float(metrics.get("vlm_ce_real", 0.0))):
             raise RuntimeError(f"Refusing to push non-finite vision eval at step={step_i}: {metrics}")
         for nm, p in list(model.named_parameters()) + list(vbridge.named_parameters()):
@@ -1292,7 +1311,7 @@ def main() -> int:
             ckpt_out,
             tag=args.run_tag,
             stage=f"vision_jepa_{args.stage}",
-            tokens_seen=seed_tokens,
+            tokens_seen=seed_tokens + n_txt_tok,
             step=seed_step + step_i,
             notes=f"Vision-Text JEPA ({args.stage}, mix={args.vision_mix}) over {n_imgs:,} labelled images.",
             extra={
@@ -1300,6 +1319,7 @@ def main() -> int:
                 "vision_mix": args.vision_mix,
                 "vision_steps": step_i,
                 "images_seen": n_imgs,
+                "interleaved_text_tokens": n_txt_tok,
                 "vision_eval": metrics,
                 "vision_sources_pct": loader.source_summary(),
             },
@@ -1325,11 +1345,14 @@ def main() -> int:
 
     vbridge.train()
     use_bf16 = device.type == "cuda"
-    run_trunk_fn: Any = (
-        torch.compile(model.run_trunk, mode=args.compile_mode)
-        if (args.compile and device.type == "cuda")
-        else model.run_trunk
-    )
+    if args.compile and device.type == "cuda":
+        torch._dynamo.config.cache_size_limit = 32
+        vbridge.vision_encoder.compile(mode=args.compile_mode)
+        vbridge.target_vision_encoder.compile(mode=args.compile_mode)
+        run_trunk_fn: Any = torch.compile(model.run_trunk, mode=args.compile_mode)
+    else:
+        run_trunk_fn = model.run_trunk
+    lr_jepa_base = float(args.lr_jepa) if args.lr_jepa is not None else float(args.lr_adamw) * 2.0
     t0 = time.perf_counter()
     images_seen = 0
     text_tokens_seen = 0
@@ -1351,17 +1374,17 @@ def main() -> int:
             lr_s = cosine_warmup_scale(step_i - 1, args.steps, args.warmup_steps, min_ratio=0.1)
             for pg in vis_opt.param_groups:
                 pg["lr"] = float(pg["base_lr"]) * lr_s
+            unfreeze_s = (
+                min(1.0, float(step_i - args.unfreeze_after) / 200.0)
+                if args.unfreeze_after > 0
+                else 1.0
+            )
             if model_opt is not None:
                 # Warmup backbone LR smoothly over 200 steps after unfreezing
-                unfreeze_s = (
-                    min(1.0, float(step_i - args.unfreeze_after) / 200.0)
-                    if args.unfreeze_after > 0
-                    else 1.0
-                )
                 model_opt.set_lr_scale(lr_s * unfreeze_s)
             if jepa_opt is not None:
                 for pg in jepa_opt.param_groups:
-                    pg["lr"] = args.lr_vision * lr_s
+                    pg["lr"] = lr_jepa_base * lr_s * unfreeze_s
 
             vis_opt.zero_grad(set_to_none=True)
             if model_opt is not None:
@@ -1479,8 +1502,10 @@ def main() -> int:
                 tx, ty = text_loader.next_batch(device)
                 text_tokens_seen += int(ty.numel())
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                    th_vocab, t_partial = model.run_trunk(tx, n_loops=2)
-                    t_ce = chunked_linear_ce(th_vocab, model._lm_head_weight(), ty)
+                    th_vocab, t_partial = run_trunk_fn(tx, n_loops=2)
+                    t_ce = chunked_linear_ce(
+                        th_vocab, model._lm_head_weight(), ty, use_fp8=args.fp8_lm_head
+                    )
                     t_jepa, _ = jepa_head.compute_jepa_losses(model, tx, ty, t_partial)
                     t_tot = t_ce + t_jepa
                 t_tot.backward()
@@ -1555,9 +1580,9 @@ def main() -> int:
                     lf.write(json.dumps({"eval_step": step_i, "eval": last_eval}) + "\n")
 
             if args.hf_push_every > 0 and step_i % args.hf_push_every == 0 and step_i < args.steps:
-                save_and_push(step_i, images_seen, last_eval)
+                save_and_push(step_i, images_seen, text_tokens_seen, last_eval)
 
-        save_and_push(args.steps, images_seen, last_eval)
+        save_and_push(args.steps, images_seen, text_tokens_seen, last_eval)
     finally:
         loader.close()
         if text_loader is not None:
