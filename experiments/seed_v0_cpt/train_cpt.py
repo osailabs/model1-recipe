@@ -48,7 +48,7 @@ from experiments.seed_v0_cpt.kernels import (
     chunked_linear_ce,
     chunked_weighted_linear_ce,
 )
-from experiments.seed_v0_cpt.model import SeedV0Model
+from experiments.seed_v0_cpt.model import SeedV0Config, SeedV0Model
 from experiments.seed_v0_cpt.mtp import (
     MTPConfig,
     MultiTokenPredictionHead,
@@ -1054,6 +1054,56 @@ def parse_args() -> argparse.Namespace:
         help="Attach zero-shock non-abelian Spin(4) dynamic rotor heads to trailing N query heads (0 disables)",
     )
     p.add_argument(
+        "--from-scratch",
+        action="store_true",
+        help="Initialize a fresh d=512 Tier-1 SeedV0Model from scratch (reusing tokenizer from --seed-tag) for clean iso-FLOP architecture bake-offs",
+    )
+    p.add_argument(
+        "--attn-pattern",
+        type=str,
+        choices=["gqa", "hybrid_3_1", "all_spin_delta"],
+        default="gqa",
+        help="Attention pattern for --from-scratch models: 'gqa', 'hybrid_3_1' (3 Spin-Delta + 1 OSAI-Softmax in Core), or 'all_spin_delta'",
+    )
+    p.add_argument(
+        "--delta-rank",
+        type=int,
+        choices=[1, 2],
+        default=1,
+        help="Householder rank for Spin(4)-DeltaNet layers (1=Spin-DeltaNet, 2=Rank-2 Spin-DeltaProduct)",
+    )
+    p.add_argument(
+        "--spin-delta-rotors",
+        type=int,
+        default=4,
+        help="Number of SU(2) non-abelian rotors/head for Spin(4)-DeltaNet (0=plain Gated DeltaNet ablation)",
+    )
+    p.add_argument(
+        "--attach-canon-b",
+        action="store_true",
+        help="Attach zero-shock Canon-B Q/K/V phrase short-conv to GQA layers",
+    )
+    p.add_argument(
+        "--attach-key-res",
+        action="store_true",
+        help="Attach zero-shock Layer-0 Key Residual (k_0) to GQA layers",
+    )
+    p.add_argument(
+        "--attach-diff-attn",
+        action="store_true",
+        help="Attach zero-shock paired Differential Attention noise-canceling to GQA layers",
+    )
+    p.add_argument(
+        "--attach-cross-loop-attn",
+        action="store_true",
+        help="Attach zero-shock Cross-Loop iterative Q/K refinement across looped Core passes",
+    )
+    p.add_argument(
+        "--osai-softmax",
+        action="store_true",
+        help="Shorthand enabling all 4 Track-A OSAI-Softmax upgrades (Canon-B + k_0 + DiffAttn + Cross-Loop Q/K)",
+    )
+    p.add_argument(
         "--spin4-pos-mode",
         type=str,
         choices=["hybrid_rope", "spin4_subgroup"],
@@ -1147,6 +1197,11 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if args.osai_softmax:
+        args.attach_canon_b = True
+        args.attach_key_res = True
+        args.attach_diff_attn = True
+        args.attach_cross_loop_attn = True
     if args.tier1_multipliers:
         args.normuon = True
         args.cautious_wd = True
@@ -1183,9 +1238,100 @@ def main() -> int:
     tokenizer = Model1Tokenizer64K(tok_dir)
     print(f"Tokenizer loaded: vocab={tokenizer.vocab_size}, eod={tokenizer.eod_id}, backend={tokenizer.backend}")
 
-    model, seed_meta = SeedV0Model.load_safetensors_dir(ckpt_dir, device=device, load_engrams=True)
-    seed_tokens = int(seed_meta.get("tokens_seen", 0))
-    seed_step = int(seed_meta.get("step", 0))
+    if args.from_scratch:
+        # Fresh d=512 Tier-1 Model 1 architecture matching seed-v0-d512-tier1-cpt1b-v2 for clean iso-FLOP A/Bs
+        scratch_cfg = SeedV0Config(
+            vocab_size=tokenizer.vocab_size,
+            d_vocab=256,
+            n_vocab_rings=1,
+            n_rings=2,
+            d_ring=256,
+            n_heads=4,
+            n_kv_heads=2,
+            n_head_groups=2,
+            k_hub=2,
+            d_hub=128,
+            n_experts=8,
+            active_k=1,
+            d_exp=256,
+            max_seq_len=max(512, int(args.seq_len)),
+            mlp_mode="quat_gp",
+            moe_every=1,
+            n_preamble=1,
+            n_core=4,
+            n_coda=1,
+            n_loops=2,
+            max_loop_adapters=4,
+            use_value_residual=True,
+            use_pin4_norm=True,
+            n_spin4_heads=2,
+            spin4_pos_mode=args.spin4_pos_mode,
+            attn_gate_mode="headwise",
+            use_canon_conv=True,
+            canon_kernel=args.canon_kernel,
+            use_x0_residual=True,
+            use_backout=True,
+            use_mhc=True,
+            mhc_dyn_dim=args.mhc_dyn_dim,
+            attn_pattern=args.attn_pattern,
+            delta_rank=args.delta_rank,
+            spin_delta_rotors=args.spin_delta_rotors,
+            use_canon_b=args.attach_canon_b,
+            use_key_residual=args.attach_key_res,
+            use_diff_attn=args.attach_diff_attn,
+            use_cross_loop_attn=args.attach_cross_loop_attn,
+        )
+        engram_specs = (
+            EngramBankSpec(
+                name="hot_bigram",
+                ngrams=(2,),
+                n_heads=4,
+                n_buckets=65536,
+                d_head=16,
+                dropout_p=0.10,
+                tier="hot",
+                alpha_init=0.05,
+                conv_kernel=4,
+                seed_offset=11,
+            ),
+            EngramBankSpec(
+                name="gen_trigram",
+                ngrams=(3,),
+                n_heads=4,
+                n_buckets=131072,
+                d_head=16,
+                dropout_p=0.15,
+                tier="general",
+                alpha_init=0.05,
+                conv_kernel=4,
+                seed_offset=23,
+            ),
+        )
+        model = SeedV0Model(scratch_cfg, engram_specs=engram_specs).to(device)
+        model.activate_all_rings_()
+        if args.attach_ple:
+            ple_cfg = PLEConfig(
+                vocab_size=model.vocab_size,
+                n_physical_layers=len(model.all_layers()),
+                d_ple=args.ple_dim,
+                dropout_p=args.ple_dropout,
+                alpha_init=0.05,
+            )
+            model.attach_ple_bank_(
+                PerLayerEmbeddingBank(ple_cfg, n_rings=model.cfg.n_rings, d_ring=model.cfg.d_ring)
+            )
+        seed_tokens = 0
+        seed_step = 0
+        print(
+            f"Initialized FROM-SCRATCH d={model.d_model} model: attn_pattern={scratch_cfg.attn_pattern}, "
+            f"delta_rank={scratch_cfg.delta_rank}, spin_delta_rotors={scratch_cfg.spin_delta_rotors}, "
+            f"canon_b={scratch_cfg.use_canon_b}, k_res={scratch_cfg.use_key_residual}, "
+            f"diff_attn={scratch_cfg.use_diff_attn}, cross_loop={scratch_cfg.use_cross_loop_attn}"
+        )
+    else:
+        model, seed_meta = SeedV0Model.load_safetensors_dir(ckpt_dir, device=device, load_engrams=True)
+        seed_tokens = int(seed_meta.get("tokens_seen", 0))
+        seed_step = int(seed_meta.get("step", 0))
 
     if args.attach_ple and model.ple_bank is None:
         ple_cfg = PLEConfig(
@@ -1284,6 +1430,20 @@ def main() -> int:
         print(
             f"Attached zero-shock Qwen3 Gated Attention ({args.attn_gate_mode}) across {n_ag} head groups (0.0 Step-0 drift)"
         )
+    if args.attach_canon_b and not model.cfg.use_canon_b:
+        n_cb = model.attach_canon_b_(kernel_size=args.canon_kernel)
+        print(
+            f"Attached zero-shock Canon-B Q/K/V phrase convs (K={args.canon_kernel}) across {n_cb} head groups (0.0 Step-0 drift)"
+        )
+    if args.attach_key_res and not model.cfg.use_key_residual:
+        n_kr = model.attach_key_residual_()
+        print(f"Attached zero-shock Layer-0 Key Residual (k_0) across {n_kr} head groups (0.0 Step-0 drift)")
+    if args.attach_diff_attn and not model.cfg.use_diff_attn:
+        n_da = model.attach_diff_attn_()
+        print(f"Attached zero-shock paired DiffAttn noise canceling across {n_da} head groups (0.0 Step-0 drift)")
+    if args.attach_cross_loop_attn and not model.cfg.use_cross_loop_attn:
+        n_cl = model.attach_cross_loop_attn_()
+        print(f"Attached zero-shock Cross-Loop Q/K refinement across {n_cl} attention modules (0.0 Step-0 drift)")
     if args.attach_canon and not model.cfg.use_canon_conv:
         n_cn = model.attach_canon_conv_(kernel_size=args.canon_kernel)
         print(
@@ -1337,7 +1497,7 @@ def main() -> int:
     jepa_opt: torch.optim.Optimizer | None = None
     plan_opt: torch.optim.Optimizer | None = None
     if args.use_jepa:
-        if (ckpt_dir / "jepa_head.safetensors").exists():
+        if (not args.from_scratch) and (ckpt_dir / "jepa_head.safetensors").exists():
             jepa_head = MultiSpanJepaHead.load_safetensors(ckpt_dir, device=device)
             if jepa_head.cfg.d_model < model.d_model:
                 old_jm = jepa_head.cfg.d_model

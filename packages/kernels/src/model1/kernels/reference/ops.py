@@ -564,3 +564,119 @@ def spin4_rotate_heads_ref(
     x_sp = out[:, :, h_rope:].reshape(b_sz, g_cnt, h_sp, t_len, d_head // 4, 4)
     out[:, :, h_rope:] = _quat_mul_np(q64, x_sp).reshape(b_sz, g_cnt, h_sp, t_len, d_head)
     return out.astype(orig_dtype)
+
+
+@register_kernel(
+    "quat_prefix_scan",
+    backend=Backend.CPU,
+    framework=Framework.NUMPY,
+    priority=-100,
+    dtypes=("fp64", "fp32", "bf16"),
+    description="Reference float64 non-abelian SU(2) left-accumulated quaternion prefix product",
+)
+def quat_prefix_scan_ref(d: np.ndarray) -> np.ndarray:
+    """Compute exact path-ordered product `P[..., t, :, :] = d[..., t] * ... * d[..., 0]`.
+
+    Args:
+        d: `[..., T, M, 4]` unit quaternions `(w, x, y, z)`.
+    """
+    orig_dtype = d.dtype
+    d64 = d.astype(np.float64)
+    t_len = d64.shape[-3]
+    out = np.empty_like(d64)
+    if t_len == 0:
+        return out.astype(orig_dtype)
+    out[..., 0, :, :] = d64[..., 0, :, :]
+    for t in range(1, t_len):
+        out[..., t, :, :] = _quat_mul_np(d64[..., t, :, :], out[..., t - 1, :, :])
+    return out.astype(orig_dtype)
+
+
+def _apply_rotor_np(r: np.ndarray, x: np.ndarray, *, conjugate: bool = False) -> np.ndarray:
+    """Left-multiply quaternion blocks of `x [..., D]` by rotors `r [..., R, 4]`."""
+    d_dim = x.shape[-1]
+    n_q = d_dim // 4
+    n_r = r.shape[-2]
+    if n_q % n_r != 0:
+        raise ValueError(f"d_dim//4 ({n_q}) must be divisible by n_rotors ({n_r})")
+    rep = n_q // n_r
+    rq = _quat_conj_np(r) if conjugate else r
+    if rep != 1:
+        rq = np.repeat(rq, rep, axis=-2)
+    xq = x.reshape(*x.shape[:-1], n_q, 4)
+    return _quat_mul_np(rq, xq).reshape(*x.shape)
+
+
+@register_kernel(
+    "spin_delta_rule",
+    backend=Backend.CPU,
+    framework=Framework.NUMPY,
+    priority=-100,
+    dtypes=("fp64", "fp32", "bf16"),
+    description="Reference float64 Bi-Covariant Gauge Spin(4)-DeltaNet recurrence",
+)
+def spin_delta_rule_ref(
+    q: np.ndarray,
+    k: np.ndarray,
+    v: np.ndarray,
+    g: np.ndarray,
+    beta: np.ndarray,
+    d_rot: np.ndarray | None = None,
+    c_rot: np.ndarray | None = None,
+) -> np.ndarray:
+    """Exact step-by-step float64 recurrence for Bi-Covariant Gauge `Spin(4)`-DeltaNet.
+
+    State `S_t` (`[B, H, D_k, D_v]`, row-vector convention `y_t^T = q_t^T S_t`) evolves as:
+        S_t = exp(g_t) * L(C_t) * (I - beta_t * k_t k_t^T) * S_{t-1} * L(D_t)^T
+              + beta_t * k_t v_t^T
+    Equivalently in column-vector state `M_t = S_t^T`:
+        M_t = exp(g_t) * L(D_t) * M_{t-1} * L(C_t)^T * (I - beta_t * k_t k_t^T)
+              + beta_t * v_t k_t^T
+
+    Wait: notice the exact ordering of `(I - beta k k^T)` and `L(C_t)`:
+    In row convention with `S_tilde_t = L(Q_t)^T S_t L(P_t)` where `Q_t = C_t Q_{t-1}` and
+    `P_t = D_t P_{t-1}`, the recurrence is:
+        S_t = exp(g_t) * (I - beta_t * k_t k_t^T) * L(C_t) * S_{t-1} * L(D_t)^T
+              + beta_t * k_t v_t^T
+        y_t = q_t^T S_t
+    """
+    orig_dtype = q.dtype
+    q64 = q.astype(np.float64)
+    k64 = k.astype(np.float64)
+    v64 = v.astype(np.float64)
+    g64 = g.astype(np.float64)
+    b64 = beta.astype(np.float64)
+    c64 = None if c_rot is None else c_rot.astype(np.float64)
+    d64 = None if d_rot is None else d_rot.astype(np.float64)
+
+    b_sz, h_cnt, t_len, d_k = q64.shape
+    d_v = v64.shape[-1]
+    state = np.zeros((b_sz, h_cnt, d_k, d_v), dtype=np.float64)
+    out = np.empty((b_sz, h_cnt, t_len, d_v), dtype=np.float64)
+
+    for t in range(t_len):
+        s_rot = state
+        # Left-rotate row (key) dimension of S_{t-1} by L(C_t)
+        if c64 is not None:
+            # S has shape [B, H, D_k, D_v]; apply L(C_t) along D_k (transpose -> last dim -> transpose back)
+            s_rot = np.swapaxes(
+                _apply_rotor_np(c64[:, :, t, :, :][:, :, None, :, :], np.swapaxes(s_rot, -1, -2)),
+                -1,
+                -2,
+            )
+        # Right-rotate col (value) dimension of S_{t-1} by L(D_t)^T (i.e. row-vectors rotated by L(D_t))
+        if d64 is not None:
+            s_rot = _apply_rotor_np(d64[:, :, t, :, :][:, :, None, :, :], s_rot)
+
+        alpha_t = np.exp(g64[:, :, t])[:, :, None, None]
+        s_dec = alpha_t * s_rot
+        kt = k64[:, :, t, :]  # [B, H, D_k]
+        vt = v64[:, :, t, :]  # [B, H, D_v]
+        bt = b64[:, :, t][:, :, None]  # [B, H, 1]
+        # Retrieve current prediction k_t^T S_dec -> [B, H, D_v]
+        v_pred = np.einsum("bhk,bhkv->bhv", kt, s_dec)
+        err = bt * (vt - v_pred)
+        state = s_dec + np.einsum("bhk,bhv->bhkv", kt, err)
+        out[:, :, t, :] = np.einsum("bhk,bhkv->bhv", q64[:, :, t, :], state)
+
+    return out.astype(orig_dtype)

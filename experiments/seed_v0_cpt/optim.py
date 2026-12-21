@@ -132,6 +132,8 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
             "backout_alphas",
             "mhc_alpha",
             "mhc_dyn_alpha",
+            "diff_lambda",
+            "canon_b_alpha",
         )
 
         for nm, p in model.named_parameters():
@@ -144,10 +146,15 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
             elif (
                 "router_beta" in nm
                 or "v_res_logit" in nm
+                or "k_res_logit" in nm
                 or "pin4_v_rings" in nm
                 or "pin4_w_rings" in nm
                 or "b_gate" in nm
                 or "m_logits" in nm
+                or "A_log" in nm
+                or "dt_bias" in nm
+                or "beta_bias" in nm
+                or "o_norm" in nm
             ):
                 adam_nodecay.append(p)
             elif any(tok in nm for tok in gate_tokens):

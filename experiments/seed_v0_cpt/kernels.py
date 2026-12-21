@@ -23,6 +23,10 @@ from model1.kernels.triton import (
     causal_dwconv1d_silu_add_torch_ref as causal_dwconv1d_silu_add_ref,
 )
 from model1.kernels.triton import causal_dwconv1d_silu_add_triton as causal_dwconv1d_silu_add
+from model1.kernels.triton import (
+    chunk_gated_delta_rule_torch_ref as chunk_gated_delta_rule_ref,
+)
+from model1.kernels.triton import chunk_gated_delta_rule_triton as chunk_gated_delta_rule
 from model1.kernels.triton import cut_linear_ce_torch_ref as cut_linear_ce_ref
 from model1.kernels.triton import cut_linear_ce_triton as cut_linear_ce
 from model1.kernels.triton import engram_dot_gate_torch_ref as engram_dot_gate_ref
@@ -36,6 +40,8 @@ from model1.kernels.triton import pin4_ring_rmsnorm_torch_ref as pin4_ring_rmsno
 from model1.kernels.triton import pin4_ring_rmsnorm_triton as pin4_ring_rmsnorm
 from model1.kernels.triton import polar_express_torch_ref as polar_express_ref
 from model1.kernels.triton import polar_express_triton as polar_express
+from model1.kernels.triton import quat_prefix_scan_torch_ref as quat_prefix_scan_ref
+from model1.kernels.triton import quat_prefix_scan_triton as quat_prefix_scan
 from model1.kernels.triton import quat_swiglu_packed_torch_ref as quat_swiglu_packed_ref
 from model1.kernels.triton import quat_swiglu_packed_triton as quat_swiglu_packed
 from model1.kernels.triton import ring_rmsnorm_torch_ref as ring_rmsnorm_ref
@@ -48,6 +54,8 @@ from model1.kernels.triton import sigreg_char_fn_torch_ref as sigreg_char_fn_ref
 from model1.kernels.triton import sigreg_char_fn_triton as sigreg_char_fn
 from model1.kernels.triton import spin4_rotate_heads_torch_ref as spin4_rotate_heads_ref
 from model1.kernels.triton import spin4_rotate_heads_triton as spin4_rotate_heads
+from model1.kernels.triton import spin_delta_rule_torch_ref as spin_delta_rule_ref
+from model1.kernels.triton import spin_delta_rule_triton as spin_delta_rule
 from model1.kernels.triton import swiglu_packed_torch_ref as swiglu_packed_ref
 from model1.kernels.triton import swiglu_packed_triton as swiglu_packed
 from model1.kernels.triton import symm_xxt_torch_ref as symm_xxt_ref
@@ -62,6 +70,8 @@ __all__ = [
     "canon_dwconv1d_silu_add_ref",
     "causal_dwconv1d_silu_add",
     "causal_dwconv1d_silu_add_ref",
+    "chunk_gated_delta_rule",
+    "chunk_gated_delta_rule_ref",
     "chunked_linear_ce",
     "chunked_weighted_linear_ce",
     "cut_linear_ce",
@@ -79,6 +89,8 @@ __all__ = [
     "pin4_ring_rmsnorm_ref",
     "polar_express",
     "polar_express_ref",
+    "quat_prefix_scan",
+    "quat_prefix_scan_ref",
     "quat_swiglu_packed",
     "quat_swiglu_packed_ref",
     "ring_rmsnorm",
@@ -91,6 +103,8 @@ __all__ = [
     "sigreg_char_fn_ref",
     "spin4_rotate_heads",
     "spin4_rotate_heads_ref",
+    "spin_delta_rule",
+    "spin_delta_rule_ref",
     "swiglu_packed",
     "swiglu_packed_ref",
     "symm_xxt",

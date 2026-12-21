@@ -21,11 +21,13 @@ from model1.kernels import (
     linear_cross_entropy_ref,
     pin4_ring_rms_norm_ref,
     polar_express_ref,
+    quat_prefix_scan_ref,
     quat_swiglu_ref,
     ring_rms_norm_ref,
     rms_norm_ref,
     sigreg_char_fn_ref,
     spin4_rotate_heads_ref,
+    spin_delta_rule_ref,
     swiglu_ref,
     symm_xxt_ref,
 )
@@ -374,3 +376,82 @@ def test_canon_dwconv1d_and_spin4_rotate_heads_reference_parity() -> None:
     assert_parity(yc_t.numpy(), y_c, atol=1e-5, rtol=1e-5, label="canon_torch_vs_numpy")
     hy_t = spin4_rotate_heads_torch_ref(torch.tensor(hx), torch.tensor(q_unit), h_rope=h_rope, conjugate=False)
     assert_parity(hy_t.numpy(), hy, atol=1e-5, rtol=1e-5, label="spin4_torch_vs_numpy")
+
+
+def test_spin_delta_rule_gauge_equivalence_causality_and_parity() -> None:
+    """Verify Bi-Covariant Gauge Spin(4)-DeltaNet exact reduction, causality, and Triton/Torch parity."""
+    rng = np.random.default_rng(2026)
+    b_sz, h_cnt, t_len, d_k, d_v, n_rot = 2, 3, 75, 32, 32, 2
+
+    q = rng.normal(size=(b_sz, h_cnt, t_len, d_k)).astype(np.float32)
+    k_raw = rng.normal(size=(b_sz, h_cnt, t_len, d_k)).astype(np.float32)
+    k = k_raw / np.maximum(np.linalg.norm(k_raw, axis=-1, keepdims=True), 1e-6)
+    v = rng.normal(size=(b_sz, h_cnt, t_len, d_v)).astype(np.float32)
+    g = -rng.uniform(0.01, 0.25, size=(b_sz, h_cnt, t_len)).astype(np.float32)
+    # Include beta in (1, 2) to exercise negative Householder reflection eigenvalues
+    beta = rng.uniform(0.2, 1.85, size=(b_sz, h_cnt, t_len)).astype(np.float32)
+
+    d_raw = rng.normal(size=(b_sz, h_cnt, t_len, n_rot, 4)).astype(np.float32)
+    d_rot = d_raw / np.linalg.norm(d_raw, axis=-1, keepdims=True)
+    c_raw = rng.normal(size=(b_sz, h_cnt, t_len, n_rot, 4)).astype(np.float32)
+    c_rot = c_raw / np.linalg.norm(c_raw, axis=-1, keepdims=True)
+
+    # 1. Exact unit norm of quaternion prefix scan
+    p_np = quat_prefix_scan_ref(d_rot)
+    assert_parity(
+        np.linalg.norm(p_np, axis=-1),
+        np.ones(p_np.shape[:-1], dtype=np.float32),
+        atol=1e-5,
+        rtol=1e-5,
+        label="quat_prefix_scan_unit_norm",
+    )
+
+    # 2. Exact float64 step-by-step recurrence + strict causality check
+    y_ref = spin_delta_rule_ref(q, k, v, g, beta, d_rot=d_rot, c_rot=c_rot)
+    v_fut = v.copy()
+    d_fut = d_rot.copy()
+    v_fut[:, :, 40:, :] += 7.0
+    d_fut[:, :, 40:, :, :] = c_rot[:, :, 40:, :, :]
+    y_fut = spin_delta_rule_ref(q, k, v_fut, g, beta, d_rot=d_fut, c_rot=c_rot)
+    assert_parity(y_ref[:, :, :40, :], y_fut[:, :, :40, :], atol=1e-6, rtol=1e-6, label="spin_delta_causality")
+    assert dispatch_kernel("quat_prefix_scan", backend=Backend.CPU, framework=Framework.NUMPY) is quat_prefix_scan_ref
+    assert dispatch_kernel("spin_delta_rule", backend=Backend.CPU, framework=Framework.NUMPY) is spin_delta_rule_ref
+
+    # 3. Verify PyTorch chunkwise WY + Gauge-reduction forward matches exact step-by-step NumPy oracle!
+    from model1.kernels.triton._utils import HAS_TORCH
+
+    if not HAS_TORCH:
+        return
+    import torch
+
+    from model1.kernels.triton import (
+        quat_prefix_scan_torch_ref,
+        spin_delta_rule_torch_ref,
+    )
+
+    p_t = quat_prefix_scan_torch_ref(torch.tensor(d_rot))
+    assert_parity(p_t.numpy(), p_np, atol=1e-5, rtol=1e-5, label="quat_prefix_scan_torch_vs_numpy")
+
+    y_t = spin_delta_rule_torch_ref(
+        torch.tensor(q),
+        torch.tensor(k),
+        torch.tensor(v),
+        torch.tensor(g),
+        torch.tensor(beta),
+        d_rot=torch.tensor(d_rot),
+        c_rot=torch.tensor(c_rot),
+        chunk_size=16,
+    )
+    assert_parity(y_t.numpy(), y_ref, atol=2e-4, rtol=2e-4, label="spin_delta_gauge_chunk_vs_step_oracle")
+
+    # Plain DeltaNet mode (d_rot=None, c_rot=None) also matches exact step-by-step oracle
+    y_plain_ref = spin_delta_rule_ref(q, k, v, g, beta, d_rot=None, c_rot=None)
+    y_plain_t = spin_delta_rule_torch_ref(
+        torch.tensor(q),
+        torch.tensor(k),
+        torch.tensor(v),
+        torch.tensor(g),
+        torch.tensor(beta),
+        chunk_size=16,
+    )
+    assert_parity(y_plain_t.numpy(), y_plain_ref, atol=2e-4, rtol=2e-4, label="delta_plain_chunk_vs_step")

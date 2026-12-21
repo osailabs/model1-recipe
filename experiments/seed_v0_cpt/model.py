@@ -32,6 +32,7 @@ from experiments.seed_v0_cpt.kernels import (
     ring_rmsnorm,
     rope_qk_interleaved,
     spin4_rotate_heads,
+    spin_delta_rule,
     swiglu_packed,
 )
 from experiments.seed_v0_cpt.ple import PerLayerEmbeddingBank
@@ -116,6 +117,13 @@ class SeedV0Config:
     mhc_dyn_dim: int = 8
     use_loop_prelude: bool = False
     use_ouro_exit: bool = False
+    attn_pattern: str = "gqa"
+    delta_rank: int = 1
+    spin_delta_rotors: int = 4
+    use_canon_b: bool = False
+    use_key_residual: bool = False
+    use_diff_attn: bool = False
+    use_cross_loop_attn: bool = False
     engram_sites: tuple[int, ...] = (0, 1)
     mtp_depth: int = 0
     mtp_weight: float = 0.3
@@ -571,6 +579,11 @@ class _RingGQAGroup(nn.Module):
         spin4_pos_mode: str = "hybrid_rope",
         spin4_init_alpha: float = 0.0,
         attn_gate_mode: str = "none",
+        use_canon_b: bool = False,
+        canon_kernel: int = 4,
+        use_key_residual: bool = False,
+        use_diff_attn: bool = False,
+        use_cross_loop_attn: bool = False,
     ) -> None:
         super().__init__()
         self.n_rings = n_rings
@@ -588,6 +601,11 @@ class _RingGQAGroup(nn.Module):
         self.spin4_m_h = 0
         self.spin4_pos_mode = str(spin4_pos_mode)
         self.attn_gate_mode = "none"
+        self.use_canon_b = False
+        self.canon_b_kernel = int(canon_kernel)
+        self.use_key_residual = False
+        self.use_diff_attn = False
+        self.use_cross_loop_attn = False
 
         res_std = 0.02 / math.sqrt(2.0 * max(1, n_layers))
         self.wqkv_rings = nn.ModuleList()
@@ -625,6 +643,76 @@ class _RingGQAGroup(nn.Module):
             )
         if attn_gate_mode != "none":
             self.attach_attn_gate_(mode=attn_gate_mode)
+        if use_canon_b:
+            self.attach_canon_b_(kernel_size=canon_kernel)
+        if use_key_residual:
+            self.attach_key_residual_()
+        if use_diff_attn:
+            self.attach_diff_attn_()
+        if use_cross_loop_attn:
+            self.attach_cross_loop_attn_()
+
+    def attach_canon_b_(
+        self,
+        kernel_size: int = 4,
+        *,
+        optimizer: torch.optim.Optimizer | None = None,
+    ) -> bool:
+        """Attach zero-shock Canon-B causal depthwise short-conv on packed Q/K/V (`0.0` Step-0 drift)."""
+        if self.use_canon_b:
+            return False
+        qkv_dim = self.d_attn + 2 * self.d_kv
+        dev = self.wqkv_rings[0].weight.device
+        dt = self.wqkv_rings[0].weight.dtype
+        self.canon_b_kernel = int(kernel_size)
+        conv = nn.Conv1d(
+            qkv_dim, qkv_dim, self.canon_b_kernel, groups=qkv_dim, bias=False
+        ).to(device=dev, dtype=dt)
+        nn.init.normal_(conv.weight, std=0.02)
+        self.canon_b_dwconv = conv
+        self.canon_b_alpha = nn.Parameter(torch.zeros((1,), device=dev, dtype=torch.float32))
+        self.use_canon_b = True
+        register_new_params_in_optimizer(
+            optimizer, [(conv.weight, "adamw"), (self.canon_b_alpha, "gate")]
+        )
+        return True
+
+    def attach_key_residual_(self, optimizer: torch.optim.Optimizer | None = None) -> bool:
+        """Attach zero-shock Layer-0 Key Residual `k = k + tanh(alpha_k_res) * (k0 - k)`."""
+        if self.use_key_residual:
+            return False
+        dev = self.wqkv_rings[0].weight.device
+        self.alpha_k_res = nn.Parameter(
+            torch.zeros((1, self.n_kv_heads, 1, 1), device=dev, dtype=torch.float32)
+        )
+        self.use_key_residual = True
+        register_new_params_in_optimizer(optimizer, [(self.alpha_k_res, "gate")])
+        return True
+
+    def attach_diff_attn_(self, optimizer: torch.optim.Optimizer | None = None) -> bool:
+        """Attach zero-shock paired Differential Attention noise-canceling (`0%` extra SDPA FLOPs)."""
+        if self.use_diff_attn or self.n_heads < 2 or (self.n_heads % 2 != 0):
+            return False
+        dev = self.wqkv_rings[0].weight.device
+        self.diff_lambda = nn.Parameter(
+            torch.zeros((1, self.n_heads // 2, 2, 1, 1), device=dev, dtype=torch.float32)
+        )
+        self.use_diff_attn = True
+        register_new_params_in_optimizer(optimizer, [(self.diff_lambda, "gate")])
+        return True
+
+    def attach_cross_loop_attn_(self, optimizer: torch.optim.Optimizer | None = None) -> bool:
+        """Attach zero-shock Cross-Loop Iterative Q/K refinement (`q_r += alpha_q * q_{r-1}`)."""
+        if self.use_cross_loop_attn:
+            return False
+        dev = self.wqkv_rings[0].weight.device
+        self.alpha_loop_q = nn.Parameter(torch.zeros((1,), device=dev, dtype=torch.float32))
+        self.alpha_loop_k = nn.Parameter(torch.zeros((1,), device=dev, dtype=torch.float32))
+        self.use_cross_loop_attn = True
+        register_new_params_in_optimizer(
+            optimizer, [(self.alpha_loop_q, "gate"), (self.alpha_loop_k, "gate")]
+        )
+        return True
 
     @property
     def attn_gate_dim(self) -> int:
@@ -911,7 +999,11 @@ class _RingGQAGroup(nn.Module):
         x: torch.Tensor,
         v0: torch.Tensor | None = None,
         block_mask: Any = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        *,
+        k0: torch.Tensor | None = None,
+        prev_qk: tuple[torch.Tensor, torch.Tensor] | None = None,
+        return_aux: bool = False,
+    ) -> Any:
         b_size, t_len, _ = x.shape
         if self.n_rings == 1:
             x_sc = x * self.alpha_in[0].to(x.dtype)
@@ -925,14 +1017,31 @@ class _RingGQAGroup(nn.Module):
             w_cat = torch.cat([r.weight for r in self.wqkv_rings], dim=1)
             qkv = F.linear(x_sc, w_cat)
 
+        if self.use_canon_b:
+            qkv = canon_dwconv1d_silu_add(
+                qkv,
+                self.canon_b_dwconv.weight,
+                self.canon_b_alpha,
+                self.d_attn + 2 * self.d_kv,
+            )
+
         q, k, v = qkv.split((self.d_attn, self.d_kv, self.d_kv), dim=-1)
         q_v = q.view(b_size, t_len, self.n_heads, self.d_head).transpose(1, 2)
         k_v = k.view(b_size, t_len, self.n_kv_heads, self.d_head).transpose(1, 2)
         v = v.view(b_size, t_len, self.n_kv_heads, self.d_head).transpose(1, 2)
         v_raw = v
+        k_raw = k_v
         if self.use_value_residual and v0 is not None and self.v_res_logit is not None:
             lam = torch.sigmoid(self.v_res_logit).to(v.dtype)
             v = (1.0 - lam) * v + lam * v0.to(v.dtype)
+        if self.use_key_residual and k0 is not None:
+            lam_k = torch.tanh(self.alpha_k_res).to(k_v.dtype)
+            k_v = k_v + lam_k * (k0.to(k_v.dtype) - k_v)
+        if self.use_cross_loop_attn and prev_qk is not None:
+            pq, pk = prev_qk
+            q_v = q_v + self.alpha_loop_q.to(q_v.dtype) * pq.to(q_v.dtype)
+            k_v = k_v + self.alpha_loop_k.to(k_v.dtype) * pk.to(k_v.dtype)
+        cur_qk = (q_v, k_v)
 
         if self.n_spin4_heads == 0:
             cos, sin = self._get_rope_cos_sin(t_len, x.device)
@@ -957,6 +1066,13 @@ class _RingGQAGroup(nn.Module):
             y_h = fast_sdpa(q, k, v, is_causal=True, block_mask=block_mask)
             y_h = self._unwind_spin4_out(y_h, q_dyn_l, q_dyn_r)
 
+        if self.use_diff_attn:
+            y_pair = y_h.view(b_size, self.n_heads // 2, 2, t_len, self.d_head)
+            lam_d = (0.5 * torch.tanh(self.diff_lambda.float())).to(y_h.dtype)
+            y0_d = y_pair[:, :, 0] - lam_d[:, :, 0] * y_pair[:, :, 1]
+            y1_d = y_pair[:, :, 1] - lam_d[:, :, 1] * y_pair[:, :, 0]
+            y_h = torch.stack((y0_d, y1_d), dim=2).reshape(b_size, self.n_heads, t_len, self.d_head)
+
         if self.attn_gate_mode != "none":
             y_h = self._apply_attn_gate(y_h, x_sc)
         y = y_h.transpose(1, 2).reshape(b_size, t_len, self.d_attn)
@@ -965,6 +1081,8 @@ class _RingGQAGroup(nn.Module):
         else:
             w_o_cat = torch.cat([r.weight for r in self.wo_rings], dim=0)
             out = F.linear(y, w_o_cat)
+        if return_aux:
+            return out, v_raw, k_raw, cur_qk
         return out, v_raw
 
 
@@ -986,6 +1104,11 @@ class RingGQA(nn.Module):
         spin4_pos_mode: str = "hybrid_rope",
         spin4_init_alpha: float = 0.0,
         attn_gate_mode: str = "none",
+        use_canon_b: bool = False,
+        canon_kernel: int = 4,
+        use_key_residual: bool = False,
+        use_diff_attn: bool = False,
+        use_cross_loop_attn: bool = False,
     ) -> None:
         super().__init__()
         self.n_rings = n_rings
@@ -998,6 +1121,11 @@ class RingGQA(nn.Module):
         self.n_spin4_heads = int(n_spin4_heads)
         self.spin4_pos_mode = str(spin4_pos_mode)
         self.attn_gate_mode = str(attn_gate_mode)
+        self.use_canon_b = bool(use_canon_b)
+        self.canon_b_kernel = int(canon_kernel)
+        self.use_key_residual = bool(use_key_residual)
+        self.use_diff_attn = bool(use_diff_attn)
+        self.use_cross_loop_attn = bool(use_cross_loop_attn)
 
         self.head_groups = nn.ModuleList(
             [
@@ -1014,6 +1142,11 @@ class RingGQA(nn.Module):
                     spin4_pos_mode=spin4_pos_mode,
                     spin4_init_alpha=spin4_init_alpha,
                     attn_gate_mode=attn_gate_mode,
+                    use_canon_b=use_canon_b,
+                    canon_kernel=canon_kernel,
+                    use_key_residual=use_key_residual,
+                    use_diff_attn=use_diff_attn,
+                    use_cross_loop_attn=use_cross_loop_attn,
                 )
                 for _ in range(n_head_groups)
             ]
@@ -1025,6 +1158,49 @@ class RingGQA(nn.Module):
     @property
     def n_head_groups(self) -> int:
         return len(self.head_groups)
+
+    def attach_canon_b_(
+        self,
+        kernel_size: int = 4,
+        *,
+        optimizer: torch.optim.Optimizer | None = None,
+    ) -> int:
+        n_attached = 0
+        for grp in self.head_groups:
+            assert isinstance(grp, _RingGQAGroup)
+            if grp.attach_canon_b_(kernel_size=kernel_size, optimizer=optimizer):
+                n_attached += 1
+        self.use_canon_b = True
+        self.canon_b_kernel = int(kernel_size)
+        return n_attached
+
+    def attach_key_residual_(self, optimizer: torch.optim.Optimizer | None = None) -> int:
+        n_attached = 0
+        for grp in self.head_groups:
+            assert isinstance(grp, _RingGQAGroup)
+            if grp.attach_key_residual_(optimizer=optimizer):
+                n_attached += 1
+        self.use_key_residual = True
+        return n_attached
+
+    def attach_diff_attn_(self, optimizer: torch.optim.Optimizer | None = None) -> int:
+        n_attached = 0
+        for grp in self.head_groups:
+            assert isinstance(grp, _RingGQAGroup)
+            if grp.attach_diff_attn_(optimizer=optimizer):
+                n_attached += 1
+        if n_attached > 0:
+            self.use_diff_attn = True
+        return n_attached
+
+    def attach_cross_loop_attn_(self, optimizer: torch.optim.Optimizer | None = None) -> int:
+        n_attached = 0
+        for grp in self.head_groups:
+            assert isinstance(grp, _RingGQAGroup)
+            if grp.attach_cross_loop_attn_(optimizer=optimizer):
+                n_attached += 1
+        self.use_cross_loop_attn = True
+        return n_attached
 
     def attach_attn_gate_(
         self,
@@ -1086,6 +1262,11 @@ class RingGQA(nn.Module):
                 spin4_pos_mode=self.spin4_pos_mode,
                 spin4_init_alpha=0.0,
                 attn_gate_mode=self.attn_gate_mode,
+                use_canon_b=self.use_canon_b,
+                canon_kernel=self.canon_b_kernel,
+                use_key_residual=self.use_key_residual,
+                use_diff_attn=self.use_diff_attn,
+                use_cross_loop_attn=self.use_cross_loop_attn,
             ).to(device=dev, dtype=dt)
             with torch.no_grad():
                 for a in grp.alpha_in:
@@ -1096,8 +1277,14 @@ class RingGQA(nn.Module):
             for nm, p in grp.named_parameters():
                 if "v_res_logit" in nm or "b_gate" in nm:
                     added.append((p, "nodecay"))
-                elif "alpha_in" in nm or "alpha_rot" in nm:
+                elif (
+                    "alpha_" in nm
+                    or "diff_lambda" in nm
+                    or "canon_b_alpha" in nm
+                ):
                     added.append((p, "gate"))
+                elif "canon_b_dwconv" in nm:
+                    added.append((p, "adamw"))
                 else:
                     added.append((p, "muon"))
             added.append((ga, "gate"))
@@ -1125,7 +1312,11 @@ class RingGQA(nn.Module):
         x: torch.Tensor,
         v0_list: list[torch.Tensor] | None = None,
         block_mask: Any = None,
-    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        *,
+        k0_list: list[torch.Tensor] | None = None,
+        prev_qk: tuple[torch.Tensor, torch.Tensor] | None = None,
+        return_aux: bool = False,
+    ) -> Any:
         """Single-GEMM / single-SDPA fused path across all `G = n_head_groups` groups."""
         b_size, t_len, _ = x.shape
         g_cnt = len(self.head_groups)
@@ -1153,15 +1344,21 @@ class RingGQA(nn.Module):
                     dim=1,
                 )
             w_qkv_list.append(w_g)
-        qkv_all = F.linear(x, torch.cat(w_qkv_list, dim=0)).view(b_size, t_len, g_cnt, qkv_dim)
-        q_raw, k_raw, v_raw_flat = qkv_all.split((d_attn, d_kv, d_kv), dim=-1)
+        qkv_flat = F.linear(x, torch.cat(w_qkv_list, dim=0))
+        if grp0.use_canon_b:
+            cw_cat = torch.cat([grp.canon_b_dwconv.weight for grp in self.head_groups], dim=0)
+            ca_cat = torch.cat([grp.canon_b_alpha for grp in self.head_groups], dim=0)
+            qkv_flat = canon_dwconv1d_silu_add(qkv_flat, cw_cat, ca_cat, qkv_dim)
+        qkv_all = qkv_flat.view(b_size, t_len, g_cnt, qkv_dim)
+        q_raw, k_raw_flat, v_raw_flat = qkv_all.split((d_attn, d_kv, d_kv), dim=-1)
 
         q_g = q_raw.view(b_size, t_len, g_cnt, n_heads, d_head).permute(0, 2, 3, 1, 4)
-        k_g = k_raw.view(b_size, t_len, g_cnt, n_kv, d_head).permute(0, 2, 3, 1, 4)
+        k_g = k_raw_flat.view(b_size, t_len, g_cnt, n_kv, d_head).permute(0, 2, 3, 1, 4)
         v_g = v_raw_flat.view(b_size, t_len, g_cnt, n_kv, d_head).permute(0, 2, 3, 1, 4)
         v_raws = [v_g[:, gi] for gi in range(g_cnt)]
+        k_raws = [k_g[:, gi] for gi in range(g_cnt)]
 
-        # 2. Vectorized Value Residual across all groups
+        # 2. Vectorized Value Residual, Key Residual & Cross-Loop Q/K Refinement across all groups
         if (
             self.use_value_residual
             and v0_list is not None
@@ -1176,6 +1373,19 @@ class RingGQA(nn.Module):
                 )
             ).to(v_g.dtype)
             v_g = (1.0 - lam) * v_g + lam * v0_stack
+        if grp0.use_key_residual and k0_list is not None and len(k0_list) == g_cnt:
+            k0_stack = torch.stack(k0_list, dim=1).to(k_g.dtype)
+            lam_k = torch.tanh(
+                torch.stack([grp.alpha_k_res for grp in self.head_groups], dim=1)
+            ).to(k_g.dtype)
+            k_g = k_g + lam_k * (k0_stack - k_g)
+        if grp0.use_cross_loop_attn and prev_qk is not None:
+            pq, pk = prev_qk
+            aq = torch.cat([grp.alpha_loop_q for grp in self.head_groups], dim=0).to(q_g.dtype)
+            ak = torch.cat([grp.alpha_loop_k for grp in self.head_groups], dim=0).to(k_g.dtype)
+            q_g = q_g + aq.view(1, g_cnt, 1, 1, 1) * pq.to(q_g.dtype)
+            k_g = k_g + ak.view(1, g_cnt, 1, 1, 1) * pk.to(k_g.dtype)
+        cur_qk = (q_g, k_g)
 
         # 3. Single-launch RoPE + vectorized Spin(4) rotors + single-launch Flash/Flex SDPA
         if grp0.n_spin4_heads == 0:
@@ -1305,6 +1515,15 @@ class RingGQA(nn.Module):
                 y_sp_out = torch.stack((y_ul, y_ur), dim=-2).reshape(b_size, g_cnt, n_sp, t_len, d_head).to(dt)
                 y_g = y_sp_out if h_rope == 0 else torch.cat((y_g[:, :, :h_rope], y_sp_out), dim=2)
 
+        # 3b. Paired Differential Attention noise canceling across heads sharing a KV group
+        if grp0.use_diff_attn:
+            y_pair = y_g.view(b_size, g_cnt, n_heads // 2, 2, t_len, d_head)
+            dl_stack = torch.stack([grp.diff_lambda.float() for grp in self.head_groups], dim=1)
+            lam_d = (0.5 * torch.tanh(dl_stack)).to(y_g.dtype)  # [1, G, H//2, 2, 1, 1]
+            y0_d = y_pair[:, :, :, 0] - lam_d[:, :, :, 0] * y_pair[:, :, :, 1]
+            y1_d = y_pair[:, :, :, 1] - lam_d[:, :, :, 1] * y_pair[:, :, :, 0]
+            y_g = torch.stack((y0_d, y1_d), dim=3).reshape(b_size, g_cnt, n_heads, t_len, d_head)
+
         # 4. Single fused Qwen3 attention gate projection across all G groups
         if grp0.attn_gate_mode != "none":
             w_gate_list: list[torch.Tensor] = []
@@ -1344,19 +1563,326 @@ class RingGQA(nn.Module):
             ],
             dim=1,
         )
-        return F.linear(y_sc, w_o_all), v_raws
+        out = F.linear(y_sc, w_o_all)
+        if return_aux:
+            return out, v_raws, k_raws, cur_qk
+        return out, v_raws
 
     def forward(
         self,
         x: torch.Tensor,
         v0_list: list[torch.Tensor] | None = None,
         block_mask: Any = None,
-    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        *,
+        k0_list: list[torch.Tensor] | None = None,
+        prev_qk: tuple[torch.Tensor, torch.Tensor] | None = None,
+        return_aux: bool = False,
+    ) -> Any:
         if len(self.head_groups) == 1:
             v0 = None if (v0_list is None or len(v0_list) == 0) else v0_list[0]
-            out, v_raw = self.head_groups[0](x, v0=v0, block_mask=block_mask)
+            k0 = None if (k0_list is None or len(k0_list) == 0) else k0_list[0]
+            if return_aux:
+                out, v_raw, k_raw, cur_qk = self.head_groups[0](
+                    x, v0=v0, block_mask=block_mask, k0=k0, prev_qk=prev_qk, return_aux=True
+                )
+                return out * self.group_alphas[0].to(out.dtype), [v_raw], [k_raw], cur_qk
+            out, v_raw = self.head_groups[0](x, v0=v0, block_mask=block_mask, k0=k0, prev_qk=prev_qk)
             return out * self.group_alphas[0].to(out.dtype), [v_raw]
-        return self._forward_fused_groups(x, v0_list=v0_list, block_mask=block_mask)
+        return self._forward_fused_groups(
+            x,
+            v0_list=v0_list,
+            block_mask=block_mask,
+            k0_list=k0_list,
+            prev_qk=prev_qk,
+            return_aux=return_aux,
+        )
+
+
+class RingSpinDeltaAttn(nn.Module):
+    """OSAI Labs Bi-Covariant Gauge `Spin(4)`-DeltaNet sequence mixer (O(T) training, O(1) decode).
+
+    Replaces read-only O(T^2) softmax attention with an error-correcting non-abelian fast-weight
+    associative memory:
+        S_t = exp(g_t) * (I - beta_t * k_t k_t^T) * L(C_t) * S_{t-1} * L(D_t)^T + beta_t * k_t v_t^T
+        y_t = q_t^T S_t
+
+    Supports:
+      - `n_rotors = 4` (default): 4 independent SU(2) non-abelian rotors/head on BOTH keys and values.
+      - `n_rotors = 0`: plain Gated DeltaNet ablation (isolates exact lift of Spin(4) gauge transport).
+      - `delta_rank = 1` or `2`: Rank-1 Spin-DeltaNet or Rank-2 Spin-DeltaProduct (2 sequential
+        Householder overwrites per token via the exact same chunkwise WY Blackwell Triton kernel).
+      - Zero-shock `grow_rings_` and optional Cross-Loop Q/K refinement.
+    """
+
+    def __init__(
+        self,
+        n_rings: int,
+        d_ring: int,
+        n_heads: int,
+        n_layers: int,
+        *,
+        n_head_groups: int = 1,
+        canon_kernel: int = 4,
+        delta_rank: int = 1,
+        n_rotors: int = 4,
+        use_cross_loop_attn: bool = False,
+    ) -> None:
+        super().__init__()
+        self.n_rings = int(n_rings)
+        self.d_ring = int(d_ring)
+        self.n_heads_per_group = int(n_heads)
+        self._n_head_groups = int(n_head_groups)
+        self.n_heads_total = int(n_heads) * int(n_head_groups)
+        self.d_head = int(d_ring) // int(n_heads)
+        self.d_inner = self.n_heads_total * self.d_head
+        self.n_layers = int(n_layers)
+        self.canon_kernel = int(canon_kernel)
+        self.delta_rank = int(delta_rank)
+        self.n_rotors = int(n_rotors)
+        self.use_cross_loop_attn = bool(use_cross_loop_attn)
+        if self.delta_rank not in (1, 2):
+            raise ValueError(f"delta_rank must be 1 or 2, got {self.delta_rank}")
+        if self.n_rotors > 0 and ((self.d_head // 4) % self.n_rotors != 0):
+            raise ValueError(
+                f"d_head//4 ({self.d_head // 4}) must be divisible by n_rotors={self.n_rotors}"
+            )
+
+        res_std = 0.02 / math.sqrt(2.0 * max(1, n_layers))
+        qkv_out = self.d_inner * (1 + 2 * self.delta_rank)
+        ab_out = self.n_heads_total * (1 + self.delta_rank)
+
+        self.alpha_in = nn.ParameterList(
+            [nn.Parameter(torch.ones(1) if c == 0 else torch.zeros(1)) for c in range(self.n_rings)]
+        )
+        self.w_qkv_rings = nn.ModuleList()
+        self.w_gate_rings = nn.ModuleList()
+        self.w_ab_rings = nn.ModuleList()
+        self.w_rot_rings = nn.ModuleList()
+        self.w_o_rings = nn.ModuleList()
+        for _ in range(self.n_rings):
+            w_qkv = nn.Linear(self.d_ring, qkv_out, bias=False)
+            w_gate = nn.Linear(self.d_ring, self.d_inner, bias=False)
+            w_ab = nn.Linear(self.d_ring, ab_out, bias=False)
+            w_o = nn.Linear(self.d_inner, self.d_ring, bias=False)
+            nn.init.normal_(w_qkv.weight, std=0.02)
+            nn.init.normal_(w_gate.weight, std=0.02)
+            nn.init.normal_(w_ab.weight, std=0.02)
+            nn.init.normal_(w_o.weight, std=res_std)
+            self.w_qkv_rings.append(w_qkv)
+            self.w_gate_rings.append(w_gate)
+            self.w_ab_rings.append(w_ab)
+            self.w_o_rings.append(w_o)
+            if self.n_rotors > 0:
+                w_rot = nn.Linear(self.d_ring, self.n_heads_total * self.n_rotors * 6, bias=False)
+                nn.init.normal_(w_rot.weight, std=0.02)
+                self.w_rot_rings.append(w_rot)
+
+        # Causal K=4 depthwise short-conv on packed Q/K/V (standard Gated DeltaNet local induction)
+        self.qkv_conv = nn.Conv1d(
+            qkv_out, qkv_out, self.canon_kernel, groups=qkv_out, bias=False
+        )
+        nn.init.normal_(self.qkv_conv.weight, std=0.02)
+        with torch.no_grad():
+            # Anchor tap t=0 (last kernel slot) at 1.0 so Step-0 Q/K/V preserve clean identity scale
+            self.qkv_conv.weight[:, 0, -1] = 1.0
+
+        # Multi-timescale decay initialization: alpha = exp(-softplus(dt_bias)*exp(A_log)) in [0.80, 0.995]
+        a_init = torch.linspace(math.log(0.5), math.log(4.0), self.n_heads_total, dtype=torch.float32)
+        self.A_log = nn.Parameter(a_init)
+        target_rate = torch.logspace(
+            math.log10(0.005), math.log10(0.22), self.n_heads_total, dtype=torch.float32
+        ) / torch.exp(a_init)
+        # Invert softplus(b) = target_rate -> b = log(exp(target_rate) - 1)
+        dt_init = torch.log(torch.expm1(target_rate.clamp_min(1e-4)))
+        self.dt_bias = nn.Parameter(dt_init)
+        # Householder learning rate beta = 2 * sigmoid(beta_raw + beta_bias) in (0, 2); init ~0.75
+        self.beta_bias = nn.Parameter(
+            torch.full((self.n_heads_total * self.delta_rank,), -0.5, dtype=torch.float32)
+        )
+
+        if self.n_rotors > 0:
+            self.alpha_rot_c = nn.Parameter(torch.full((1,), 0.25, dtype=torch.float32))
+            self.alpha_rot_d = nn.Parameter(torch.full((1,), 0.25, dtype=torch.float32))
+
+        self.o_norm = nn.RMSNorm(self.d_head, eps=1e-6)
+        if self.use_cross_loop_attn:
+            self.alpha_loop_q = nn.Parameter(torch.zeros((1,), dtype=torch.float32))
+            self.alpha_loop_k = nn.Parameter(torch.zeros((1,), dtype=torch.float32))
+
+    @property
+    def n_head_groups(self) -> int:
+        return self._n_head_groups
+
+    def attach_cross_loop_attn_(self, optimizer: torch.optim.Optimizer | None = None) -> int:
+        if self.use_cross_loop_attn:
+            return 0
+        dev = self.w_qkv_rings[0].weight.device
+        self.alpha_loop_q = nn.Parameter(torch.zeros((1,), device=dev, dtype=torch.float32))
+        self.alpha_loop_k = nn.Parameter(torch.zeros((1,), device=dev, dtype=torch.float32))
+        self.use_cross_loop_attn = True
+        register_new_params_in_optimizer(
+            optimizer, [(self.alpha_loop_q, "gate"), (self.alpha_loop_k, "gate")]
+        )
+        return 1
+
+    def grow_rings_(self, delta_c: int, optimizer: torch.optim.Optimizer | None = None) -> None:
+        dev = self.w_qkv_rings[0].weight.device
+        dt = self.w_qkv_rings[0].weight.dtype
+        res_std = 0.02 / math.sqrt(2.0 * max(1, self.n_layers))
+        qkv_out = self.d_inner * (1 + 2 * self.delta_rank)
+        ab_out = self.n_heads_total * (1 + self.delta_rank)
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(delta_c):
+            a = nn.Parameter(torch.zeros(1, device=dev, dtype=torch.float32))
+            w_qkv = nn.Linear(self.d_ring, qkv_out, bias=False).to(device=dev, dtype=dt)
+            w_gate = nn.Linear(self.d_ring, self.d_inner, bias=False).to(device=dev, dtype=dt)
+            w_ab = nn.Linear(self.d_ring, ab_out, bias=False).to(device=dev, dtype=dt)
+            w_o = nn.Linear(self.d_inner, self.d_ring, bias=False).to(device=dev, dtype=dt)
+            nn.init.normal_(w_qkv.weight, std=0.02)
+            nn.init.normal_(w_gate.weight, std=0.02)
+            nn.init.normal_(w_ab.weight, std=0.02)
+            nn.init.normal_(w_o.weight, std=res_std)
+            self.alpha_in.append(a)
+            self.w_qkv_rings.append(w_qkv)
+            self.w_gate_rings.append(w_gate)
+            self.w_ab_rings.append(w_ab)
+            self.w_o_rings.append(w_o)
+            added.extend(
+                [
+                    (a, "gate"),
+                    (w_qkv.weight, "muon"),
+                    (w_gate.weight, "muon"),
+                    (w_ab.weight, "muon"),
+                    (w_o.weight, "muon"),
+                ]
+            )
+            if self.n_rotors > 0:
+                w_rot = nn.Linear(
+                    self.d_ring, self.n_heads_total * self.n_rotors * 6, bias=False
+                ).to(device=dev, dtype=dt)
+                nn.init.normal_(w_rot.weight, std=0.02)
+                self.w_rot_rings.append(w_rot)
+                added.append((w_rot.weight, "muon"))
+        self.n_rings += delta_c
+        register_new_params_in_optimizer(optimizer, added)
+
+    def _ring_linear(self, x_sc: torch.Tensor, rings: nn.ModuleList) -> torch.Tensor:
+        if self.n_rings == 1:
+            return F.linear(x_sc, rings[0].weight)
+        return F.linear(x_sc, torch.cat([r.weight for r in rings], dim=1))
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        v0_list: list[torch.Tensor] | None = None,
+        block_mask: Any = None,
+        *,
+        k0_list: list[torch.Tensor] | None = None,
+        prev_qk: tuple[torch.Tensor, torch.Tensor] | None = None,
+        return_aux: bool = False,
+    ) -> Any:
+        del v0_list, block_mask, k0_list
+        b_sz, t_len, _ = x.shape
+        if self.n_rings == 1:
+            x_sc = x * self.alpha_in[0].to(x.dtype)
+        else:
+            alphas = torch.cat(list(self.alpha_in), dim=0).to(x.dtype)
+            x_sc = (
+                x.view(b_sz, t_len, self.n_rings, self.d_ring)
+                * alphas.view(1, 1, self.n_rings, 1)
+            ).reshape(b_sz, t_len, -1)
+
+        qkv_raw = self._ring_linear(x_sc, self.w_qkv_rings)
+        # Causal depthwise K=4 conv + SiLU over packed Q/K/V
+        qkv_t = F.pad(qkv_raw.transpose(1, 2), (self.canon_kernel - 1, 0))
+        qkv_c = F.silu(
+            F.conv1d(qkv_t, self.qkv_conv.weight.to(qkv_raw.dtype), groups=qkv_raw.shape[-1])
+        ).transpose(1, 2)
+
+        r_rank = self.delta_rank
+        q_raw, k_raw, v_raw = qkv_c.split(
+            (self.d_inner, self.d_inner * r_rank, self.d_inner * r_rank), dim=-1
+        )
+        q = q_raw.view(b_sz, t_len, self.n_heads_total, self.d_head).transpose(1, 2)  # [B, H, T, D]
+        k = k_raw.view(b_sz, t_len, self.n_heads_total, r_rank, self.d_head).permute(0, 2, 1, 3, 4)
+        v = v_raw.view(b_sz, t_len, self.n_heads_total, r_rank, self.d_head).permute(0, 2, 1, 3, 4)
+
+        if self.use_cross_loop_attn and prev_qk is not None:
+            pq, pk = prev_qk
+            q = q + self.alpha_loop_q.to(q.dtype) * pq.to(q.dtype)
+            k = k + self.alpha_loop_k.to(k.dtype) * pk.to(k.dtype)
+        cur_qk = (q, k)
+
+        # L2-normalize Q & K so Householder (I - beta k k^T) has exact eigenvalues in (-1, 1)
+        q_n = F.normalize(q.float(), p=2, dim=-1, eps=1e-6).to(x.dtype)
+        k_n = F.normalize(k.float(), p=2, dim=-1, eps=1e-6).to(x.dtype)
+
+        # Log-decay g <= 0 and Householder learning rate beta in (0, 2)
+        ab_raw = self._ring_linear(x_sc, self.w_ab_rings).float()
+        a_raw, beta_raw = ab_raw.split((self.n_heads_total, self.n_heads_total * r_rank), dim=-1)
+        g = (
+            -F.softplus(a_raw + self.dt_bias.float()) * torch.exp(self.A_log.float().clamp(-4.0, 4.0))
+        ).transpose(1, 2)  # [B, H, T]
+        beta = (2.0 * torch.sigmoid(beta_raw + self.beta_bias.float())).view(
+            b_sz, t_len, self.n_heads_total, r_rank
+        ).permute(0, 2, 1, 3)  # [B, H, T, R]
+
+        c_rot: torch.Tensor | None = None
+        d_rot: torch.Tensor | None = None
+        if self.n_rotors > 0:
+            rot_raw = self._ring_linear(x_sc, self.w_rot_rings).float().view(
+                b_sz, t_len, self.n_heads_total, self.n_rotors, 2, 3
+            ).permute(0, 2, 1, 3, 4, 5)
+            c_rot = _su2_exp(rot_raw[..., 0, :] * self.alpha_rot_c.float())
+            d_rot = _su2_exp(rot_raw[..., 1, :] * self.alpha_rot_d.float())
+
+        if r_rank == 1:
+            y_h = spin_delta_rule(
+                q_n,
+                k_n.squeeze(3),
+                v.squeeze(3),
+                g,
+                beta.squeeze(3),
+                d_rot=d_rot,
+                c_rot=c_rot,
+            )
+        else:
+            # Exact Rank-2 Spin(4)-DeltaProduct: interleave 2 Householder writes per token into 2*T!
+            q_2 = q_n.unsqueeze(3).expand(-1, -1, -1, r_rank, -1).reshape(
+                b_sz, self.n_heads_total, t_len * r_rank, self.d_head
+            )
+            k_2 = k_n.reshape(b_sz, self.n_heads_total, t_len * r_rank, self.d_head)
+            v_2 = v.reshape(b_sz, self.n_heads_total, t_len * r_rank, self.d_head)
+            g_2 = torch.stack((g, torch.zeros_like(g)), dim=3).reshape(
+                b_sz, self.n_heads_total, t_len * r_rank
+            )
+            b_2 = beta.reshape(b_sz, self.n_heads_total, t_len * r_rank)
+            c_2: torch.Tensor | None = None
+            d_2: torch.Tensor | None = None
+            if c_rot is not None and d_rot is not None:
+                id_q = torch.zeros_like(c_rot)
+                id_q[..., 0] = 1.0
+                c_2 = torch.stack((c_rot, id_q), dim=3).reshape(
+                    b_sz, self.n_heads_total, t_len * r_rank, self.n_rotors, 4
+                )
+                d_2 = torch.stack((d_rot, id_q), dim=3).reshape(
+                    b_sz, self.n_heads_total, t_len * r_rank, self.n_rotors, 4
+                )
+            y_2 = spin_delta_rule(q_2, k_2, v_2, g_2, b_2, d_rot=d_2, c_rot=c_2)
+            # Read out state after BOTH Householder writes (sub-step 2t + 1)
+            y_h = y_2[:, :, r_rank - 1 :: r_rank, :]
+
+        # Per-head RMSNorm + SiLU output gate + ring-factored W_o projection
+        y_n = self.o_norm(y_h).transpose(1, 2).reshape(b_sz, t_len, self.d_inner)
+        gate = F.silu(self._ring_linear(x_sc, self.w_gate_rings))
+        y_g = (y_n * gate).to(x.dtype)
+        if self.n_rings == 1:
+            out = F.linear(y_g, self.w_o_rings[0].weight)
+        else:
+            out = F.linear(y_g, torch.cat([r.weight for r in self.w_o_rings], dim=0))
+        if return_aux:
+            return out, [], [], cur_qk
+        return out, []
 
 
 class SharedQuatHub(nn.Module):
@@ -1851,29 +2377,54 @@ def _scale_by_ring_alphas(x: torch.Tensor, alphas: nn.ParameterList, d_ring: int
 
 
 class SeedV0Layer(nn.Module):
-    """Single Seed-v0 decoder layer: BlockAttnRes + RingRMSNorm + Canon + RingGQA + MoE + mHC."""
+    """Single Seed-v0 decoder layer: BlockAttnRes + RingRMSNorm + Canon + Attention + MoE + mHC."""
 
-    def __init__(self, cfg: SeedV0Config, use_moe: bool = True, zero_init_gates: bool = False) -> None:
+    def __init__(
+        self,
+        cfg: SeedV0Config,
+        use_moe: bool = True,
+        zero_init_gates: bool = False,
+        attn_kind: str = "gqa",
+    ) -> None:
         super().__init__()
         self.use_moe = use_moe
+        self.attn_kind = str(attn_kind)
         self.n_rings = cfg.n_rings
         self.d_ring = cfg.d_ring
         self.attn_res_q = BlockAttnResQuery(cfg.n_rings, cfg.d_ring)
         self.ln1 = RingRMSNorm(cfg.n_rings, cfg.d_ring, use_pin4=cfg.use_pin4_norm)
-        self.attn = RingGQA(
-            cfg.n_rings,
-            cfg.d_ring,
-            cfg.n_heads,
-            cfg.n_kv_heads,
-            cfg.n_layers,
-            max_seq_len=cfg.max_seq_len,
-            n_head_groups=cfg.n_head_groups,
-            use_value_residual=cfg.use_value_residual,
-            zero_init_vres=zero_init_gates,
-            n_spin4_heads=cfg.n_spin4_heads,
-            spin4_pos_mode=cfg.spin4_pos_mode,
-            attn_gate_mode=cfg.attn_gate_mode,
-        )
+        if self.attn_kind == "spin_delta":
+            self.attn: RingGQA | RingSpinDeltaAttn = RingSpinDeltaAttn(
+                cfg.n_rings,
+                cfg.d_ring,
+                cfg.n_heads,
+                cfg.n_layers,
+                n_head_groups=cfg.n_head_groups,
+                canon_kernel=cfg.canon_kernel,
+                delta_rank=cfg.delta_rank,
+                n_rotors=cfg.spin_delta_rotors,
+                use_cross_loop_attn=cfg.use_cross_loop_attn,
+            )
+        else:
+            self.attn = RingGQA(
+                cfg.n_rings,
+                cfg.d_ring,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.n_layers,
+                max_seq_len=cfg.max_seq_len,
+                n_head_groups=cfg.n_head_groups,
+                use_value_residual=cfg.use_value_residual,
+                zero_init_vres=zero_init_gates,
+                n_spin4_heads=cfg.n_spin4_heads,
+                spin4_pos_mode=cfg.spin4_pos_mode,
+                attn_gate_mode=cfg.attn_gate_mode,
+                use_canon_b=cfg.use_canon_b,
+                canon_kernel=cfg.canon_kernel,
+                use_key_residual=cfg.use_key_residual,
+                use_diff_attn=cfg.use_diff_attn,
+                use_cross_loop_attn=cfg.use_cross_loop_attn,
+            )
         self.alpha_attn = nn.Parameter(torch.zeros(1) if zero_init_gates else torch.ones(1))
 
         self.moe_res_q = BlockAttnResQuery(cfg.n_rings, cfg.d_ring)
@@ -1911,6 +2462,11 @@ class SeedV0Layer(nn.Module):
         if cfg.use_mhc:
             self.attach_mhc_(dyn_dim=cfg.mhc_dyn_dim)
 
+    def _attn_weight_dtype(self) -> torch.dtype:
+        if isinstance(self.attn, RingGQA):
+            return self.attn.head_groups[0].wqkv_rings[0].weight.dtype
+        return self.attn.w_qkv_rings[0].weight.dtype
+
     def attach_canon_conv_(
         self,
         kernel_size: int = 4,
@@ -1921,7 +2477,7 @@ class SeedV0Layer(nn.Module):
         if self.canon_a is not None:
             return False
         dev = self.alpha_attn.device
-        dt = self.attn.head_groups[0].wqkv_rings[0].weight.dtype
+        dt = self._attn_weight_dtype()
         self.canon_a = RingCanonConv1d(self.n_rings, self.d_ring, kernel_size=kernel_size).to(
             device=dev, dtype=dt
         )
@@ -1964,7 +2520,7 @@ class SeedV0Layer(nn.Module):
         if self.mhc is not None:
             return False
         dev = self.alpha_attn.device
-        dt = self.attn.head_groups[0].wqkv_rings[0].weight.dtype
+        dt = self._attn_weight_dtype()
         mhc = RingMHCMixer(self.n_rings, self.d_ring, dyn_dim=dyn_dim).to(device=dev)
         for q_l in mhc.q_dyn_rings:
             q_l.to(dtype=dt)
@@ -2019,7 +2575,10 @@ class SeedV0Layer(nn.Module):
         block_mask: Any = None,
         x0: torch.Tensor | None = None,
         x0_scale: float = 1.0,
-    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        k0_list: list[torch.Tensor] | None = None,
+        prev_qk: tuple[torch.Tensor, torch.Tensor] | None = None,
+        return_aux: bool = False,
+    ) -> Any:
         if len(self.pre_add_rings) > 0:
             bias = (
                 torch.cat([r * a for r, a in zip(self.pre_add_rings, self.pre_add_alphas, strict=False)], dim=0)
@@ -2039,7 +2598,25 @@ class SeedV0Layer(nn.Module):
         x_ln1 = self.ln1(h_in)
         if self.canon_a is not None:
             x_ln1 = self.canon_a(x_ln1)
-        attn_y, v_raws = self.attn(x_ln1, v0_list=v0_list, block_mask=block_mask)
+        k_raws: list[torch.Tensor] = []
+        cur_qk: tuple[torch.Tensor, torch.Tensor] | None = None
+        if return_aux:
+            attn_y, v_raws, k_raws, cur_qk = self.attn(
+                x_ln1,
+                v0_list=v0_list,
+                block_mask=block_mask,
+                k0_list=k0_list,
+                prev_qk=prev_qk,
+                return_aux=True,
+            )
+        else:
+            attn_y, v_raws = self.attn(
+                x_ln1,
+                v0_list=v0_list,
+                block_mask=block_mask,
+                k0_list=k0_list,
+                prev_qk=prev_qk,
+            )
         a_mult = self.alpha_attn.to(partial.dtype)
         if attn_scale_ov is not None:
             a_mult = a_mult * attn_scale_ov.to(partial.dtype)
@@ -2060,6 +2637,8 @@ class SeedV0Layer(nn.Module):
 
         if self.mhc is not None:
             partial = self.mhc(partial)
+        if return_aux:
+            return partial, v_raws, k_raws, cur_qk
         return partial, v_raws
 
 
@@ -2307,16 +2886,30 @@ class SeedV0Model(nn.Module):
             nn.init.normal_(lm.weight, std=0.02)
             self.lm_head_rings.append(lm)
 
+        def _resolve_attn_kind(blk_idx: int, in_blk_idx: int, blk_len: int, global_li: int) -> str:
+            pat = str(cfg.attn_pattern)
+            if pat == "gqa":
+                return "gqa"
+            if pat == "all_spin_delta":
+                return "spin_delta"
+            if pat == "hybrid_3_1":
+                if cfg.n_core > 0:
+                    # Core(4): [SpinDelta, SpinDelta, SpinDelta, OSAI-Softmax]; Preamble/Coda: OSAI-Softmax
+                    return "spin_delta" if (blk_idx == 1 and in_blk_idx < blk_len - 1) else "gqa"
+                return "spin_delta" if ((global_li + 1) % 4 != 0) else "gqa"
+            raise ValueError(f"Unsupported attn_pattern={pat!r}; expected 'gqa', 'hybrid_3_1', or 'all_spin_delta'")
+
         self.block_layers = nn.ModuleList()
         self.loop_adapters = nn.ModuleList()
         if cfg.n_core > 0:
             self.cfg.n_layers = cfg.n_preamble + cfg.n_loops * cfg.n_core + cfg.n_coda
             li = 0
-            for cnt in (cfg.n_preamble, cfg.n_core, cfg.n_coda):
+            for bi, cnt in enumerate((cfg.n_preamble, cfg.n_core, cfg.n_coda)):
                 bl = nn.ModuleList()
-                for _ in range(cnt):
+                for local_i in range(cnt):
                     use_moe = (cfg.moe_every > 0) and ((li + 1) % cfg.moe_every == 0)
-                    bl.append(SeedV0Layer(self.cfg, use_moe=use_moe, zero_init_gates=False))
+                    ak = _resolve_attn_kind(bi, local_i, cnt, li)
+                    bl.append(SeedV0Layer(self.cfg, use_moe=use_moe, zero_init_gates=False, attn_kind=ak))
                     li += 1
                 self.block_layers.append(bl)
             for _ in range(max(cfg.max_loop_adapters, cfg.n_loops)):
@@ -2327,9 +2920,11 @@ class SeedV0Model(nn.Module):
             li = 0
             for b in range(n_blk):
                 bl = nn.ModuleList()
-                for _ in range(base_per + (1 if b < rem else 0)):
+                cnt = base_per + (1 if b < rem else 0)
+                for local_i in range(cnt):
                     use_moe = (cfg.moe_every > 0) and ((li + 1) % cfg.moe_every == 0)
-                    bl.append(SeedV0Layer(cfg, use_moe=use_moe, zero_init_gates=False))
+                    ak = _resolve_attn_kind(b, local_i, cnt, li)
+                    bl.append(SeedV0Layer(cfg, use_moe=use_moe, zero_init_gates=False, attn_kind=ak))
                     li += 1
                 self.block_layers.append(bl)
 
@@ -2520,15 +3115,16 @@ class SeedV0Model(nn.Module):
         init_alpha: float = 0.0,
         optimizer: torch.optim.Optimizer | None = None,
     ) -> int:
-        """Attach zero-shock hybrid non-abelian `Spin(4)` rotor heads across all decoder layers."""
+        """Attach zero-shock hybrid non-abelian `Spin(4)` rotor heads across all GQA decoder layers."""
         n_attached = 0
         for ly in self.all_layers():
-            n_attached += ly.attn.attach_spin4_(
-                n_spin4_heads,
-                pos_mode=pos_mode,
-                init_alpha=init_alpha,
-                optimizer=optimizer,
-            )
+            if isinstance(ly.attn, RingGQA):
+                n_attached += ly.attn.attach_spin4_(
+                    n_spin4_heads,
+                    pos_mode=pos_mode,
+                    init_alpha=init_alpha,
+                    optimizer=optimizer,
+                )
         self.cfg.n_spin4_heads = int(n_spin4_heads)
         self.cfg.spin4_pos_mode = str(pos_mode)
         return n_attached
@@ -2539,13 +3135,93 @@ class SeedV0Model(nn.Module):
         *,
         optimizer: torch.optim.Optimizer | None = None,
     ) -> int:
-        """Attach zero-shock Qwen3 attention output gates (`2 * sigmoid(W_g x + b_g)`) across all layers."""
+        """Attach zero-shock Qwen3 attention output gates (`2 * sigmoid(W_g x + b_g)`) across GQA layers."""
         n_attached = 0
         for ly in self.all_layers():
-            n_attached += ly.attn.attach_attn_gate_(mode=mode, optimizer=optimizer)
+            if isinstance(ly.attn, RingGQA):
+                n_attached += ly.attn.attach_attn_gate_(mode=mode, optimizer=optimizer)
         if mode != "none":
             self.cfg.attn_gate_mode = str(mode)
         return n_attached
+
+    def attach_canon_b_(
+        self,
+        kernel_size: int = 4,
+        *,
+        optimizer: torch.optim.Optimizer | None = None,
+    ) -> int:
+        """Attach zero-shock Canon-B Q/K/V phrase convs across all GQA layers (`0.0` Step-0 drift)."""
+        n_attached = 0
+        for ly in self.all_layers():
+            if isinstance(ly.attn, RingGQA):
+                n_attached += ly.attn.attach_canon_b_(kernel_size=kernel_size, optimizer=optimizer)
+        self.cfg.use_canon_b = True
+        return n_attached
+
+    def attach_key_residual_(self, optimizer: torch.optim.Optimizer | None = None) -> int:
+        """Attach zero-shock Layer-0 Key Residual (`k_0`) across all GQA layers (`0.0` Step-0 drift)."""
+        n_attached = 0
+        for ly in self.all_layers():
+            if isinstance(ly.attn, RingGQA):
+                n_attached += ly.attn.attach_key_residual_(optimizer=optimizer)
+        self.cfg.use_key_residual = True
+        return n_attached
+
+    def attach_diff_attn_(self, optimizer: torch.optim.Optimizer | None = None) -> int:
+        """Attach zero-shock paired Differential Attention across all GQA layers (`0.0` Step-0 drift)."""
+        n_attached = 0
+        for ly in self.all_layers():
+            if isinstance(ly.attn, RingGQA):
+                n_attached += ly.attn.attach_diff_attn_(optimizer=optimizer)
+        self.cfg.use_diff_attn = True
+        return n_attached
+
+    def attach_cross_loop_attn_(self, optimizer: torch.optim.Optimizer | None = None) -> int:
+        """Attach zero-shock Cross-Loop Q/K refinement across all attention layers (`0.0` Step-0 drift)."""
+        n_attached = 0
+        for ly in self.all_layers():
+            n_attached += ly.attn.attach_cross_loop_attn_(optimizer=optimizer)
+        self.cfg.use_cross_loop_attn = True
+        return n_attached
+
+    @torch.no_grad()
+    def activate_all_rings_(self) -> None:
+        """Set all progressive-growth ring/group/vocab alphas to 1.0 for clean from-scratch training."""
+        for a in self.head_alphas:
+            a.fill_(1.0)
+        for a in self.emb_v_alphas:
+            a.fill_(1.0)
+        for a in self.head_v_alphas:
+            a.fill_(1.0)
+        for ad in self.loop_adapters:
+            for a in ad.step_emb_alphas:
+                a.fill_(1.0)
+        for ly in self.all_layers():
+            if isinstance(ly.attn, RingGQA):
+                for ga in ly.attn.group_alphas:
+                    ga.fill_(1.0)
+                for grp in ly.attn.head_groups:
+                    assert isinstance(grp, _RingGQAGroup)
+                    for a in grp.alpha_in:
+                        a.fill_(1.0)
+                    if grp.n_spin4_heads > 0:
+                        grp.alpha_rot.fill_(0.25)
+            else:
+                for a in ly.attn.alpha_in:
+                    a.fill_(1.0)
+            hub = ly.moe.shared_hub if isinstance(ly.moe, SparseQuatMoE) else ly.moe
+            assert isinstance(hub, SharedQuatHub)
+            for a in hub.in_alphas:
+                a.fill_(1.0)
+            for ca in hub.chunk_alphas:
+                ca.fill_(1.0)
+            if isinstance(ly.moe, SparseQuatMoE):
+                for a in ly.moe.router_in_alphas:
+                    a.fill_(1.0)
+                for exp in ly.moe.experts:
+                    assert isinstance(exp, ExpertLeaf)
+                    for a in exp.in_alphas:
+                        a.fill_(1.0)
 
     def attach_canon_conv_(
         self,
@@ -2667,19 +3343,20 @@ class SeedV0Model(nn.Module):
         n_attn_unlocked = 0
         n_hub_unlocked = 0
         for ly in self.all_layers():
-            grp0 = ly.attn.head_groups[0]
-            assert isinstance(grp0, _RingGQAGroup)
-            a_attn = abs(float(ly.alpha_attn.item()))
-            g0 = abs(float(ly.attn.group_alphas[0].item()))
-            a_in0 = abs(float(grp0.alpha_in[0].item()))
-            if (a_attn < dead_thresh and (g0 < dead_thresh or a_in0 < dead_thresh)) or (
-                g0 < dead_thresh and a_in0 < dead_thresh
-            ):
-                ly.alpha_attn.zero_()
-                ly.attn.group_alphas[0].fill_(1.0)
-                if a_in0 < dead_thresh:
-                    grp0.alpha_in[0].fill_(float(attn_in_init))
-                n_attn_unlocked += 1
+            if isinstance(ly.attn, RingGQA):
+                grp0 = ly.attn.head_groups[0]
+                assert isinstance(grp0, _RingGQAGroup)
+                a_attn = abs(float(ly.alpha_attn.item()))
+                g0 = abs(float(ly.attn.group_alphas[0].item()))
+                a_in0 = abs(float(grp0.alpha_in[0].item()))
+                if (a_attn < dead_thresh and (g0 < dead_thresh or a_in0 < dead_thresh)) or (
+                    g0 < dead_thresh and a_in0 < dead_thresh
+                ):
+                    ly.alpha_attn.zero_()
+                    ly.attn.group_alphas[0].fill_(1.0)
+                    if a_in0 < dead_thresh:
+                        grp0.alpha_in[0].fill_(float(attn_in_init))
+                    n_attn_unlocked += 1
 
             hub = ly.moe.shared_hub if isinstance(ly.moe, SparseQuatMoE) else ly.moe
             assert isinstance(hub, SharedQuatHub)
@@ -2791,7 +3468,8 @@ class SeedV0Model(nn.Module):
         if self.cfg.n_head_groups + delta_groups > self.budget.max_head_groups:
             return False
         for ly in self.all_layers():
-            ly.attn.grow_heads_(delta_groups, optimizer=optimizer)
+            if isinstance(ly.attn, RingGQA):
+                ly.attn.grow_heads_(delta_groups, optimizer=optimizer)
         self.cfg.n_head_groups += delta_groups
         return True
 
@@ -2958,6 +3636,8 @@ class SeedV0Model(nn.Module):
         partial = x
         h_mid: torch.Tensor | None = None
         v0_list: list[torch.Tensor] | None = None
+        k0_list: list[torch.Tensor] | None = None
+        need_attn_aux = bool(self.cfg.use_key_residual or self.cfg.use_cross_loop_attn)
         early_partial: torch.Tensor | None = None
         early_hist: list[torch.Tensor] | None = None
         early_h_mid: torch.Tensor | None = None
@@ -2971,10 +3651,23 @@ class SeedV0Model(nn.Module):
             n_pre = len(self.block_layers[0])
             n_core = len(self.block_layers[1])
             for pi, ly in enumerate(self.block_layers[0]):
-                partial, v_raws = ly(
-                    partial, block_hist, v0_list=v0_list, block_mask=block_mask, x0=x0
-                )
-                if self.cfg.use_value_residual and v0_list is None:
+                if need_attn_aux:
+                    partial, v_raws, k_raws, _ = ly(
+                        partial,
+                        block_hist,
+                        v0_list=v0_list,
+                        block_mask=block_mask,
+                        x0=x0,
+                        k0_list=k0_list,
+                        return_aux=True,
+                    )
+                    if self.cfg.use_key_residual and k0_list is None and len(k_raws) > 0:
+                        k0_list = k_raws
+                else:
+                    partial, v_raws = ly(
+                        partial, block_hist, v0_list=v0_list, block_mask=block_mask, x0=x0
+                    )
+                if self.cfg.use_value_residual and v0_list is None and len(v_raws) > 0:
                     v0_list = v_raws
                 if ple_all is not None and self.ple_bank is not None:
                     partial = self.ple_bank.apply_layer(
@@ -2986,6 +3679,7 @@ class SeedV0Model(nn.Module):
                 self.loop_prelude.prepare_prelude(partial) if self.loop_prelude is not None else None
             )
             ouro_loop_snaps: list[tuple[int, torch.Tensor, list[torch.Tensor], torch.Tensor | None]] = []
+            loop_qk_cache: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * n_core
 
             limit = self.active_loop_limit()
             last_idx = max(0, limit - 1)
@@ -3009,20 +3703,42 @@ class SeedV0Model(nn.Module):
                 for i, ly in enumerate(self.block_layers[1]):
                     a_sc = ad.attn_scales[i] * scale if scale != 1.0 else ad.attn_scales[i]
                     m_sc = ad.moe_scales[i] * scale if scale != 1.0 else ad.moe_scales[i]
-                    partial, v_raws = ly(
-                        partial,
-                        block_hist,
-                        v0_list=v0_list,
-                        attn_res_q_ov=ad.attn_res_qs[i],
-                        moe_res_q_ov=ad.moe_res_qs[i],
-                        attn_scale_ov=a_sc,
-                        moe_scale_ov=m_sc,
-                        accum_moe_counts=(r > 0),
-                        block_mask=block_mask,
-                        x0=x0,
-                        x0_scale=scale,
-                    )
-                    if self.cfg.use_value_residual and v0_list is None:
+                    if need_attn_aux:
+                        partial, v_raws, k_raws, cur_qk = ly(
+                            partial,
+                            block_hist,
+                            v0_list=v0_list,
+                            attn_res_q_ov=ad.attn_res_qs[i],
+                            moe_res_q_ov=ad.moe_res_qs[i],
+                            attn_scale_ov=a_sc,
+                            moe_scale_ov=m_sc,
+                            accum_moe_counts=(r > 0),
+                            block_mask=block_mask,
+                            x0=x0,
+                            x0_scale=scale,
+                            k0_list=k0_list,
+                            prev_qk=loop_qk_cache[i] if self.cfg.use_cross_loop_attn else None,
+                            return_aux=True,
+                        )
+                        if self.cfg.use_key_residual and k0_list is None and len(k_raws) > 0:
+                            k0_list = k_raws
+                        if self.cfg.use_cross_loop_attn:
+                            loop_qk_cache[i] = cur_qk
+                    else:
+                        partial, v_raws = ly(
+                            partial,
+                            block_hist,
+                            v0_list=v0_list,
+                            attn_res_q_ov=ad.attn_res_qs[i],
+                            moe_res_q_ov=ad.moe_res_qs[i],
+                            attn_scale_ov=a_sc,
+                            moe_scale_ov=m_sc,
+                            accum_moe_counts=(r > 0),
+                            block_mask=block_mask,
+                            x0=x0,
+                            x0_scale=scale,
+                        )
+                    if self.cfg.use_value_residual and v0_list is None and len(v_raws) > 0:
                         v0_list = v_raws
                     if ple_all is not None and self.ple_bank is not None:
                         partial = self.ple_bank.apply_layer(
@@ -3058,7 +3774,14 @@ class SeedV0Model(nn.Module):
 
             final_pre_coda_partial = partial
             for ci, ly in enumerate(self.block_layers[2]):
-                partial, _ = ly(partial, block_hist, v0_list=v0_list, block_mask=block_mask, x0=x0)
+                partial, _ = ly(
+                    partial,
+                    block_hist,
+                    v0_list=v0_list,
+                    block_mask=block_mask,
+                    x0=x0,
+                    k0_list=k0_list,
+                )
                 if ple_all is not None and self.ple_bank is not None:
                     partial = self.ple_bank.apply_layer(
                         n_pre + n_core + ci,
@@ -3074,10 +3797,23 @@ class SeedV0Model(nn.Module):
             phys_idx = 0
             for bi, blk in enumerate(self.block_layers):
                 for ly in blk:
-                    partial, v_raws = ly(
-                        partial, block_hist, v0_list=v0_list, block_mask=block_mask, x0=x0
-                    )
-                    if self.cfg.use_value_residual and v0_list is None:
+                    if need_attn_aux:
+                        partial, v_raws, k_raws, _ = ly(
+                            partial,
+                            block_hist,
+                            v0_list=v0_list,
+                            block_mask=block_mask,
+                            x0=x0,
+                            k0_list=k0_list,
+                            return_aux=True,
+                        )
+                        if self.cfg.use_key_residual and k0_list is None and len(k_raws) > 0:
+                            k0_list = k_raws
+                    else:
+                        partial, v_raws = ly(
+                            partial, block_hist, v0_list=v0_list, block_mask=block_mask, x0=x0
+                        )
+                    if self.cfg.use_value_residual and v0_list is None and len(v_raws) > 0:
                         v0_list = v_raws
                     if ple_all is not None and self.ple_bank is not None:
                         partial = self.ple_bank.apply_layer(
@@ -3119,6 +3855,7 @@ class SeedV0Model(nn.Module):
                         accum_moe_counts=True,
                         block_mask=block_mask,
                         x0=x0,
+                        k0_list=k0_list,
                     )
                     if ple_all is not None and self.ple_bank is not None:
                         ep = self.ple_bank.apply_layer(
@@ -3156,6 +3893,7 @@ class SeedV0Model(nn.Module):
             n_core = len(self.block_layers[1])
             ep = early_partial
             e_v0 = [v[:early_b] for v in v0_list] if v0_list is not None else None
+            e_k0 = [k[:early_b] for k in k0_list] if k0_list is not None else None
             e_x0 = x0[:early_b]
             e_ple = ple_all[:early_b] if ple_all is not None else None
             e_vmask = visual_mask[:early_b] if visual_mask is not None else None
@@ -3168,6 +3906,7 @@ class SeedV0Model(nn.Module):
                     accum_moe_counts=True,
                     block_mask=e_bmask,
                     x0=e_x0,
+                    k0_list=e_k0,
                 )
                 if e_ple is not None and self.ple_bank is not None:
                     ep = self.ple_bank.apply_layer(
@@ -3326,7 +4065,7 @@ class SeedV0Model(nn.Module):
         for bi, b_meta in enumerate(topo.get("blocks", [])):
             for li, l_meta in enumerate(b_meta):
                 ly = model.block_layers[bi][li]
-                if l_meta.get("n_head_groups", 1) > ly.attn.n_head_groups:
+                if isinstance(ly.attn, RingGQA) and l_meta.get("n_head_groups", 1) > ly.attn.n_head_groups:
                     ly.attn.grow_heads_(l_meta["n_head_groups"] - ly.attn.n_head_groups)
                 if isinstance(ly.moe, SparseQuatMoE):
                     if l_meta.get("k_hub", 1) > ly.moe.shared_hub.k_hub:

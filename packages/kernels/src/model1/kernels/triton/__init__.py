@@ -65,6 +65,14 @@ from model1.kernels.triton.spin4 import (
     spin4_rotate_heads_torch_ref,
     spin4_rotate_heads_triton,
 )
+from model1.kernels.triton.spin_delta import (
+    chunk_gated_delta_rule_torch_ref,
+    chunk_gated_delta_rule_triton,
+    quat_prefix_scan_torch_ref,
+    quat_prefix_scan_triton,
+    spin_delta_rule_torch_ref,
+    spin_delta_rule_triton,
+)
 
 __all__ = [
     "HAS_TORCH",
@@ -75,6 +83,8 @@ __all__ = [
     "canon_dwconv1d_silu_add_triton",
     "causal_dwconv1d_silu_add_torch_ref",
     "causal_dwconv1d_silu_add_triton",
+    "chunk_gated_delta_rule_torch_ref",
+    "chunk_gated_delta_rule_triton",
     "cut_linear_ce_torch_ref",
     "cut_linear_ce_triton",
     "engram_dot_gate_torch_ref",
@@ -93,6 +103,8 @@ __all__ = [
     "polar_express_schedule",
     "polar_express_torch_ref",
     "polar_express_triton",
+    "quat_prefix_scan_torch_ref",
+    "quat_prefix_scan_triton",
     "quat_swiglu_packed_torch_ref",
     "quat_swiglu_packed_triton",
     "ring_rmsnorm_torch_ref",
@@ -105,6 +117,8 @@ __all__ = [
     "sigreg_char_fn_triton",
     "spin4_rotate_heads_torch_ref",
     "spin4_rotate_heads_triton",
+    "spin_delta_rule_torch_ref",
+    "spin_delta_rule_triton",
     "swiglu_packed_torch_ref",
     "swiglu_packed_triton",
     "symm_poly_gram_triton",

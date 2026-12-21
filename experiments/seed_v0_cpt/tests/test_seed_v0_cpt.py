@@ -1860,5 +1860,150 @@ def test_tier3_huginn_prelude_ouro_exit_weighted_ce_and_sluice(tmp_path: Path) -
     assert kept == ["doc_7", "doc_3", "doc_5", "doc_9"]
 
 
+def test_osai_attention_spin_delta_and_softmax_upgrades(tmp_path: Path) -> None:
+    """Verify zero-shock OSAI-Softmax (Canon-B/k0/DiffAttn/Cross-Loop), Spin(4)-DeltaNet 3:1 Hybrid,
+    Rank-2 Spin-DeltaProduct, strict causality, width growth, and SafeTensors roundtrip."""
+    torch = pytest.importorskip("torch")
+    from experiments.seed_v0_cpt.model import RingGQA, RingSpinDeltaAttn, SeedV0Config, SeedV0Model
+    from experiments.seed_v0_cpt.optim import BatchedMuonAdamW
+
+    torch.manual_seed(2026)
+
+    # 1. Exact 0.000e+00 zero-shock attach of ALL 4 Track-A OSAI-Softmax upgrades on pretrained RingGQA
+    cfg_gqa = SeedV0Config(
+        vocab_size=128,
+        d_vocab=32,
+        n_vocab_rings=1,
+        n_rings=2,
+        d_ring=64,
+        n_heads=4,
+        n_kv_heads=2,
+        n_head_groups=2,
+        k_hub=1,
+        d_hub=32,
+        n_experts=4,
+        active_k=1,
+        d_exp=32,
+        n_preamble=1,
+        n_core=4,
+        n_coda=1,
+        n_loops=2,
+        n_spin4_heads=2,
+        attn_gate_mode="headwise",
+        use_canon_conv=True,
+    )
+    m_gqa = SeedV0Model(cfg_gqa)
+    m_gqa.activate_all_rings_()
+    x = torch.randint(0, 128, (2, 20))
+    y = torch.randint(0, 128, (2, 20))
+    m_gqa.eval()
+    with torch.no_grad():
+        lg_pre, _ = m_gqa(x, return_logits=True, n_loops=3)
+    assert m_gqa.attach_canon_b_(kernel_size=4) > 0
+    assert m_gqa.attach_key_residual_() > 0
+    assert m_gqa.attach_diff_attn_() > 0
+    assert m_gqa.attach_cross_loop_attn_() > 0
+    with torch.no_grad():
+        lg_post, _ = m_gqa(x, return_logits=True, n_loops=3)
+    assert lg_pre is not None and lg_post is not None
+    assert float((lg_pre - lg_post).abs().max().item()) == 0.0
+
+    # Verify Step-1 gradient wakeup on all 4 Track-A gates
+    m_gqa.train()
+    opt_g = BatchedMuonAdamW(m_gqa, use_normuon=True, cautious_wd=True)
+    opt_g.zero_grad(set_to_none=True)
+    _, loss_g = m_gqa(x, targets=y, return_logits=True, n_loops=3)
+    assert loss_g is not None and torch.isfinite(loss_g)
+    loss_g.backward()
+    core0_grp0 = m_gqa.block_layers[1][0].attn.head_groups[0]
+    assert core0_grp0.canon_b_alpha.grad is not None and float(core0_grp0.canon_b_alpha.grad.abs().max()) > 0.0
+    assert core0_grp0.alpha_k_res.grad is not None and float(core0_grp0.alpha_k_res.grad.abs().max()) > 0.0
+    assert core0_grp0.diff_lambda.grad is not None and float(core0_grp0.diff_lambda.grad.abs().max()) > 0.0
+    assert core0_grp0.alpha_loop_q.grad is not None and float(core0_grp0.alpha_loop_q.grad.abs().max()) > 0.0
+    opt_g.step()
+
+    # 2. Hybrid 3:1 Spin(4)-DeltaNet (Rank 1 & Rank 2) + All-Spin-Delta: topology, causality, growth & roundtrip
+    for pat, rank, n_rot in (("hybrid_3_1", 1, 2), ("hybrid_3_1", 2, 2), ("all_spin_delta", 1, 0)):
+        cfg_sd = SeedV0Config(
+            vocab_size=128,
+            d_vocab=32,
+            n_vocab_rings=1,
+            n_rings=2,
+            d_ring=64,
+            n_heads=4,
+            n_kv_heads=2,
+            n_head_groups=2,
+            k_hub=1,
+            d_hub=32,
+            n_experts=4,
+            active_k=1,
+            d_exp=32,
+            n_preamble=1,
+            n_core=4,
+            n_coda=1,
+            n_loops=2,
+            n_spin4_heads=2,
+            attn_gate_mode="headwise",
+            use_canon_conv=True,
+            use_mhc=True,
+            attn_pattern=pat,
+            delta_rank=rank,
+            spin_delta_rotors=n_rot,
+            use_canon_b=True,
+            use_key_residual=True,
+            use_diff_attn=True,
+            use_cross_loop_attn=True,
+        )
+        m_sd = SeedV0Model(cfg_sd)
+        m_sd.activate_all_rings_()
+        if pat == "hybrid_3_1":
+            assert isinstance(m_sd.block_layers[0][0].attn, RingGQA)
+            assert isinstance(m_sd.block_layers[1][0].attn, RingSpinDeltaAttn)
+            assert isinstance(m_sd.block_layers[1][1].attn, RingSpinDeltaAttn)
+            assert isinstance(m_sd.block_layers[1][2].attn, RingSpinDeltaAttn)
+            assert isinstance(m_sd.block_layers[1][3].attn, RingGQA)
+            assert isinstance(m_sd.block_layers[2][0].attn, RingGQA)
+        else:
+            assert all(isinstance(ly.attn, RingSpinDeltaAttn) for ly in m_sd.all_layers())
+
+        # Strict causality: perturbing tokens >= 10 cannot affect logits at positions < 10
+        m_sd.eval()
+        with torch.no_grad():
+            lg1, _ = m_sd(x, return_logits=True, n_loops=3)
+            x_fut = x.clone()
+            x_fut[:, 10:] = (x_fut[:, 10:] + 7) % 128
+            lg2, _ = m_sd(x_fut, return_logits=True, n_loops=3)
+        assert lg1 is not None and lg2 is not None
+        assert float((lg1[:, :10] - lg2[:, :10]).abs().max().item()) < 1e-5
+
+        # Full train step + optimizer routing + zero-shock width growth + SafeTensors roundtrip
+        m_sd.train()
+        opt_sd = BatchedMuonAdamW(m_sd, use_normuon=True, cautious_wd=True)
+        opt_sd.zero_grad(set_to_none=True)
+        _, loss_sd = m_sd(x, targets=y, return_logits=True, n_loops=2)
+        assert loss_sd is not None and torch.isfinite(loss_sd)
+        loss_sd.backward()
+        opt_sd.step()
+
+        m_sd.eval()
+        with torch.no_grad():
+            lg_before_grow, _ = m_sd(x, return_logits=True, n_loops=2)
+        assert m_sd.grow_width_(1, optimizer=opt_sd)
+        with torch.no_grad():
+            lg_after_grow, _ = m_sd(x, return_logits=True, n_loops=2)
+        assert lg_before_grow is not None and lg_after_grow is not None
+        assert float((lg_before_grow - lg_after_grow).abs().max().item()) < 1e-5
+
+        sd_dir = tmp_path / f"osai_attn_{pat}_r{rank}_rot{n_rot}"
+        m_sd.save_safetensors_dir(sd_dir, tag="osai_test", stage="test", tokens_seen=1, step=1)
+        m_rel, _ = SeedV0Model.load_safetensors_dir(sd_dir, load_engrams=False)
+        m_rel.eval()
+        with torch.no_grad():
+            lg_rel, _ = m_rel(x, return_logits=True, n_loops=2)
+        assert lg_rel is not None
+        assert float((lg_after_grow - lg_rel).abs().max().item()) < 1e-5
+
+
+
 
 
