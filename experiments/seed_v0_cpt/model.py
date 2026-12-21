@@ -2420,7 +2420,7 @@ class RingNCMAttn(nn.Module):
         )
         y_cross_gqa = fast_sdpa(q_c_gqa, k_cross, v_cross, is_causal=True)
         y_cross = (
-            y_cross_gqa.view(b_sz, self.n_heads_total, r_c, m_len, self.d_head)
+            y_cross_gqa.reshape(b_sz, self.n_heads_total, r_c, m_len, self.d_head)
             .permute(0, 1, 3, 2, 4)
             .reshape(b_sz, self.n_heads_total, t_pad, self.d_head)[:, :, :t_len, :]
         )
@@ -2453,7 +2453,7 @@ class RingNCMAttn(nn.Module):
         s_glob = (b_i - 1) * w_loc + k_j
         win_mask = ((diff_w >= 0) & (diff_w < w_loc) & (s_glob >= 0)).unsqueeze(0)
         y_blk = F.scaled_dot_product_attention(q_blk, k_win, v_win, attn_mask=win_mask)
-        y_loc = y_blk.view(b_sz, self.n_heads_total, t_wpad, self.d_head)[:, :, :t_len, :]
+        y_loc = y_blk.reshape(b_sz, self.n_heads_total, t_wpad, self.d_head)[:, :, :t_len, :]
 
         # 6c. Top-down NCM Next-Concept Plan direct gated injection
         plan_t = c_hat.repeat_interleave(r_c, dim=1)[:, :t_len, :]
