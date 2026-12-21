@@ -3216,12 +3216,8 @@ class SeedV0Model(nn.Module):
             for ca in hub.chunk_alphas:
                 ca.fill_(1.0)
             if isinstance(ly.moe, SparseQuatMoE):
-                for a in ly.moe.router_in_alphas:
-                    a.fill_(1.0)
-                for exp in ly.moe.experts:
-                    assert isinstance(exp, ExpertLeaf)
-                    for a in exp.in_alphas:
-                        a.fill_(1.0)
+                for rb in ly.moe.router_beta:
+                    rb.fill_(4.0)
 
     def attach_canon_conv_(
         self,
