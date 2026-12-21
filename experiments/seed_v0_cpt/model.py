@@ -124,6 +124,9 @@ class SeedV0Config:
     use_key_residual: bool = False
     use_diff_attn: bool = False
     use_cross_loop_attn: bool = False
+    use_gaussian_lens: bool = False
+    ncm_chunk_size: int = 4
+    ncm_local_window: int = 32
     engram_sites: tuple[int, ...] = (0, 1)
     mtp_depth: int = 0
     mtp_weight: float = 0.3
@@ -562,6 +565,69 @@ class RingMHCMixer(nn.Module):
         return torch.matmul(h_mat.to(h.dtype), h_r).reshape(b_size, t_len, -1)
 
 
+def _gaussian_lens_sdpa(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    lens_raw: torch.Tensor,
+    alpha_rbf: torch.Tensor,
+    alpha_time: torch.Tensor,
+    max_seq_len: int,
+    block_mask: Any = None,
+) -> torch.Tensor:
+    """Exact Joint Content-RBF + Dynamic Time-Window Gaussian Attention via 3-coord FlashAttention.
+
+    Computes exact logits (up to query-only constants that cancel in softmax):
+        score(t, s) = (gamma_t / sqrt(D)) * (q_t . k_s - 0.5 * lam_rbf * ||k_s||^2)
+                      - 0.5 * tau_t * (u_t - mu_t - u_s)^2
+    using centered coordinates `u in [-0.5, +0.5]` (4x better BF16 mantissa precision) and
+    augmenting `(q, k, v)` from `D` -> `D + 8` (multiple of 8 for Blackwell FlashAttention).
+    Note: keeps raw key-norm variation `||k_s||^2` intact so Content-RBF genuinely suppresses
+    high-norm attention-sink outlier keys instead of cancelling out under unit normalization.
+    """
+    b_sz, h_q, t_len, d_head = q.shape
+    h_kv = k.shape[1]
+    d_aug = d_head + 8
+    dt = q.dtype
+
+    # lens_raw: [B, T, H_q * 3] -> [B, H_q, T, 3]
+    lr = lens_raw.float().view(b_sz, t_len, h_q, 3).permute(0, 2, 1, 3)
+    z_sig, z_mu, z_tau = lr.unbind(dim=-1)
+    gamma_c = (2.0 * torch.sigmoid(z_sig)).unsqueeze(-1)  # [B, H_q, T, 1], init ~1.0
+    mu_t = torch.sigmoid(z_mu).unsqueeze(-1)  # [B, H_q, T, 1], dynamic lookback offset in (0, 1)
+    t_scale = torch.tanh(alpha_time.float()).clamp_min(0.0).view(1, h_q, 1, 1)
+    tau_t = (48.0 * torch.sigmoid(z_tau)).unsqueeze(-1) * t_scale  # [B, H_q, T, 1]
+    lam_rbf = torch.sigmoid(alpha_rbf.float()).view(1, h_q, 1, 1)
+
+    denom = max(1.0, float(max(t_len, int(max_seq_len)) - 1))
+    u = (torch.arange(t_len, device=q.device, dtype=torch.float32) / denom - 0.5).view(
+        1, 1, t_len, 1
+    )
+    c_t = u - mu_t
+
+    s_c = math.sqrt(float(d_aug) / float(d_head))
+    s_t = math.sqrt(float(d_aug))
+
+    q_c = (q.float() * (s_c * gamma_c)).to(dt)
+    q_e0 = (-0.5 * s_c * lam_rbf * gamma_c).to(dt)
+    q_e1 = (s_t * tau_t * c_t).to(dt)
+    q_e2 = (-0.5 * s_t * tau_t).to(dt)
+    q_pad = q.new_zeros((b_sz, h_q, t_len, 5))
+    q_aug = torch.cat((q_c, q_e0, q_e1, q_e2, q_pad), dim=-1)
+
+    k_norm2 = (
+        (k.float() * k.float()).sum(dim=-1, keepdim=True).clamp_max(float(d_head) * 4.0).to(dt)
+    )  # [B, H_kv, T, 1]
+    u_kv = u.expand(b_sz, h_kv, t_len, 1).to(dt)
+    u2_kv = (u * u).expand(b_sz, h_kv, t_len, 1).to(dt)
+    k_pad = k.new_zeros((b_sz, h_kv, t_len, 5))
+    k_aug = torch.cat((k, k_norm2, u_kv, u2_kv, k_pad), dim=-1)
+
+    v_aug = F.pad(v, (0, 8))
+    y_aug = fast_sdpa(q_aug, k_aug, v_aug, is_causal=True, block_mask=block_mask)
+    return y_aug[..., :d_head]
+
+
 class _RingGQAGroup(nn.Module):
     """Single ring-growable GQA head group with optional `Spin(4)` rotors & Qwen3 output gate."""
 
@@ -584,6 +650,7 @@ class _RingGQAGroup(nn.Module):
         use_key_residual: bool = False,
         use_diff_attn: bool = False,
         use_cross_loop_attn: bool = False,
+        use_gaussian_lens: bool = False,
     ) -> None:
         super().__init__()
         self.n_rings = n_rings
@@ -606,6 +673,7 @@ class _RingGQAGroup(nn.Module):
         self.use_key_residual = False
         self.use_diff_attn = False
         self.use_cross_loop_attn = False
+        self.use_gaussian_lens = False
 
         res_std = 0.02 / math.sqrt(2.0 * max(1, n_layers))
         self.wqkv_rings = nn.ModuleList()
@@ -651,6 +719,35 @@ class _RingGQAGroup(nn.Module):
             self.attach_diff_attn_()
         if use_cross_loop_attn:
             self.attach_cross_loop_attn_()
+        if use_gaussian_lens:
+            self.attach_gaussian_lens_()
+
+    def attach_gaussian_lens_(
+        self,
+        *,
+        optimizer: torch.optim.Optimizer | None = None,
+    ) -> bool:
+        """Attach Joint Content-RBF + Moving Time-Window Gaussian-Lens FlashAttention."""
+        if self.use_gaussian_lens:
+            return False
+        dev = self.wqkv_rings[0].weight.device
+        dt = self.wqkv_rings[0].weight.dtype
+        self.w_lens_rings = nn.ModuleList()
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(self.n_rings):
+            wl = nn.Linear(self.d_ring, self.n_heads * 3, bias=False).to(device=dev, dtype=dt)
+            nn.init.normal_(wl.weight, std=0.02)
+            self.w_lens_rings.append(wl)
+            added.append((wl.weight, "muon"))
+        # Init alpha_rbf = 0.0 -> sigmoid(0)=0.5 RBF blend; alpha_time = 0.25 -> active time lens
+        self.alpha_lens_rbf = nn.Parameter(torch.zeros((self.n_heads,), device=dev, dtype=torch.float32))
+        self.alpha_lens_time = nn.Parameter(
+            torch.full((self.n_heads,), 0.25, device=dev, dtype=torch.float32)
+        )
+        added.extend([(self.alpha_lens_rbf, "gate"), (self.alpha_lens_time, "gate")])
+        self.use_gaussian_lens = True
+        register_new_params_in_optimizer(optimizer, added)
+        return True
 
     def attach_canon_b_(
         self,
@@ -982,6 +1079,11 @@ class _RingGQAGroup(nn.Module):
                 nn.init.zeros_(wg.weight)
                 self.w_gate_rings.append(wg)
                 added.append((wg.weight, "muon"))
+            if self.use_gaussian_lens:
+                wl = nn.Linear(self.d_ring, self.n_heads * 3, bias=False).to(device=dev, dtype=dt)
+                nn.init.normal_(wl.weight, std=0.02)
+                self.w_lens_rings.append(wl)
+                added.append((wl.weight, "muon"))
         self.n_rings += delta_c
         register_new_params_in_optimizer(optimizer, added)
 
@@ -1046,7 +1148,24 @@ class _RingGQAGroup(nn.Module):
         if self.n_spin4_heads == 0:
             cos, sin = self._get_rope_cos_sin(t_len, x.device)
             q, k = rope_qk_interleaved(q_v, k_v, cos, sin)
-            y_h = fast_sdpa(q, k, v, is_causal=True, block_mask=block_mask)
+            if self.use_gaussian_lens:
+                w_l = (
+                    self.w_lens_rings[0].weight
+                    if self.n_rings == 1
+                    else torch.cat([r.weight for r in self.w_lens_rings], dim=1)
+                )
+                y_h = _gaussian_lens_sdpa(
+                    q,
+                    k,
+                    v,
+                    F.linear(x_sc, w_l),
+                    self.alpha_lens_rbf,
+                    self.alpha_lens_time,
+                    self.max_seq_len,
+                    block_mask=block_mask,
+                )
+            else:
+                y_h = fast_sdpa(q, k, v, is_causal=True, block_mask=block_mask)
         else:
             if self.spin4_pos_mode == "hybrid_rope":
                 cos, sin = self._get_rope_cos_sin(t_len, x.device)
@@ -1063,7 +1182,24 @@ class _RingGQAGroup(nn.Module):
                     q, k = q_v, k_v
             q_dyn_l, q_dyn_r = self._compute_spin4_rotors(x_sc)
             q, k, v = self._apply_spin4_qkv(q, k, v, q_dyn_l, q_dyn_r)
-            y_h = fast_sdpa(q, k, v, is_causal=True, block_mask=block_mask)
+            if self.use_gaussian_lens:
+                w_l = (
+                    self.w_lens_rings[0].weight
+                    if self.n_rings == 1
+                    else torch.cat([r.weight for r in self.w_lens_rings], dim=1)
+                )
+                y_h = _gaussian_lens_sdpa(
+                    q,
+                    k,
+                    v,
+                    F.linear(x_sc, w_l),
+                    self.alpha_lens_rbf,
+                    self.alpha_lens_time,
+                    self.max_seq_len,
+                    block_mask=block_mask,
+                )
+            else:
+                y_h = fast_sdpa(q, k, v, is_causal=True, block_mask=block_mask)
             y_h = self._unwind_spin4_out(y_h, q_dyn_l, q_dyn_r)
 
         if self.use_diff_attn:
@@ -1109,6 +1245,7 @@ class RingGQA(nn.Module):
         use_key_residual: bool = False,
         use_diff_attn: bool = False,
         use_cross_loop_attn: bool = False,
+        use_gaussian_lens: bool = False,
     ) -> None:
         super().__init__()
         self.n_rings = n_rings
@@ -1126,6 +1263,7 @@ class RingGQA(nn.Module):
         self.use_key_residual = bool(use_key_residual)
         self.use_diff_attn = bool(use_diff_attn)
         self.use_cross_loop_attn = bool(use_cross_loop_attn)
+        self.use_gaussian_lens = bool(use_gaussian_lens)
 
         self.head_groups = nn.ModuleList(
             [
@@ -1147,6 +1285,7 @@ class RingGQA(nn.Module):
                     use_key_residual=use_key_residual,
                     use_diff_attn=use_diff_attn,
                     use_cross_loop_attn=use_cross_loop_attn,
+                    use_gaussian_lens=use_gaussian_lens,
                 )
                 for _ in range(n_head_groups)
             ]
@@ -1200,6 +1339,15 @@ class RingGQA(nn.Module):
             if grp.attach_cross_loop_attn_(optimizer=optimizer):
                 n_attached += 1
         self.use_cross_loop_attn = True
+        return n_attached
+
+    def attach_gaussian_lens_(self, optimizer: torch.optim.Optimizer | None = None) -> int:
+        n_attached = 0
+        for grp in self.head_groups:
+            assert isinstance(grp, _RingGQAGroup)
+            if grp.attach_gaussian_lens_(optimizer=optimizer):
+                n_attached += 1
+        self.use_gaussian_lens = True
         return n_attached
 
     def attach_attn_gate_(
@@ -1267,6 +1415,7 @@ class RingGQA(nn.Module):
                 use_key_residual=self.use_key_residual,
                 use_diff_attn=self.use_diff_attn,
                 use_cross_loop_attn=self.use_cross_loop_attn,
+                use_gaussian_lens=self.use_gaussian_lens,
             ).to(device=dev, dtype=dt)
             with torch.no_grad():
                 for a in grp.alpha_in:
@@ -1387,14 +1536,45 @@ class RingGQA(nn.Module):
             k_g = k_g + ak.view(1, g_cnt, 1, 1, 1) * pk.to(k_g.dtype)
         cur_qk = (q_g, k_g)
 
-        # 3. Single-launch RoPE + vectorized Spin(4) rotors + single-launch Flash/Flex SDPA
+        def _fused_sdpa_call(qf_in: torch.Tensor, kf_in: torch.Tensor, vf_in: torch.Tensor) -> torch.Tensor:
+            if not grp0.use_gaussian_lens:
+                return fast_sdpa(qf_in, kf_in, vf_in, is_causal=True, block_mask=block_mask)
+            w_lens_list: list[torch.Tensor] = []
+            for grp in self.head_groups:
+                assert isinstance(grp, _RingGQAGroup)
+                if self.n_rings == 1:
+                    wl = grp.w_lens_rings[0].weight * grp.alpha_in[0].to(grp.w_lens_rings[0].weight.dtype)
+                else:
+                    wl = torch.cat(
+                        [
+                            r.weight * a.to(r.weight.dtype)
+                            for r, a in zip(grp.w_lens_rings, grp.alpha_in, strict=True)
+                        ],
+                        dim=1,
+                    )
+                w_lens_list.append(wl)
+            lens_raw = F.linear(x, torch.cat(w_lens_list, dim=0))
+            a_rbf = torch.cat([grp.alpha_lens_rbf for grp in self.head_groups], dim=0)
+            a_time = torch.cat([grp.alpha_lens_time for grp in self.head_groups], dim=0)
+            return _gaussian_lens_sdpa(
+                qf_in,
+                kf_in,
+                vf_in,
+                lens_raw,
+                a_rbf,
+                a_time,
+                grp0.max_seq_len,
+                block_mask=block_mask,
+            )
+
+        # 3. Single-launch RoPE + vectorized Spin(4) rotors + single-launch Flash/Flex/Gaussian SDPA
         if grp0.n_spin4_heads == 0:
             q_flat = q_g.reshape(b_size, g_cnt * n_heads, t_len, d_head)
             k_flat = k_g.reshape(b_size, g_cnt * n_kv, t_len, d_head)
             v_flat = v_g.reshape(b_size, g_cnt * n_kv, t_len, d_head)
             cos, sin = grp0._get_rope_cos_sin(t_len, x.device)
             q_flat, k_flat = rope_qk_interleaved(q_flat, k_flat, cos, sin)
-            y_flat = fast_sdpa(q_flat, k_flat, v_flat, is_causal=True, block_mask=block_mask)
+            y_flat = _fused_sdpa_call(q_flat, k_flat, v_flat)
             y_g = y_flat.view(b_size, g_cnt, n_heads, t_len, d_head)
         else:
             n_sp = grp0.n_spin4_heads
@@ -1452,12 +1632,10 @@ class RingGQA(nn.Module):
                 q_sdpa = spin4_rotate_heads(q_g, q_dyn, h_rope, conjugate=False)
                 k_sdpa = spin4_rotate_heads(k_g, q_dyn, kv_rope, conjugate=False)
                 v_sdpa = spin4_rotate_heads(v_g, q_dyn, kv_rope, conjugate=False)
-                y_flat = fast_sdpa(
+                y_flat = _fused_sdpa_call(
                     q_sdpa.reshape(b_size, g_cnt * n_heads, t_len, d_head),
                     k_sdpa.reshape(b_size, g_cnt * n_kv, t_len, d_head),
                     v_sdpa.reshape(b_size, g_cnt * n_kv, t_len, d_head),
-                    is_causal=True,
-                    block_mask=block_mask,
                 )
                 y_g = spin4_rotate_heads(
                     y_flat.view(b_size, g_cnt, n_heads, t_len, d_head),
@@ -1501,12 +1679,10 @@ class RingGQA(nn.Module):
                     k_sdpa = torch.cat((k_g[:, :, :kv_rope], k_sp_out), dim=2)
                     v_sdpa = torch.cat((v_g[:, :, :kv_rope], v_sp_out), dim=2)
 
-                y_flat = fast_sdpa(
+                y_flat = _fused_sdpa_call(
                     q_sdpa.reshape(b_size, g_cnt * n_heads, t_len, d_head),
                     k_sdpa.reshape(b_size, g_cnt * n_kv, t_len, d_head),
                     v_sdpa.reshape(b_size, g_cnt * n_kv, t_len, d_head),
-                    is_causal=True,
-                    block_mask=block_mask,
                 )
                 y_g = y_flat.view(b_size, g_cnt, n_heads, t_len, d_head)
                 y_sp = y_g[:, :, h_rope:].float().view(b_size, g_cnt, n_sp, t_len, m_h, 2, 4)
@@ -1880,6 +2056,429 @@ class RingSpinDeltaAttn(nn.Module):
             out = F.linear(y_g, self.w_o_rings[0].weight)
         else:
             out = F.linear(y_g, torch.cat([r.weight for r in self.w_o_rings], dim=0))
+        if return_aux:
+            return out, [], [], cur_qk
+        return out, []
+
+
+class RingNCMAttn(nn.Module):
+    """OSAI Labs Next-Concept Modeling Attention (`NCM-Attention`).
+
+    Turns Next-Concept Modeling (dynamic semantic chunking + concept-space reasoning + explicit
+    next-concept prediction) into a strictly causal, end-to-end differentiable attention operator:
+      1. Causal surprise boundary detector `p_t = sigmoid(w x_t + tau * (1 - cos(u_t, u_{t-1})))`
+         with target compression `R_c` (default 4:1).
+      2. O(log T) strictly causal online concept folding `c_t = (1 - p_t) c_{t-1} + p_t phi(x_t)`.
+      3. Strictly causal `C_bos`-shifted windowed concept extraction (`M = ceil(T / R_c)` concepts,
+         zero future leakage: concept `w` depends strictly on tokens `< R_c * w`).
+      4. Concept-space self-attention (`M x M` = 16x fewer pairs, optionally with Gaussian-Lens!)
+         followed by an explicit Next-Concept Predictor `C_hat[w] = Pred(C_tilde[w])` trained via
+         both token CE and self-supervised latent prediction loss `SmoothL1(norm(C_hat), sg(norm(C_win)))`.
+      5. Top-down Next-Concept Plan broadcast + `T x M` past-concept cross-attention + bottom-up
+         local sliding-window causal precision (`W = 32` tokens).
+    """
+
+    def __init__(
+        self,
+        n_rings: int,
+        d_ring: int,
+        n_heads: int,
+        n_layers: int,
+        *,
+        max_seq_len: int = 512,
+        n_head_groups: int = 1,
+        canon_kernel: int = 4,
+        chunk_size: int = 4,
+        local_window: int = 32,
+        use_gaussian_lens: bool = False,
+        use_cross_loop_attn: bool = False,
+    ) -> None:
+        super().__init__()
+        self.n_rings = int(n_rings)
+        self.d_ring = int(d_ring)
+        self.n_heads_per_group = int(n_heads)
+        self._n_head_groups = int(n_head_groups)
+        self.n_heads_total = int(n_heads) * int(n_head_groups)
+        self.d_head = int(d_ring) // int(n_heads)
+        self.d_inner = self.n_heads_total * self.d_head
+        self.n_layers = int(n_layers)
+        self.max_seq_len = int(max_seq_len)
+        self.canon_kernel = int(canon_kernel)
+        self.chunk_size = max(2, int(chunk_size))
+        self.local_window = max(4, int(local_window))
+        self.use_gaussian_lens = bool(use_gaussian_lens)
+        self.use_cross_loop_attn = bool(use_cross_loop_attn)
+        self.d_bnd = 64
+
+        res_std = 0.02 / math.sqrt(2.0 * max(1, n_layers))
+        self.alpha_in = nn.ParameterList(
+            [nn.Parameter(torch.ones(1) if c == 0 else torch.zeros(1)) for c in range(self.n_rings)]
+        )
+
+        # Ring-isolated token input projections
+        self.w_bnd_rings = nn.ModuleList()
+        self.w_fold_rings = nn.ModuleList()
+        self.w_loc_qkv_rings = nn.ModuleList()
+        self.w_plan_gate_rings = nn.ModuleList()
+        self.w_out_gate_rings = nn.ModuleList()
+        self.w_o_rings = nn.ModuleList()
+        for _ in range(self.n_rings):
+            wb = nn.Linear(self.d_ring, self.d_bnd + 2, bias=False)
+            wf = nn.Linear(self.d_ring, self.d_inner, bias=False)
+            wq = nn.Linear(self.d_ring, 3 * self.d_inner, bias=False)
+            wp = nn.Linear(self.d_ring, self.d_inner, bias=False)
+            wg = nn.Linear(self.d_ring, self.n_heads_total, bias=False)
+            wo = nn.Linear(self.d_inner, self.d_ring, bias=False)
+            nn.init.normal_(wb.weight, std=0.02)
+            nn.init.normal_(wf.weight, std=0.02)
+            nn.init.normal_(wq.weight, std=0.02)
+            nn.init.normal_(wp.weight, std=0.02)
+            nn.init.zeros_(wg.weight)
+            nn.init.normal_(wo.weight, std=res_std)
+            self.w_bnd_rings.append(wb)
+            self.w_fold_rings.append(wf)
+            self.w_loc_qkv_rings.append(wq)
+            self.w_plan_gate_rings.append(wp)
+            self.w_out_gate_rings.append(wg)
+            self.w_o_rings.append(wo)
+
+        self.b_out_gate = nn.Parameter(torch.zeros((self.n_heads_total,), dtype=torch.float32))
+        self.tau_surp = nn.Parameter(torch.full((1,), 2.0, dtype=torch.float32))
+        # Init bias so sigmoid(b_bnd_bias) ~ 1 / chunk_size (e.g. 0.25 -> -1.1)
+        p_init = 1.0 / float(self.chunk_size)
+        self.b_bnd_bias = nn.Parameter(
+            torch.full((1,), math.log(p_init / max(1e-4, 1.0 - p_init)), dtype=torch.float32)
+        )
+
+        # Local Canon-B phrase short-conv on local Q/K/V
+        self.loc_canon_dwconv = nn.Conv1d(
+            3 * self.d_inner, 3 * self.d_inner, self.canon_kernel, groups=3 * self.d_inner, bias=False
+        )
+        nn.init.normal_(self.loc_canon_dwconv.weight, std=0.02)
+        self.loc_canon_alpha = nn.Parameter(torch.zeros((1,), dtype=torch.float32))
+
+        # Concept-space components (operate on M = ceil(T / chunk_size) concepts!)
+        self.c_bos = nn.Parameter(torch.randn(1, 1, self.d_inner) * 0.02)
+        self.c_norm = nn.RMSNorm(self.d_inner, eps=1e-6)
+        self.w_c_qkv = nn.Linear(self.d_inner, 3 * self.d_inner, bias=False)
+        self.w_c_o = nn.Linear(self.d_inner, self.d_inner, bias=False)
+        nn.init.normal_(self.w_c_qkv.weight, std=0.02)
+        nn.init.normal_(self.w_c_o.weight, std=res_std)
+
+        # Optional Gaussian-Lens right inside Concept-Space Self-Attention!
+        if self.use_gaussian_lens:
+            self.w_c_lens = nn.Linear(self.d_inner, self.n_heads_total * 3, bias=False)
+            nn.init.normal_(self.w_c_lens.weight, std=0.02)
+            self.alpha_c_lens_rbf = nn.Parameter(torch.zeros((self.n_heads_total,), dtype=torch.float32))
+            self.alpha_c_lens_time = nn.Parameter(
+                torch.full((self.n_heads_total,), 0.25, dtype=torch.float32)
+            )
+
+        # Explicit Next-Concept Predictor (SwiGLU residual MLP in concept space)
+        d_pred_hid = max(64, self.d_inner // 2)
+        self.c_pred_norm = nn.RMSNorm(self.d_inner, eps=1e-6)
+        self.w_pred_uv = nn.Linear(self.d_inner, 2 * d_pred_hid, bias=False)
+        self.w_pred_o = nn.Linear(d_pred_hid, self.d_inner, bias=False)
+        nn.init.normal_(self.w_pred_uv.weight, std=0.02)
+        nn.init.normal_(self.w_pred_o.weight, std=res_std)
+
+        # Cross-attention K/V projection from contextualized concepts C_tilde
+        self.c_kv_norm = nn.RMSNorm(self.d_inner, eps=1e-6)
+        self.w_cross_kv = nn.Linear(self.d_inner, 2 * self.d_inner, bias=False)
+        nn.init.normal_(self.w_cross_kv.weight, std=0.02)
+
+        # Pathway blend gates (all 3 active from Step 1!)
+        self.alpha_cross = nn.Parameter(torch.full((1,), 0.5, dtype=torch.float32))
+        self.alpha_plan = nn.Parameter(torch.full((1,), 0.5, dtype=torch.float32))
+
+        if self.use_cross_loop_attn:
+            self.alpha_loop_q = nn.Parameter(torch.zeros((1,), dtype=torch.float32))
+            self.alpha_loop_k = nn.Parameter(torch.zeros((1,), dtype=torch.float32))
+
+        # RoPE buffers (shared for token local & concept positions)
+        inv_f = 1.0 / (10000.0 ** (torch.arange(0, self.d_head, 2, dtype=torch.float32) / self.d_head))
+        self.register_buffer("rope_inv_f", inv_f, persistent=False)
+        t_init = torch.arange(max(1, self.max_seq_len), dtype=torch.float32)
+        ang_init = torch.outer(t_init, inv_f)
+        self.register_buffer("_rope_cos", torch.cos(ang_init).contiguous(), persistent=False)
+        self.register_buffer("_rope_sin", torch.sin(ang_init).contiguous(), persistent=False)
+
+    @property
+    def n_head_groups(self) -> int:
+        return self._n_head_groups
+
+    def _get_rope_cos_sin(self, t_len: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        if t_len <= self._rope_cos.shape[0] and self._rope_cos.device == device:
+            return self._rope_cos[:t_len], self._rope_sin[:t_len]
+        alloc_len = max(t_len, self.max_seq_len)
+        t = torch.arange(alloc_len, device=device, dtype=torch.float32)
+        ang = torch.outer(t, self.rope_inv_f.to(device))
+        cos = torch.cos(ang).contiguous()
+        sin = torch.sin(ang).contiguous()
+        if not torch.compiler.is_compiling():
+            self._rope_cos = cos
+            self._rope_sin = sin
+        return cos[:t_len], sin[:t_len]
+
+    def attach_cross_loop_attn_(self, optimizer: torch.optim.Optimizer | None = None) -> int:
+        if self.use_cross_loop_attn:
+            return 0
+        dev = self.w_fold_rings[0].weight.device
+        self.alpha_loop_q = nn.Parameter(torch.zeros((1,), device=dev, dtype=torch.float32))
+        self.alpha_loop_k = nn.Parameter(torch.zeros((1,), device=dev, dtype=torch.float32))
+        self.use_cross_loop_attn = True
+        register_new_params_in_optimizer(
+            optimizer, [(self.alpha_loop_q, "gate"), (self.alpha_loop_k, "gate")]
+        )
+        return 1
+
+    def grow_rings_(self, delta_c: int, optimizer: torch.optim.Optimizer | None = None) -> None:
+        dev = self.w_fold_rings[0].weight.device
+        dt = self.w_fold_rings[0].weight.dtype
+        res_std = 0.02 / math.sqrt(2.0 * max(1, self.n_layers))
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(delta_c):
+            a = nn.Parameter(torch.zeros(1, device=dev, dtype=torch.float32))
+            wb = nn.Linear(self.d_ring, self.d_bnd + 2, bias=False).to(device=dev, dtype=dt)
+            wf = nn.Linear(self.d_ring, self.d_inner, bias=False).to(device=dev, dtype=dt)
+            wq = nn.Linear(self.d_ring, 3 * self.d_inner, bias=False).to(device=dev, dtype=dt)
+            wp = nn.Linear(self.d_ring, self.d_inner, bias=False).to(device=dev, dtype=dt)
+            wg = nn.Linear(self.d_ring, self.n_heads_total, bias=False).to(device=dev, dtype=dt)
+            wo = nn.Linear(self.d_inner, self.d_ring, bias=False).to(device=dev, dtype=dt)
+            nn.init.normal_(wb.weight, std=0.02)
+            nn.init.normal_(wf.weight, std=0.02)
+            nn.init.normal_(wq.weight, std=0.02)
+            nn.init.normal_(wp.weight, std=0.02)
+            nn.init.zeros_(wg.weight)
+            nn.init.normal_(wo.weight, std=res_std)
+            self.alpha_in.append(a)
+            self.w_bnd_rings.append(wb)
+            self.w_fold_rings.append(wf)
+            self.w_loc_qkv_rings.append(wq)
+            self.w_plan_gate_rings.append(wp)
+            self.w_out_gate_rings.append(wg)
+            self.w_o_rings.append(wo)
+            added.extend(
+                [
+                    (a, "gate"),
+                    (wb.weight, "muon"),
+                    (wf.weight, "muon"),
+                    (wq.weight, "muon"),
+                    (wp.weight, "muon"),
+                    (wg.weight, "muon"),
+                    (wo.weight, "muon"),
+                ]
+            )
+        self.n_rings += delta_c
+        register_new_params_in_optimizer(optimizer, added)
+
+    def _ring_linear(self, x_sc: torch.Tensor, rings: nn.ModuleList) -> torch.Tensor:
+        if self.n_rings == 1:
+            return F.linear(x_sc, rings[0].weight)
+        return F.linear(x_sc, torch.cat([r.weight for r in rings], dim=1))
+
+    @staticmethod
+    def _parallel_causal_fold(p: torch.Tensor, v_c: torch.Tensor) -> torch.Tensor:
+        """Exact O(log T) Hillis-Steele parallel affine scan for `c_t = (1 - p_t) c_{t-1} + p_t v_c`."""
+        t_len = p.shape[1]
+        a = (1.0 - p).clamp(1e-4, 1.0 - 1e-4).unsqueeze(-1)  # [B, T, 1]
+        c = p.unsqueeze(-1) * v_c.float()  # [B, T, D]
+        step = 1
+        while step < t_len:
+            c = torch.cat((c[:, :step], c[:, step:] + a[:, step:] * c[:, :-step]), dim=1)
+            a = torch.cat((a[:, :step], a[:, step:] * a[:, :-step]), dim=1)
+            step <<= 1
+        return c
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        v0_list: list[torch.Tensor] | None = None,
+        block_mask: Any = None,
+        *,
+        k0_list: list[torch.Tensor] | None = None,
+        prev_qk: tuple[torch.Tensor, torch.Tensor] | None = None,
+        return_aux: bool = False,
+        return_ncm_loss: bool = False,
+    ) -> Any:
+        del v0_list, block_mask, k0_list
+        b_sz, t_len, _ = x.shape
+        dt = x.dtype
+        if self.n_rings == 1:
+            x_sc = x * self.alpha_in[0].to(dt)
+        else:
+            alphas = torch.cat(list(self.alpha_in), dim=0).to(dt)
+            x_sc = (
+                x.view(b_sz, t_len, self.n_rings, self.d_ring)
+                * alphas.view(1, 1, self.n_rings, 1)
+            ).reshape(b_sz, t_len, -1)
+
+        # 1. Causal Surprise-Driven Concept Boundary Detection (p_t in (0, 1))
+        bnd_all = self._ring_linear(x_sc, self.w_bnd_rings)
+        u_bnd, b_lin, e_raw = bnd_all.split((self.d_bnd, 1, 1), dim=-1)
+        u_n = F.normalize(u_bnd.float(), dim=-1, eps=1e-6)
+        if t_len > 1:
+            cos_prev = (u_n[:, 1:] * u_n[:, :-1]).sum(dim=-1)
+            surprise = F.pad(1.0 - cos_prev, (1, 0), value=2.0)
+        else:
+            surprise = u_n.new_full((b_sz, 1), 2.0)
+        p_raw = torch.sigmoid(
+            b_lin.squeeze(-1).float()
+            + self.tau_surp.float() * (surprise - 1.0)
+            + self.b_bnd_bias.float()
+        )
+        p = torch.cat((torch.ones_like(p_raw[:, :1]), p_raw[:, 1:]), dim=1)
+
+        # 2. Strictly Causal Online Concept Folding (O(log T) parallel scan)
+        v_fold = self._ring_linear(x_sc, self.w_fold_rings)
+        c_run = self._parallel_causal_fold(p, v_fold).to(dt)  # [B, T, d_inner]
+
+        # 3. Strictly Causal C_bos-Shifted Windowed Concept Extraction (M = ceil(T / R_c))
+        r_c = self.chunk_size
+        pad = (r_c - (t_len % r_c)) % r_c
+        t_pad = t_len + pad
+        m_len = t_pad // r_c
+        if pad > 0:
+            c_run_p = F.pad(c_run, (0, 0, 0, pad))
+            e_p = F.pad(e_raw.squeeze(-1).float(), (0, pad), value=-1e4)
+        else:
+            c_run_p = c_run
+            e_p = e_raw.squeeze(-1).float()
+        w_win = F.softmax(e_p.view(b_sz, m_len, r_c), dim=-1).to(dt)
+        c_win = (w_win.unsqueeze(-1) * c_run_p.view(b_sz, m_len, r_c, self.d_inner)).sum(dim=2)
+
+        # Shift by 1 with learned C_bos so c_in[:, w] depends STRICTLY on tokens < R_c * w!
+        c_bos = self.c_bos.to(dt).expand(b_sz, 1, self.d_inner)
+        c_in = torch.cat((c_bos, c_win[:, :-1, :]), dim=1)  # [B, M, d_inner]
+
+        # 4. Concept-Space Causal Self-Attention (M x M = 16x fewer pairs!)
+        c_in_n = self.c_norm(c_in)
+        qc_f, kc_f, vc_f = self.w_c_qkv(c_in_n).split(self.d_inner, dim=-1)
+        q_c = qc_f.view(b_sz, m_len, self.n_heads_total, self.d_head).transpose(1, 2)
+        k_c = kc_f.view(b_sz, m_len, self.n_heads_total, self.d_head).transpose(1, 2)
+        v_c = vc_f.view(b_sz, m_len, self.n_heads_total, self.d_head).transpose(1, 2)
+        cos_c, sin_c = self._get_rope_cos_sin(m_len, x.device)
+        q_c, k_c = rope_qk_interleaved(q_c, k_c, cos_c, sin_c)
+        if self.use_gaussian_lens:
+            y_c = _gaussian_lens_sdpa(
+                q_c,
+                k_c,
+                v_c,
+                self.w_c_lens(c_in_n),
+                self.alpha_c_lens_rbf,
+                self.alpha_c_lens_time,
+                max(m_len, self.max_seq_len // r_c),
+            )
+        else:
+            y_c = fast_sdpa(q_c, k_c, v_c, is_causal=True)
+        c_tilde = c_in + self.w_c_o(y_c.transpose(1, 2).reshape(b_sz, m_len, self.d_inner))
+
+        # 5. Explicit Next-Concept Predictor: C_hat[w] predicts C_win[w] strictly from < R_c * w!
+        pred_uv = self.w_pred_uv(self.c_pred_norm(c_tilde))
+        c_hat = c_tilde + self.w_pred_o(swiglu_packed(pred_uv))
+
+        ncm_loss: torch.Tensor | None = None
+        if return_ncm_loss:
+            l_comp = (
+                (p[:, 1:].mean() - (1.0 / float(r_c))).square()
+                if t_len > 1
+                else p.new_zeros(())
+            )
+            if m_len > 1:
+                pred_n = F.rms_norm(c_hat[:, 1:].float(), (self.d_inner,))
+                tgt_n = F.rms_norm(c_win[:, 1:].detach().float(), (self.d_inner,))
+                l_pred = F.smooth_l1_loss(pred_n, tgt_n)
+            else:
+                l_pred = p.new_zeros(())
+            ncm_loss = l_pred + 0.1 * l_comp
+
+        # 6. Top-Down Concept Plan Broadcast + Past-Concept Cross-Attn + Bottom-Up Local Window
+        qkv_loc = self._ring_linear(x_sc, self.w_loc_qkv_rings)
+        qkv_loc = canon_dwconv1d_silu_add(
+            qkv_loc, self.loc_canon_dwconv.weight, self.loc_canon_alpha, 3 * self.d_inner
+        )
+        ql_f, kl_f, vl_f = qkv_loc.split(self.d_inner, dim=-1)
+        q_loc = ql_f.view(b_sz, t_len, self.n_heads_total, self.d_head).transpose(1, 2)
+        k_loc = kl_f.view(b_sz, t_len, self.n_heads_total, self.d_head).transpose(1, 2)
+        v_loc = vl_f.view(b_sz, t_len, self.n_heads_total, self.d_head).transpose(1, 2)
+        if self.use_cross_loop_attn and prev_qk is not None:
+            pq, pk = prev_qk
+            q_loc = q_loc + self.alpha_loop_q.to(dt) * pq.to(dt)
+            k_loc = k_loc + self.alpha_loop_k.to(dt) * pk.to(dt)
+        cur_qk = (q_loc, k_loc)
+
+        # 6a. Top-down T x M cross-attention over strictly past completed concepts (m <= t // R_c)
+        # Fold R_c into GQA query heads so `is_causal=True` runs mask-free FlashAttention on M x M!
+        kc_x, vc_x = self.w_cross_kv(self.c_kv_norm(c_tilde)).split(self.d_inner, dim=-1)
+        k_cross = kc_x.view(b_sz, m_len, self.n_heads_total, self.d_head).transpose(1, 2)
+        v_cross = vc_x.view(b_sz, m_len, self.n_heads_total, self.d_head).transpose(1, 2)
+        q_c_pad = F.pad(q_loc, (0, 0, 0, pad)) if pad > 0 else q_loc
+        q_c_gqa = (
+            q_c_pad.view(b_sz, self.n_heads_total, m_len, r_c, self.d_head)
+            .permute(0, 1, 3, 2, 4)
+            .reshape(b_sz, self.n_heads_total * r_c, m_len, self.d_head)
+        )
+        y_cross_gqa = fast_sdpa(q_c_gqa, k_cross, v_cross, is_causal=True)
+        y_cross = (
+            y_cross_gqa.view(b_sz, self.n_heads_total, r_c, m_len, self.d_head)
+            .permute(0, 1, 3, 2, 4)
+            .reshape(b_sz, self.n_heads_total, t_pad, self.d_head)[:, :, :t_len, :]
+        )
+
+        # 6b. Bottom-up Local Causal Sliding-Window Precision (exact O(T * W) block-chunked!)
+        cos_t, sin_t = self._get_rope_cos_sin(t_len, x.device)
+        q_lr, k_lr = rope_qk_interleaved(q_loc, k_loc, cos_t, sin_t)
+        w_loc = self.local_window
+        pad_w = (w_loc - (t_len % w_loc)) % w_loc
+        t_wpad = t_len + pad_w
+        n_blk = t_wpad // w_loc
+        q_lp = F.pad(q_lr, (0, 0, 0, pad_w)) if pad_w > 0 else q_lr
+        k_lp = F.pad(k_lr, (0, 0, w_loc, pad_w))
+        v_lp = F.pad(v_loc, (0, 0, w_loc, pad_w))
+        q_blk = q_lp.view(b_sz * self.n_heads_total, n_blk, w_loc, self.d_head)
+        k_win = (
+            k_lp.unfold(2, 2 * w_loc, w_loc)
+            .transpose(-1, -2)
+            .reshape(b_sz * self.n_heads_total, n_blk, 2 * w_loc, self.d_head)
+        )
+        v_win = (
+            v_lp.unfold(2, 2 * w_loc, w_loc)
+            .transpose(-1, -2)
+            .reshape(b_sz * self.n_heads_total, n_blk, 2 * w_loc, self.d_head)
+        )
+        q_i = torch.arange(w_loc, device=x.device).view(1, w_loc, 1)
+        k_j = torch.arange(2 * w_loc, device=x.device).view(1, 1, 2 * w_loc)
+        b_i = torch.arange(n_blk, device=x.device).view(n_blk, 1, 1)
+        diff_w = (q_i + w_loc) - k_j
+        s_glob = (b_i - 1) * w_loc + k_j
+        win_mask = ((diff_w >= 0) & (diff_w < w_loc) & (s_glob >= 0)).unsqueeze(0)
+        y_blk = F.scaled_dot_product_attention(q_blk, k_win, v_win, attn_mask=win_mask)
+        y_loc = y_blk.view(b_sz, self.n_heads_total, t_wpad, self.d_head)[:, :, :t_len, :]
+
+        # 6c. Top-down NCM Next-Concept Plan direct gated injection
+        plan_t = c_hat.repeat_interleave(r_c, dim=1)[:, :t_len, :]
+        plan_gate = torch.sigmoid(self._ring_linear(x_sc, self.w_plan_gate_rings).float()).to(dt)
+        y_plan = plan_gate * plan_t
+
+        # Combine pathways + Qwen3 headwise output gate + ring-factored W_o
+        y_tok = (
+            y_loc + self.alpha_cross.to(dt) * y_cross
+        ).transpose(1, 2).reshape(b_sz, t_len, self.d_inner) + self.alpha_plan.to(dt) * y_plan
+
+        g_logits = self._ring_linear(x_sc, self.w_out_gate_rings) + self.b_out_gate.to(dt)
+        out_gate = (2.0 * torch.sigmoid(g_logits.float())).to(dt).unsqueeze(-1)
+        y_gated = (y_tok.view(b_sz, t_len, self.n_heads_total, self.d_head) * out_gate).reshape(
+            b_sz, t_len, self.d_inner
+        )
+        if self.n_rings == 1:
+            out = F.linear(y_gated, self.w_o_rings[0].weight)
+        else:
+            out = F.linear(y_gated, torch.cat([r.weight for r in self.w_o_rings], dim=0))
+
+        if return_ncm_loss:
+            if return_aux:
+                return out, [], [], cur_qk, ncm_loss
+            return out, [], ncm_loss
         if return_aux:
             return out, [], [], cur_qk
         return out, []
@@ -2394,7 +2993,7 @@ class SeedV0Layer(nn.Module):
         self.attn_res_q = BlockAttnResQuery(cfg.n_rings, cfg.d_ring)
         self.ln1 = RingRMSNorm(cfg.n_rings, cfg.d_ring, use_pin4=cfg.use_pin4_norm)
         if self.attn_kind == "spin_delta":
-            self.attn: RingGQA | RingSpinDeltaAttn = RingSpinDeltaAttn(
+            self.attn: RingGQA | RingSpinDeltaAttn | RingNCMAttn = RingSpinDeltaAttn(
                 cfg.n_rings,
                 cfg.d_ring,
                 cfg.n_heads,
@@ -2403,6 +3002,20 @@ class SeedV0Layer(nn.Module):
                 canon_kernel=cfg.canon_kernel,
                 delta_rank=cfg.delta_rank,
                 n_rotors=cfg.spin_delta_rotors,
+                use_cross_loop_attn=cfg.use_cross_loop_attn,
+            )
+        elif self.attn_kind == "ncm":
+            self.attn = RingNCMAttn(
+                cfg.n_rings,
+                cfg.d_ring,
+                cfg.n_heads,
+                cfg.n_layers,
+                max_seq_len=cfg.max_seq_len,
+                n_head_groups=cfg.n_head_groups,
+                canon_kernel=cfg.canon_kernel,
+                chunk_size=cfg.ncm_chunk_size,
+                local_window=cfg.ncm_local_window,
+                use_gaussian_lens=cfg.use_gaussian_lens,
                 use_cross_loop_attn=cfg.use_cross_loop_attn,
             )
         else:
@@ -2424,6 +3037,7 @@ class SeedV0Layer(nn.Module):
                 use_key_residual=cfg.use_key_residual,
                 use_diff_attn=cfg.use_diff_attn,
                 use_cross_loop_attn=cfg.use_cross_loop_attn,
+                use_gaussian_lens=cfg.use_gaussian_lens,
             )
         self.alpha_attn = nn.Parameter(torch.zeros(1) if zero_init_gates else torch.ones(1))
 
@@ -2465,6 +3079,8 @@ class SeedV0Layer(nn.Module):
     def _attn_weight_dtype(self) -> torch.dtype:
         if isinstance(self.attn, RingGQA):
             return self.attn.head_groups[0].wqkv_rings[0].weight.dtype
+        if isinstance(self.attn, RingNCMAttn):
+            return self.attn.w_fold_rings[0].weight.dtype
         return self.attn.w_qkv_rings[0].weight.dtype
 
     def attach_canon_conv_(
@@ -2578,6 +3194,7 @@ class SeedV0Layer(nn.Module):
         k0_list: list[torch.Tensor] | None = None,
         prev_qk: tuple[torch.Tensor, torch.Tensor] | None = None,
         return_aux: bool = False,
+        return_ncm_loss: bool = False,
     ) -> Any:
         if len(self.pre_add_rings) > 0:
             bias = (
@@ -2600,7 +3217,28 @@ class SeedV0Layer(nn.Module):
             x_ln1 = self.canon_a(x_ln1)
         k_raws: list[torch.Tensor] = []
         cur_qk: tuple[torch.Tensor, torch.Tensor] | None = None
-        if return_aux:
+        ncm_loss: torch.Tensor | None = None
+        if return_ncm_loss and isinstance(self.attn, RingNCMAttn):
+            if return_aux:
+                attn_y, v_raws, k_raws, cur_qk, ncm_loss = self.attn(
+                    x_ln1,
+                    v0_list=v0_list,
+                    block_mask=block_mask,
+                    k0_list=k0_list,
+                    prev_qk=prev_qk,
+                    return_aux=True,
+                    return_ncm_loss=True,
+                )
+            else:
+                attn_y, v_raws, ncm_loss = self.attn(
+                    x_ln1,
+                    v0_list=v0_list,
+                    block_mask=block_mask,
+                    k0_list=k0_list,
+                    prev_qk=prev_qk,
+                    return_ncm_loss=True,
+                )
+        elif return_aux:
             attn_y, v_raws, k_raws, cur_qk = self.attn(
                 x_ln1,
                 v0_list=v0_list,
@@ -2637,6 +3275,10 @@ class SeedV0Layer(nn.Module):
 
         if self.mhc is not None:
             partial = self.mhc(partial)
+        if return_ncm_loss:
+            if return_aux:
+                return partial, v_raws, k_raws, cur_qk, ncm_loss
+            return partial, v_raws, ncm_loss
         if return_aux:
             return partial, v_raws, k_raws, cur_qk
         return partial, v_raws
@@ -2892,12 +3534,32 @@ class SeedV0Model(nn.Module):
                 return "gqa"
             if pat == "all_spin_delta":
                 return "spin_delta"
+            if pat == "all_ncm":
+                return "ncm"
             if pat == "hybrid_3_1":
                 if cfg.n_core > 0:
                     # Core(4): [SpinDelta, SpinDelta, SpinDelta, OSAI-Softmax]; Preamble/Coda: OSAI-Softmax
                     return "spin_delta" if (blk_idx == 1 and in_blk_idx < blk_len - 1) else "gqa"
                 return "spin_delta" if ((global_li + 1) % 4 != 0) else "gqa"
-            raise ValueError(f"Unsupported attn_pattern={pat!r}; expected 'gqa', 'hybrid_3_1', or 'all_spin_delta'")
+            if pat == "ncm_3_1":
+                if cfg.n_core > 0:
+                    # Core(4): [NCM, NCM, NCM, OSAI-Softmax]; Preamble/Coda: OSAI-Softmax
+                    return "ncm" if (blk_idx == 1 and in_blk_idx < blk_len - 1) else "gqa"
+                return "ncm" if ((global_li + 1) % 4 != 0) else "gqa"
+            if pat == "ncm_spin_delta":
+                if cfg.n_core > 0:
+                    # Unified Field Core(4): [SpinDelta, NCM, SpinDelta, Gaussian/OSAI-Softmax]
+                    if blk_idx != 1:
+                        return "gqa"
+                    if in_blk_idx == blk_len - 1:
+                        return "gqa"
+                    return "ncm" if (in_blk_idx % 2 == 1) else "spin_delta"
+                rem = global_li % 4
+                return "gqa" if rem == 3 else ("ncm" if rem == 1 else "spin_delta")
+            raise ValueError(
+                f"Unsupported attn_pattern={pat!r}; expected one of "
+                "'gqa', 'hybrid_3_1', 'all_spin_delta', 'ncm_3_1', 'all_ncm', 'ncm_spin_delta'"
+            )
 
         self.block_layers = nn.ModuleList()
         self.loop_adapters = nn.ModuleList()
@@ -2979,6 +3641,10 @@ class SeedV0Model(nn.Module):
     @property
     def is_looped(self) -> bool:
         return self.cfg.n_core > 0
+
+    @property
+    def has_ncm_attn(self) -> bool:
+        return any(isinstance(ly.attn, RingNCMAttn) for ly in self.all_layers())
 
     def all_layers(self) -> list[SeedV0Layer]:
         return [ly for blk in self.block_layers for ly in blk]
@@ -3182,6 +3848,15 @@ class SeedV0Model(nn.Module):
         for ly in self.all_layers():
             n_attached += ly.attn.attach_cross_loop_attn_(optimizer=optimizer)
         self.cfg.use_cross_loop_attn = True
+        return n_attached
+
+    def attach_gaussian_lens_(self, optimizer: torch.optim.Optimizer | None = None) -> int:
+        """Attach Joint Content-RBF + Moving Time-Window Gaussian-Lens FlashAttention to GQA layers."""
+        n_attached = 0
+        for ly in self.all_layers():
+            if isinstance(ly.attn, RingGQA):
+                n_attached += ly.attn.attach_gaussian_lens_(optimizer=optimizer)
+        self.cfg.use_gaussian_lens = True
         return n_attached
 
     @torch.no_grad()
@@ -3581,6 +4256,7 @@ class SeedV0Model(nn.Module):
         early_min_loops: int = 2,
         return_loop_vocabs: bool = False,
         loop_vocab_min_r: int = 2,
+        return_attn_aux: bool = False,
     ) -> Any:
         """Run full trunk returning `(h_vocab [B, T, d_vocab], trunk_partial [B, T, d_model])`
         (or `(h_vocab, trunk_partial, early_h_vocab)` when `return_early_vocab=True`).
@@ -3634,6 +4310,8 @@ class SeedV0Model(nn.Module):
         v0_list: list[torch.Tensor] | None = None
         k0_list: list[torch.Tensor] | None = None
         need_attn_aux = bool(self.cfg.use_key_residual or self.cfg.use_cross_loop_attn)
+        collect_ncm = bool(return_attn_aux and self.has_ncm_attn)
+        ncm_losses: list[torch.Tensor] = []
         early_partial: torch.Tensor | None = None
         early_hist: list[torch.Tensor] | None = None
         early_h_mid: torch.Tensor | None = None
@@ -3647,7 +4325,32 @@ class SeedV0Model(nn.Module):
             n_pre = len(self.block_layers[0])
             n_core = len(self.block_layers[1])
             for pi, ly in enumerate(self.block_layers[0]):
-                if need_attn_aux:
+                if collect_ncm and isinstance(ly.attn, RingNCMAttn):
+                    if need_attn_aux:
+                        partial, v_raws, k_raws, _, nl = ly(
+                            partial,
+                            block_hist,
+                            v0_list=v0_list,
+                            block_mask=block_mask,
+                            x0=x0,
+                            k0_list=k0_list,
+                            return_aux=True,
+                            return_ncm_loss=True,
+                        )
+                        if self.cfg.use_key_residual and k0_list is None and len(k_raws) > 0:
+                            k0_list = k_raws
+                    else:
+                        partial, v_raws, nl = ly(
+                            partial,
+                            block_hist,
+                            v0_list=v0_list,
+                            block_mask=block_mask,
+                            x0=x0,
+                            return_ncm_loss=True,
+                        )
+                    if nl is not None:
+                        ncm_losses.append(nl)
+                elif need_attn_aux:
                     partial, v_raws, k_raws, _ = ly(
                         partial,
                         block_hist,
@@ -3699,7 +4402,47 @@ class SeedV0Model(nn.Module):
                 for i, ly in enumerate(self.block_layers[1]):
                     a_sc = ad.attn_scales[i] * scale if scale != 1.0 else ad.attn_scales[i]
                     m_sc = ad.moe_scales[i] * scale if scale != 1.0 else ad.moe_scales[i]
-                    if need_attn_aux:
+                    if collect_ncm and isinstance(ly.attn, RingNCMAttn):
+                        if need_attn_aux:
+                            partial, v_raws, k_raws, cur_qk, nl = ly(
+                                partial,
+                                block_hist,
+                                v0_list=v0_list,
+                                attn_res_q_ov=ad.attn_res_qs[i],
+                                moe_res_q_ov=ad.moe_res_qs[i],
+                                attn_scale_ov=a_sc,
+                                moe_scale_ov=m_sc,
+                                accum_moe_counts=(r > 0),
+                                block_mask=block_mask,
+                                x0=x0,
+                                x0_scale=scale,
+                                k0_list=k0_list,
+                                prev_qk=loop_qk_cache[i] if self.cfg.use_cross_loop_attn else None,
+                                return_aux=True,
+                                return_ncm_loss=True,
+                            )
+                            if self.cfg.use_key_residual and k0_list is None and len(k_raws) > 0:
+                                k0_list = k_raws
+                            if self.cfg.use_cross_loop_attn:
+                                loop_qk_cache[i] = cur_qk
+                        else:
+                            partial, v_raws, nl = ly(
+                                partial,
+                                block_hist,
+                                v0_list=v0_list,
+                                attn_res_q_ov=ad.attn_res_qs[i],
+                                moe_res_q_ov=ad.moe_res_qs[i],
+                                attn_scale_ov=a_sc,
+                                moe_scale_ov=m_sc,
+                                accum_moe_counts=(r > 0),
+                                block_mask=block_mask,
+                                x0=x0,
+                                x0_scale=scale,
+                                return_ncm_loss=True,
+                            )
+                        if nl is not None:
+                            ncm_losses.append(nl)
+                    elif need_attn_aux:
                         partial, v_raws, k_raws, cur_qk = ly(
                             partial,
                             block_hist,
@@ -3770,14 +4513,27 @@ class SeedV0Model(nn.Module):
 
             final_pre_coda_partial = partial
             for ci, ly in enumerate(self.block_layers[2]):
-                partial, _ = ly(
-                    partial,
-                    block_hist,
-                    v0_list=v0_list,
-                    block_mask=block_mask,
-                    x0=x0,
-                    k0_list=k0_list,
-                )
+                if collect_ncm and isinstance(ly.attn, RingNCMAttn):
+                    partial, _, nl = ly(
+                        partial,
+                        block_hist,
+                        v0_list=v0_list,
+                        block_mask=block_mask,
+                        x0=x0,
+                        k0_list=k0_list,
+                        return_ncm_loss=True,
+                    )
+                    if nl is not None:
+                        ncm_losses.append(nl)
+                else:
+                    partial, _ = ly(
+                        partial,
+                        block_hist,
+                        v0_list=v0_list,
+                        block_mask=block_mask,
+                        x0=x0,
+                        k0_list=k0_list,
+                    )
                 if ple_all is not None and self.ple_bank is not None:
                     partial = self.ple_bank.apply_layer(
                         n_pre + n_core + ci,
@@ -3881,6 +4637,13 @@ class SeedV0Model(nn.Module):
             )
             return h_vocab, partial, vocabs_stack, logits_stack
         if not return_early_vocab:
+            if return_attn_aux:
+                aux_out = (
+                    sum(ncm_losses[1:], ncm_losses[0]) / float(len(ncm_losses))
+                    if ncm_losses
+                    else x.new_zeros((), dtype=torch.float32)
+                )
+                return h_vocab, partial, aux_out
             return h_vocab, partial
 
         early_h_vocab: torch.Tensor | None = None

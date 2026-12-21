@@ -1061,9 +1061,32 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--attn-pattern",
         type=str,
-        choices=["gqa", "hybrid_3_1", "all_spin_delta"],
+        choices=["gqa", "hybrid_3_1", "all_spin_delta", "ncm_3_1", "all_ncm", "ncm_spin_delta"],
         default="gqa",
-        help="Attention pattern for --from-scratch models: 'gqa', 'hybrid_3_1' (3 Spin-Delta + 1 OSAI-Softmax in Core), or 'all_spin_delta'",
+        help="Attention pattern for --from-scratch models",
+    )
+    p.add_argument(
+        "--use-gaussian-lens",
+        action="store_true",
+        help="Enable Joint Content-RBF + Moving Time-Window Gaussian-Lens FlashAttention on GQA & NCM concept space",
+    )
+    p.add_argument(
+        "--ncm-chunk-size",
+        type=int,
+        default=4,
+        help="Concept compression stride R_c for NCM-Attention (default 4 -> M=T/4 concepts, 16x fewer pairs)",
+    )
+    p.add_argument(
+        "--ncm-local-window",
+        type=int,
+        default=32,
+        help="Bottom-up local causal sliding window size W for NCM-Attention",
+    )
+    p.add_argument(
+        "--ncm-loss-weight",
+        type=float,
+        default=0.05,
+        help="Weight on self-supervised Next-Concept Modeling (NCM) latent prediction + compression loss",
     )
     p.add_argument(
         "--delta-rank",
@@ -1280,6 +1303,9 @@ def main() -> int:
             use_key_residual=args.attach_key_res,
             use_diff_attn=args.attach_diff_attn,
             use_cross_loop_attn=args.attach_cross_loop_attn,
+            use_gaussian_lens=args.use_gaussian_lens,
+            ncm_chunk_size=args.ncm_chunk_size,
+            ncm_local_window=args.ncm_local_window,
         )
         engram_specs = (
             EngramBankSpec(
@@ -1326,7 +1352,8 @@ def main() -> int:
             f"Initialized FROM-SCRATCH d={model.d_model} model: attn_pattern={scratch_cfg.attn_pattern}, "
             f"delta_rank={scratch_cfg.delta_rank}, spin_delta_rotors={scratch_cfg.spin_delta_rotors}, "
             f"canon_b={scratch_cfg.use_canon_b}, k_res={scratch_cfg.use_key_residual}, "
-            f"diff_attn={scratch_cfg.use_diff_attn}, cross_loop={scratch_cfg.use_cross_loop_attn}"
+            f"diff_attn={scratch_cfg.use_diff_attn}, cross_loop={scratch_cfg.use_cross_loop_attn}, "
+            f"gaussian_lens={scratch_cfg.use_gaussian_lens}, ncm_chunk={scratch_cfg.ncm_chunk_size}"
         )
     else:
         model, seed_meta = SeedV0Model.load_safetensors_dir(ckpt_dir, device=device, load_engrams=True)
@@ -1444,6 +1471,9 @@ def main() -> int:
     if args.attach_cross_loop_attn and not model.cfg.use_cross_loop_attn:
         n_cl = model.attach_cross_loop_attn_()
         print(f"Attached zero-shock Cross-Loop Q/K refinement across {n_cl} attention modules (0.0 Step-0 drift)")
+    if args.use_gaussian_lens and not model.cfg.use_gaussian_lens:
+        n_gl = model.attach_gaussian_lens_()
+        print(f"Attached Gaussian-Lens FlashAttention across {n_gl} head groups")
     if args.attach_canon and not model.cfg.use_canon_conv:
         n_cn = model.attach_canon_conv_(kernel_size=args.canon_kernel)
         print(
@@ -1777,12 +1807,14 @@ def main() -> int:
     sel_min_nll = float(args.select_min_nll)
     sel_max_nll = float(args.select_max_nll)
     sel_easy_keep = float(args.select_easy_keep)
+    ncm_loss_w = float(args.ncm_loss_weight) if model.has_ncm_attn else 0.0
 
     def _run_trunk_and_ce(
         xb: torch.Tensor, yb: torch.Tensor, cur_r: int, bmask: Any = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
             w_lm = model._lm_head_weight()
+            ncm_aux: torch.Tensor | None = None
             if args.loop_supervise and cur_r >= loop_sup_min_r:
                 h_vocab, trunk_partial, early_h_vocab = model.run_trunk(
                     xb,
@@ -1793,6 +1825,15 @@ def main() -> int:
                     early_batch_size=early_b,
                     early_min_loops=loop_sup_min_r,
                 )
+            elif ncm_loss_w > 0.0:
+                h_vocab, trunk_partial, ncm_aux = model.run_trunk(
+                    xb,
+                    n_loops=cur_r,
+                    block_mask=bmask,
+                    loop_plan_fn=loop_plan_fn,
+                    return_attn_aux=True,
+                )
+                early_h_vocab = None
             else:
                 h_vocab, trunk_partial = model.run_trunk(
                     xb,
@@ -1812,6 +1853,9 @@ def main() -> int:
             )
             total_l = ce_loss
             aux_l = torch.zeros((), device=xb.device, dtype=torch.float32)
+            if ncm_aux is not None:
+                total_l = total_l + ncm_loss_w * ncm_aux
+                aux_l = aux_l + (ncm_loss_w * ncm_aux).detach().float()
             if early_h_vocab is not None:
                 if loop_sup_ce_w > 0.0:
                     ce_early = chunked_linear_ce(
@@ -1843,6 +1887,8 @@ def main() -> int:
 
     # Compile trunk + FlexAttention + Cut CE + deep-loop / MTP heads while keeping Multi-Span
     # EMA-JEPA loss and chunked Ouro weighted-exit CE eager (zero graph breaks, full Blackwell speed).
+    if args.compile and device.type == "cuda":
+        torch._dynamo.config.cache_size_limit = 64
     trunk_ce_fn: Any = (
         torch.compile(_run_trunk_and_ce, mode=args.compile_mode)
         if (args.compile and device.type == "cuda")

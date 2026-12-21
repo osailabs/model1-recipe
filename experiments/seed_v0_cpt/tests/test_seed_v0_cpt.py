@@ -2004,6 +2004,148 @@ def test_osai_attention_spin_delta_and_softmax_upgrades(tmp_path: Path) -> None:
         assert float((lg_after_grow - lg_rel).abs().max().item()) < 1e-5
 
 
+def test_ncm_attention_and_gaussian_lens_exact_math_causality_and_roundtrip(tmp_path: Path) -> None:
+    """Verify exact Gaussian-Lens 3-coord FlashAttention identity, strict NCM-Attention causality,
+    self-supervised NCM next-concept loss gradient flow, Unified Hybrid, width growth & roundtrip."""
+    torch = pytest.importorskip("torch")
+    import math
+
+    import torch.nn.functional as F
+
+    from experiments.seed_v0_cpt.model import (
+        RingGQA,
+        RingNCMAttn,
+        RingSpinDeltaAttn,
+        SeedV0Config,
+        SeedV0Model,
+        _gaussian_lens_sdpa,
+    )
+    from experiments.seed_v0_cpt.optim import BatchedMuonAdamW
+
+    torch.manual_seed(777)
+
+    # 1. Verify exact mathematical equivalence of 3-coord _gaussian_lens_sdpa vs explicit Gaussian kernel!
+    b_sz, h_q, h_kv, t_len, d_head = 2, 4, 2, 16, 16
+    q = torch.randn(b_sz, h_q, t_len, d_head)
+    k = torch.randn(b_sz, h_kv, t_len, d_head)
+    v = torch.randn(b_sz, h_kv, t_len, d_head)
+    lens_raw = torch.randn(b_sz, t_len, h_q * 3)
+    alpha_rbf = torch.full((h_q,), 10.0)  # sigmoid(10) ~ 1.0 -> exact Euclidean RBF -||q-k||^2/(2*sigma^2)
+    alpha_time = torch.full((h_q,), 0.4)
+
+    y_fast = _gaussian_lens_sdpa(q, k, v, lens_raw, alpha_rbf, alpha_time, max_seq_len=32)
+
+    # Explicit O(T^2) ground-truth joint Content-RBF + Moving Time-Window Gaussian Attention
+    k_rep = k.repeat_interleave(h_q // h_kv, dim=1)
+    v_rep = v.repeat_interleave(h_q // h_kv, dim=1)
+    lr = lens_raw.view(b_sz, t_len, h_q, 3).permute(0, 2, 1, 3)
+    gamma_c = (2.0 * torch.sigmoid(lr[..., 0])).unsqueeze(-1)
+    mu_t = torch.sigmoid(lr[..., 1]).unsqueeze(-1)
+    tau_t = (48.0 * torch.sigmoid(lr[..., 2])).unsqueeze(-1) * torch.tanh(alpha_time).view(1, h_q, 1, 1)
+    lam_rbf = torch.sigmoid(alpha_rbf).view(1, h_q, 1, 1)
+    u = (torch.arange(t_len, dtype=torch.float32) / 31.0 - 0.5).view(1, 1, t_len, 1)
+    # Exact joint score: (gamma_c/sqrt(D))*(q.k - 0.5*lam*||k||^2) - 0.5*tau_t*(u_t - mu_t - u_s)^2
+    dist_c = (
+        torch.matmul(q, k_rep.transpose(-1, -2))
+        - 0.5 * lam_rbf * (k_rep * k_rep).sum(dim=-1).clamp_max(float(d_head) * 4.0).unsqueeze(-2)
+    ) * (gamma_c / math.sqrt(d_head))
+    dist_t = -0.5 * tau_t * ((u - mu_t) - u.transpose(-1, -2)).square()
+    scores = dist_c + dist_t
+    causal = torch.ones((t_len, t_len), dtype=torch.bool).tril()
+    scores = scores.masked_fill(~causal, float("-inf"))
+    y_exact = torch.matmul(F.softmax(scores, dim=-1), v_rep)
+    assert float((y_fast - y_exact).abs().max().item()) < 1e-5
+
+    # 2. Verify NCM-Attention (ncm_3_1, all_ncm) and Unified Field Hybrid (ncm_spin_delta + Gaussian-Lens)
+    # Use T=19 (not divisible by chunk_size=4 OR local_window=8) to test every padding branch!
+    x = torch.randint(0, 128, (2, 19))
+    y = torch.randint(0, 128, (2, 19))
+    for pat, gl in (("ncm_3_1", False), ("all_ncm", True), ("ncm_spin_delta", True)):
+        cfg = SeedV0Config(
+            vocab_size=128,
+            d_vocab=32,
+            n_vocab_rings=1,
+            n_rings=2,
+            d_ring=64,
+            n_heads=4,
+            n_kv_heads=2,
+            n_head_groups=2,
+            k_hub=1,
+            d_hub=32,
+            n_experts=4,
+            active_k=1,
+            d_exp=32,
+            n_preamble=1,
+            n_core=4,
+            n_coda=1,
+            n_loops=2,
+            n_spin4_heads=2,
+            attn_gate_mode="headwise",
+            use_canon_conv=True,
+            use_mhc=True,
+            attn_pattern=pat,
+            delta_rank=1,
+            spin_delta_rotors=2,
+            use_canon_b=True,
+            use_key_residual=True,
+            use_diff_attn=True,
+            use_cross_loop_attn=True,
+            use_gaussian_lens=gl,
+            ncm_chunk_size=4,
+            ncm_local_window=8,
+        )
+        m = SeedV0Model(cfg)
+        m.activate_all_rings_()
+        assert m.has_ncm_attn
+        if pat == "ncm_spin_delta":
+            assert isinstance(m.block_layers[1][0].attn, RingSpinDeltaAttn)
+            assert isinstance(m.block_layers[1][1].attn, RingNCMAttn)
+            assert isinstance(m.block_layers[1][2].attn, RingSpinDeltaAttn)
+            assert isinstance(m.block_layers[1][3].attn, RingGQA)
+
+        # Strict autoregressive causality across EVERY window boundary (perturb t >= 10 -> logits[:10] exact!)
+        m.eval()
+        with torch.no_grad():
+            lg1, _ = m(x, return_logits=True, n_loops=3)
+            x_fut = x.clone()
+            x_fut[:, 10:] = (x_fut[:, 10:] + 13) % 128
+            lg2, _ = m(x_fut, return_logits=True, n_loops=3)
+        assert lg1 is not None and lg2 is not None
+        assert float((lg1[:, :10] - lg2[:, :10]).abs().max().item()) < 1e-5
+
+        # Full train step with functional NCM auxiliary loss + optimizer routing + grow_width_ + roundtrip
+        m.train()
+        opt = BatchedMuonAdamW(m, use_normuon=True, cautious_wd=True)
+        opt.zero_grad(set_to_none=True)
+        h_v, _, ncm_aux = m.run_trunk(x, n_loops=2, return_attn_aux=True)
+        assert torch.isfinite(ncm_aux) and float(ncm_aux.item()) > 0.0
+        ce = F.cross_entropy(F.linear(h_v, m._lm_head_weight()).reshape(-1, 128), y.reshape(-1))
+        (ce + 0.05 * ncm_aux).backward()
+        ncm_ly = next(ly.attn for ly in m.all_layers() if isinstance(ly.attn, RingNCMAttn))
+        assert ncm_ly.w_pred_o.weight.grad is not None and float(ncm_ly.w_pred_o.weight.grad.abs().max()) > 0.0
+        assert ncm_ly.tau_surp.grad is not None and float(ncm_ly.tau_surp.grad.abs().max()) > 0.0
+        opt.step()
+
+        m.eval()
+        with torch.no_grad():
+            lg_pre_g, _ = m(x, return_logits=True, n_loops=2)
+        assert m.grow_width_(1, optimizer=opt)
+        with torch.no_grad():
+            lg_post_g, _ = m(x, return_logits=True, n_loops=2)
+        assert lg_pre_g is not None and lg_post_g is not None
+        assert float((lg_pre_g - lg_post_g).abs().max().item()) < 1e-5
+
+        out_dir = tmp_path / f"ncm_{pat}_gl{int(gl)}"
+        m.save_safetensors_dir(out_dir, tag="ncm_t", stage="test", tokens_seen=1, step=1)
+        m_rel, _ = SeedV0Model.load_safetensors_dir(out_dir, load_engrams=False)
+        m_rel.eval()
+        with torch.no_grad():
+            lg_rel, _ = m_rel(x, return_logits=True, n_loops=2)
+        assert lg_rel is not None
+        assert float((lg_post_g - lg_rel).abs().max().item()) < 1e-5
+
+
+
 
 
 
