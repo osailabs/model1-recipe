@@ -63,6 +63,7 @@ __all__ = [
     "causal_dwconv1d_silu_add",
     "causal_dwconv1d_silu_add_ref",
     "chunked_linear_ce",
+    "chunked_weighted_linear_ce",
     "cut_linear_ce",
     "cut_linear_ce_ref",
     "engram_dot_gate",
@@ -215,6 +216,131 @@ class _ChunkedLinearCEFn(torch.autograd.Function):
         )
 
 
+class _ChunkedWeightedLinearCEFn(torch.autograd.Function):
+    """Exact per-token weighted Linear + Cross-Entropy without `[N, V]` HBM allocation.
+
+    Computes `L = sum_i(v_i * w_i * nll_i) / max(1, sum_i(v_i))` with exact analytical gradients
+    w.r.t. `x_2d`, `weight`, AND `token_weights_1d` (needed for Ouro per-token weighted-exit loss).
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        x_2d: torch.Tensor,
+        weight: torch.Tensor,
+        targets_1d: torch.Tensor,
+        token_weights_1d: torch.Tensor,
+        ignore_index: int,
+        chunk_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        n_tok, _d_in = x_2d.shape
+        y_l = targets_1d.long()
+        tw_f = token_weights_1d.float()
+        valid_mask = y_l != ignore_index
+        n_valid = valid_mask.sum()
+        if int(n_valid.item()) == 0:
+            ctx.empty = True
+            ctx.save_for_backward(x_2d, weight, tw_f)
+            return (
+                torch.zeros((), device=x_2d.device, dtype=torch.float32),
+                torch.zeros((n_tok,), device=x_2d.device, dtype=torch.float32),
+            )
+
+        inv_n = 1.0 / n_valid.float()
+        need_dx = ctx.needs_input_grad[0]
+        need_dw = ctx.needs_input_grad[1]
+        need_dtw = ctx.needs_input_grad[3]
+        w_comp = weight.to(x_2d.dtype)
+
+        dx = torch.empty_like(x_2d) if need_dx else None
+        dw = torch.zeros_like(weight, dtype=torch.float32) if need_dw else None
+        per_tok_nll = torch.zeros((n_tok,), device=x_2d.device, dtype=torch.float32)
+        loss_sum = torch.zeros((), device=x_2d.device, dtype=torch.float32)
+
+        for start in range(0, n_tok, chunk_size):
+            end = min(start + chunk_size, n_tok)
+            xc = x_2d[start:end]
+            yc = y_l[start:end]
+            twc = tw_f[start:end]
+            logits = F.linear(xc, w_comp).float()
+            nll_c = F.cross_entropy(logits, yc, ignore_index=ignore_index, reduction="none")
+            vc = yc != ignore_index
+            nll_c = torch.where(vc, nll_c, torch.zeros_like(nll_c))
+            per_tok_nll[start:end] = nll_c
+            loss_sum = loss_sum + (nll_c * twc).sum()
+
+            if need_dx or need_dw:
+                probs = F.softmax(logits, dim=-1)
+                safe_y = torch.where(vc, yc, torch.zeros_like(yc))
+                probs[torch.arange(end - start, device=x_2d.device), safe_y] -= vc.float()
+                scale_c = (torch.where(vc, twc, torch.zeros_like(twc)) * inv_n).unsqueeze(-1)
+                dlogits = (probs * scale_c).to(xc.dtype)
+                if dx is not None:
+                    dx[start:end] = dlogits @ w_comp
+                if dw is not None:
+                    dw.add_(dlogits.t() @ xc)
+
+        dtw = (per_tok_nll * inv_n) if need_dtw else None
+        ctx.empty = False
+        ctx.mark_non_differentiable(per_tok_nll)
+        ctx.save_for_backward(
+            dx if dx is not None else torch.empty(0, device=x_2d.device),
+            dw.to(weight.dtype) if dw is not None else torch.empty(0, device=weight.device),
+            dtw.to(token_weights_1d.dtype)
+            if dtw is not None
+            else torch.empty(0, device=x_2d.device),
+        )
+        ctx.has_dx = dx is not None
+        ctx.has_dw = dw is not None
+        ctx.has_dtw = dtw is not None
+        return loss_sum * inv_n, per_tok_nll
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor, _grad_nll: Any):
+        if ctx.empty:
+            x_2d, weight, tw_f = ctx.saved_tensors
+            return (
+                torch.zeros_like(x_2d) if ctx.needs_input_grad[0] else None,
+                torch.zeros_like(weight) if ctx.needs_input_grad[1] else None,
+                None,
+                torch.zeros_like(tw_f) if ctx.needs_input_grad[3] else None,
+                None,
+                None,
+            )
+        dx, dw, dtw = ctx.saved_tensors
+        g_f = grad_out.float()
+        return (
+            (dx * g_f.to(dx.dtype)) if ctx.has_dx else None,
+            (dw * g_f.to(dw.dtype)) if ctx.has_dw else None,
+            None,
+            (dtw * g_f.to(dtw.dtype)) if ctx.has_dtw else None,
+            None,
+            None,
+        )
+
+
+def chunked_weighted_linear_ce(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    token_weights: torch.Tensor,
+    *,
+    ignore_index: int = -100,
+    chunk_size: int = 2048,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Memory-efficient exact per-token weighted Linear + CE returning `(loss, per_tok_nll)`."""
+    orig_shape = targets.shape
+    loss, nll_1d = _ChunkedWeightedLinearCEFn.apply(
+        x.reshape(-1, x.shape[-1]),
+        weight,
+        targets.reshape(-1),
+        token_weights.reshape(-1),
+        int(ignore_index),
+        int(chunk_size),
+    )
+    return loss, nll_1d.reshape(orig_shape)
+
+
 def chunked_linear_ce(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -223,6 +349,9 @@ def chunked_linear_ce(
     ignore_index: int = -100,
     chunk_size: int = 2048,
     use_fp8: bool = False,
+    select_min_nll: float = 0.0,
+    select_max_nll: float = 0.0,
+    select_easy_keep: float = 1.0,
 ) -> torch.Tensor:
     """Memory-efficient exact Linear + Cross-Entropy (`[N, D] x [V, D] -> scalar`).
 
@@ -231,6 +360,7 @@ def chunked_linear_ce(
     """
     x_2d = x.reshape(-1, x.shape[-1])
     y_1d = targets.reshape(-1)
+    use_select = (select_min_nll > 0.0) or (select_max_nll > 0.0)
     if (
         HAS_TRITON
         and x_2d.is_cuda
@@ -240,7 +370,26 @@ def chunked_linear_ce(
         and x_2d.shape[-1] >= 16
         and weight.shape[0] >= 1024
     ):
-        return cut_linear_ce(x_2d, weight, y_1d, ignore_index=ignore_index, use_fp8=use_fp8)
+        return cut_linear_ce(
+            x_2d,
+            weight,
+            y_1d,
+            ignore_index=ignore_index,
+            use_fp8=use_fp8,
+            select_min_nll=select_min_nll,
+            select_max_nll=select_max_nll,
+            select_easy_keep=select_easy_keep,
+        )
+    if use_select:
+        return cut_linear_ce_ref(
+            x_2d,
+            weight,
+            y_1d,
+            ignore_index=ignore_index,
+            select_min_nll=select_min_nll,
+            select_max_nll=select_max_nll,
+            select_easy_keep=select_easy_keep,
+        )
     if x_2d.shape[0] <= chunk_size and weight.shape[0] < 8192:
         logits = F.linear(x_2d, weight.to(x_2d.dtype)).float()
         return F.cross_entropy(logits, y_1d.long(), ignore_index=ignore_index)

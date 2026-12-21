@@ -245,6 +245,10 @@ class MultiSpanJepaConfig:
     w_local: float = 0.1
     w_goal: float = 0.05
     w_disc_scale: float = 0.25
+    use_plan_bridge: bool = False
+    plan_n_rings: int = 1
+    plan_d_ring: int = 256
+    plan_multi_horizon: bool = False
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> MultiSpanJepaConfig:
@@ -319,6 +323,82 @@ class MultiSpanJepaHead(nn.Module):
             enable_discrete=(cfg.action_mode in ("discrete", "hybrid")),
         )
         self.sigreg = IsotropicGaussianReg(knots=cfg.sigreg_knots, num_proj=cfg.sigreg_num_proj)
+        self.plan_norm: nn.LayerNorm | None = None
+        self.plan_proj: nn.Linear | None = None
+        self.plan_alphas: nn.ParameterList | None = None
+        if cfg.use_plan_bridge:
+            self.attach_plan_bridge_(
+                n_rings=cfg.plan_n_rings,
+                d_ring=cfg.plan_d_ring,
+                multi_horizon=cfg.plan_multi_horizon,
+            )
+
+    def attach_plan_bridge_(
+        self, n_rings: int, d_ring: int, *, multi_horizon: bool = False
+    ) -> bool:
+        """Attach zero-shock strictly-causal JEPA -> Core-Loop feedback bridge (`0.0` Step-0 drift)."""
+        if self.plan_proj is not None:
+            return False
+        dev = next(self.state_proj.parameters()).device
+        dt = next(self.state_proj.parameters()).dtype
+        use_mh = bool(multi_horizon) and (self.block_predictor.n_blocks >= 2)
+        d_in = 2 * self.cfg.d_jepa if use_mh else self.cfg.d_jepa
+        d_out = int(n_rings) * int(d_ring)
+        self.plan_norm = nn.LayerNorm(d_in).to(device=dev, dtype=dt)
+        self.plan_proj = nn.Linear(d_in, d_out, bias=False).to(device=dev, dtype=dt)
+        nn.init.normal_(self.plan_proj.weight, std=0.02 / (2.0**0.5))
+        self.plan_alphas = nn.ParameterList(
+            [nn.Parameter(torch.zeros(1, device=dev, dtype=torch.float32)) for _ in range(int(n_rings))]
+        )
+        self.cfg.use_plan_bridge = True
+        self.cfg.plan_n_rings = int(n_rings)
+        self.cfg.plan_d_ring = int(d_ring)
+        self.cfg.plan_multi_horizon = use_mh
+        return True
+
+    def plan_bridge_named_parameters(self) -> list[tuple[str, nn.Parameter]]:
+        return [
+            (n, p)
+            for n, p in self.named_parameters()
+            if p.requires_grad and n.startswith(("plan_norm.", "plan_proj.", "plan_alphas."))
+        ]
+
+    def non_plan_bridge_parameters(self) -> list[nn.Parameter]:
+        return [
+            p
+            for n, p in self.named_parameters()
+            if p.requires_grad and not n.startswith(("plan_norm.", "plan_proj.", "plan_alphas."))
+        ]
+
+    def compute_loop_plan_delta(self, partial: torch.Tensor) -> torch.Tensor:
+        """Compute strictly-causal predicted future semantic displacement `[B, T, d_model]` for loops `r >= 1`.
+
+        Detaches the upstream JEPA encoder/block predictor so CE gradients train the bridge projection
+        and ring gates without corrupting the EMA-JEPA semantic manifold (also avoids Inductor sm_120
+        broadcast-reduction issues over `block_queries`).
+        """
+        if self.plan_proj is None or self.plan_norm is None or self.plan_alphas is None:
+            return torch.zeros_like(partial)
+        with torch.no_grad():
+            z = self.encode_states(partial)
+            if self.cfg.plan_multi_horizon and self.block_predictor.n_blocks >= 2:
+                z_normed = self.block_predictor.in_norm(z)
+                zp0 = self.block_predictor.forward_block(z, 0, z_normed=z_normed)
+                zp1 = self.block_predictor.forward_block(z, 1, z_normed=z_normed)
+                dz = torch.cat([zp0 - z, zp1 - z], dim=-1).detach()
+            else:
+                b_idx = min(max(0, int(self.cfg.goal_block_idx)), self.block_predictor.n_blocks - 1)
+                z_plan = self.block_predictor.forward_block(z, b_idx)
+                dz = (z_plan - z).detach()
+        delta = self.plan_proj(self.plan_norm(dz.to(self.plan_proj.weight.dtype)))
+        n_r = len(self.plan_alphas)
+        if n_r == 1:
+            return delta * torch.tanh(self.plan_alphas[0]).to(delta.dtype)
+        b_sz, t_len, _ = delta.shape
+        gates = torch.tanh(torch.cat(list(self.plan_alphas), dim=0)).to(delta.dtype)
+        return (delta.view(b_sz, t_len, n_r, self.cfg.plan_d_ring) * gates.view(1, 1, n_r, 1)).reshape(
+            b_sz, t_len, -1
+        )
 
     @torch.no_grad()
     def ema_update_(self, tau: float | None = None) -> None:

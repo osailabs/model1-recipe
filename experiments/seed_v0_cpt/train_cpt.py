@@ -33,7 +33,9 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
+from experiments.seed_v0_cpt.engram import EngramBank, EngramBankSpec
 from experiments.seed_v0_cpt.geometry import EigenSWATracker, teleport_quat_gp_
 from experiments.seed_v0_cpt.hf_sync import (
     DEFAULT_PRIVATE_CKPT_REPO,
@@ -41,7 +43,11 @@ from experiments.seed_v0_cpt.hf_sync import (
     upload_checkpoint_tag,
 )
 from experiments.seed_v0_cpt.jepa import MultiSpanJepaConfig, MultiSpanJepaHead
-from experiments.seed_v0_cpt.kernels import build_doc_block_mask, chunked_linear_ce
+from experiments.seed_v0_cpt.kernels import (
+    build_doc_block_mask,
+    chunked_linear_ce,
+    chunked_weighted_linear_ce,
+)
 from experiments.seed_v0_cpt.model import SeedV0Model
 from experiments.seed_v0_cpt.mtp import (
     MTPConfig,
@@ -170,6 +176,59 @@ def partition_domain_shards(
     return groups
 
 
+def filter_sluice_batch(
+    texts: list[Any],
+    *,
+    data_values: list[Any] | None = None,
+    ic_drops: list[Any] | None = None,
+    boil_fracs: list[Any] | None = None,
+    regimes: list[Any] | None = None,
+    top_frac: float = 1.0,
+    exclude_incompressible: bool = False,
+    min_keep: int = 32,
+) -> list[str]:
+    """Filter a Parquet row batch by pre-computed Sluice density metadata (`data_value`, `ic_drop`).
+
+    Drops `regime == 'Incompressible'` (when enabled and enough clean docs remain) and keeps the
+    highest-density `top_frac` slice ranked by `data_value + 0.5 * ic_drop - 0.5 * boil_patch_frac`.
+    """
+    n = len(texts)
+    valid_idxs = [i for i in range(n) if isinstance(texts[i], str) and texts[i]]
+    if not valid_idxs:
+        return []
+
+    if exclude_incompressible and regimes is not None:
+        clean_idxs = [
+            i for i in valid_idxs if str(regimes[i] or "").strip().lower() != "incompressible"
+        ]
+        if len(clean_idxs) >= min(min_keep, len(valid_idxs)):
+            valid_idxs = clean_idxs
+
+    frac = float(top_frac)
+    if frac >= 0.999 or (data_values is None and ic_drops is None):
+        return [str(texts[i]) for i in valid_idxs]
+
+    def _fval(arr: list[Any] | None, idx: int) -> float:
+        if arr is None:
+            return 0.0
+        v = arr[idx]
+        if v is None:
+            return 0.0
+        fv = float(v)
+        return fv if math.isfinite(fv) else 0.0
+
+    scored = [
+        (
+            _fval(data_values, i) + 0.5 * _fval(ic_drops, i) - 0.5 * _fval(boil_fracs, i),
+            i,
+        )
+        for i in valid_idxs
+    ]
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    k = max(min(min_keep, len(scored)), round(len(scored) * max(0.05, min(1.0, frac))))
+    return [str(texts[i]) for _, i in scored[:k]]
+
+
 class StreamingHFMixLoader:
     """Background-prefetched, domain-weighted, EOD-packed token sequence streamer."""
 
@@ -186,6 +245,8 @@ class StreamingHFMixLoader:
         pack_docs: bool = False,
         mask_eod_cross_doc: bool = False,
         min_cursors_per_domain: int = 4,
+        sluice_top_frac: float = 1.0,
+        sluice_exclude_incompressible: bool = False,
         cache_dir: str | Path = "/content/osai_cpt/hf_cache",
     ) -> None:
         self.pools = pools
@@ -197,6 +258,8 @@ class StreamingHFMixLoader:
         self.pack_docs = bool(pack_docs)
         self.mask_eod_cross_doc = bool(mask_eod_cross_doc)
         self.min_cursors_per_domain = max(1, int(min_cursors_per_domain))
+        self.sluice_top_frac = float(sluice_top_frac)
+        self.sluice_exclude_incompressible = bool(sluice_exclude_incompressible)
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._queue: queue.Queue[tuple[np.ndarray, np.ndarray]] = queue.Queue(
@@ -220,6 +283,10 @@ class StreamingHFMixLoader:
             w_sum = sum(weights)
             norm_weights = [w / w_sum for w in weights]
 
+            sluice_top_frac = self.sluice_top_frac
+            sluice_excl_incomp = self.sluice_exclude_incompressible
+            use_sluice_filter = (sluice_top_frac < 0.999) or sluice_excl_incomp
+
             class _SubCorpusCursor:
                 def __init__(self, repo_id: str, shards: list[str], cache_dir: Path) -> None:
                     self.repo_id = repo_id
@@ -228,6 +295,7 @@ class StreamingHFMixLoader:
                     self.cache_dir = cache_dir
                     self.shard_idx = 0
                     self._batch_iter: Any = None
+                    self._col_names: list[str] = []
                     self._doc_buf: list[str] = []
 
                 def _open_next_shard(self) -> None:
@@ -245,7 +313,13 @@ class StreamingHFMixLoader:
                     pf = pq.ParquetFile(local_path)
                     cols = pf.schema_arrow.names
                     text_col = "text" if "text" in cols else cols[0]
-                    self._batch_iter = pf.iter_batches(batch_size=1024, columns=[text_col])
+                    read_cols = [text_col]
+                    if use_sluice_filter:
+                        for mc in ("data_value", "ic_drop", "boil_patch_frac", "regime"):
+                            if mc in cols:
+                                read_cols.append(mc)
+                    self._col_names = read_cols
+                    self._batch_iter = pf.iter_batches(batch_size=1024, columns=read_cols)
 
                 def take_docs(self, n_docs: int) -> list[str]:
                     while len(self._doc_buf) < n_docs:
@@ -256,7 +330,24 @@ class StreamingHFMixLoader:
                         except StopIteration:
                             self._batch_iter = None
                             continue
-                        col = [v for v in batch.column(0).to_pylist() if isinstance(v, str) and v]
+                        if use_sluice_filter and len(self._col_names) > 1:
+                            col_map = {
+                                name: batch.column(ci).to_pylist()
+                                for ci, name in enumerate(self._col_names)
+                            }
+                            col = filter_sluice_batch(
+                                col_map[self._col_names[0]],
+                                data_values=col_map.get("data_value"),
+                                ic_drops=col_map.get("ic_drop"),
+                                boil_fracs=col_map.get("boil_patch_frac"),
+                                regimes=col_map.get("regime"),
+                                top_frac=sluice_top_frac,
+                                exclude_incompressible=sluice_excl_incomp,
+                            )
+                        else:
+                            col = [
+                                v for v in batch.column(0).to_pylist() if isinstance(v, str) and v
+                            ]
                         if col:
                             rng.shuffle(col)
                             self._doc_buf.extend(col)
@@ -448,6 +539,7 @@ def evaluate_domains(
     device: torch.device,
     n_loops: int = 2,
     batch_size: int = 32,
+    loop_plan_fn: Any = None,
 ) -> dict[str, dict[str, float]]:
     """Evaluate CE loss, perplexity, and bits-per-byte (BPB) across held-out domain splits."""
     was_training = model.training
@@ -463,7 +555,13 @@ def evaluate_domains(
             batch = torch.from_numpy(mat[i : i + batch_size]).to(device)
             xb, yb = batch[:, :-1], batch[:, 1:]
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                _, loss = model(xb, targets=yb, return_logits=False, n_loops=n_loops)
+                _, loss = model(
+                    xb,
+                    targets=yb,
+                    return_logits=False,
+                    n_loops=n_loops,
+                    loop_plan_fn=loop_plan_fn,
+                )
             assert loss is not None
             n_tok = int(yb.numel())
             total_loss += float(loss.item()) * n_tok
@@ -489,6 +587,175 @@ def evaluate_domains(
     return results
 
 
+@torch.no_grad()
+def evaluate_ouro_adaptive(
+    model: SeedV0Model,
+    eval_data: dict[str, tuple[np.ndarray, float]],
+    *,
+    device: torch.device,
+    max_loops: int = 4,
+    min_loop: int = 2,
+    batch_size: int = 32,
+    loop_plan_fn: Any = None,
+) -> dict[str, Any]:
+    """Evaluate Ouro per-token argmax exit routing across `R in [min_loop, max_loops]`."""
+    was_training = model.training
+    model.eval()
+    use_bf16 = device.type == "cuda"
+    ln2 = math.log(2.0)
+    w_lm = model._lm_head_weight()
+    n_cands = max(1, int(max_loops) - int(min_loop) + 1)
+    route_counts = torch.zeros((n_cands,), device=device, dtype=torch.float64)
+    results: dict[str, Any] = {}
+
+    for domain, (mat, bpt) in eval_data.items():
+        total_loss = 0.0
+        total_tok = 0
+        for i in range(0, mat.shape[0], batch_size):
+            batch = torch.from_numpy(mat[i : i + batch_size]).to(device)
+            xb, yb = batch[:, :-1], batch[:, 1:]
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                _, _, loop_vocabs, exit_logits = model.run_trunk(
+                    xb,
+                    n_loops=max_loops,
+                    loop_plan_fn=loop_plan_fn,
+                    return_loop_vocabs=True,
+                    loop_vocab_min_r=min_loop,
+                )
+                best_k = exit_logits.argmax(dim=0)  # [B, T]
+                idx_gather = best_k.unsqueeze(0).unsqueeze(-1).expand(1, -1, -1, loop_vocabs.size(-1))
+                h_adap = loop_vocabs.gather(0, idx_gather).squeeze(0)
+                loss = chunked_linear_ce(h_adap, w_lm, yb)
+            n_tok = int(yb.numel())
+            total_loss += float(loss.item()) * n_tok
+            total_tok += n_tok
+            for k in range(n_cands):
+                route_counts[k] += float((best_k == k).sum().item())
+        mean_loss = total_loss / max(1, total_tok)
+        results[domain] = {
+            "loss": round(mean_loss, 4),
+            "ppl": round(math.exp(min(20.0, mean_loss)), 2),
+            "bpb": round(mean_loss / (ln2 * max(1e-6, bpt)), 4),
+        }
+
+    tot_r = float(route_counts.sum().item())
+    route_pct = {
+        f"R{min_loop + k}": round(100.0 * float(route_counts[k].item()) / max(1.0, tot_r), 1)
+        for k in range(n_cands)
+    }
+    mean_loops = sum(
+        (min_loop + k) * float(route_counts[k].item()) for k in range(n_cands)
+    ) / max(1.0, tot_r)
+    if results:
+        avg_loss = sum(v["loss"] for v in results.values()) / len(results)
+        avg_bpb = sum(v["bpb"] for v in results.values()) / len(results)
+        results["mean"] = {
+            "loss": round(avg_loss, 4),
+            "ppl": round(math.exp(min(20.0, avg_loss)), 2),
+            "bpb": round(avg_bpb, 4),
+            "mean_loops": round(mean_loops, 3),
+            "route_pct": route_pct,
+        }
+
+    if was_training:
+        model.train()
+    return results
+
+
+def build_reasoning_probe_suite(
+    tokenizer: Model1Tokenizer64K,
+    *,
+    per_family: int = 32,
+    seed: int = 2026,
+) -> dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Build deterministic OOD base-completion reasoning probes (math, algebra, logic, counterfactual)."""
+    from experiments.seed_v0_cpt.train_base_rl import (
+        _sample_counterfactual,
+        _sample_logic_bind,
+        _sample_math_algebra,
+        _sample_math_arith_s1,
+        _sample_math_arith_s2,
+    )
+
+    rng = random.Random(seed)
+    pad_id = int(tokenizer.pad_id)
+    eod_id = int(tokenizer.eod_id)
+    samplers = {
+        "arith_s1": _sample_math_arith_s1,
+        "arith_s2": _sample_math_arith_s2,
+        "algebra": _sample_math_algebra,
+        "logic_bind": _sample_logic_bind,
+        "counterfactual": _sample_counterfactual,
+    }
+    suite: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    for fam, fn in samplers.items():
+        seqs: list[list[int]] = []
+        a_starts: list[int] = []
+        for _ in range(int(per_family)):
+            task = fn(rng, ood=True)
+            p_ids = [eod_id, *tokenizer.encode_ordinary(task.prompt)]
+            a_ids = tokenizer.encode_ordinary(" " + task.gold.strip())
+            if not a_ids:
+                continue
+            seqs.append(p_ids + a_ids)
+            a_starts.append(len(p_ids))
+        if not seqs:
+            continue
+        t_len = max(len(s) for s in seqs) - 1
+        inp = torch.full((len(seqs), t_len), pad_id, dtype=torch.long)
+        tgt = torch.full((len(seqs), t_len), pad_id, dtype=torch.long)
+        amask = torch.zeros((len(seqs), t_len), dtype=torch.bool)
+        for i, (s, a0) in enumerate(zip(seqs, a_starts, strict=True)):
+            L = len(s) - 1
+            inp[i, :L] = torch.tensor(s[:-1], dtype=torch.long)
+            tgt[i, :L] = torch.tensor(s[1:], dtype=torch.long)
+            amask[i, max(0, a0 - 1) : L] = True
+        suite[fam] = (inp, tgt, amask)
+    return suite
+
+
+@torch.no_grad()
+def evaluate_reasoning_probes(
+    model: SeedV0Model,
+    probe_suite: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    *,
+    device: torch.device,
+    n_loops: int = 2,
+    loop_plan_fn: Any = None,
+) -> dict[str, dict[str, float]]:
+    """Fast teacher-forced answer NLL & exact greedy answer-span match across OOD reasoning probes."""
+    was_training = model.training
+    model.eval()
+    use_bf16 = device.type == "cuda"
+    w_lm = model._lm_head_weight()
+    out: dict[str, dict[str, float]] = {}
+
+    for fam, (inp_cpu, tgt_cpu, mask_cpu) in probe_suite.items():
+        xb = inp_cpu.to(device)
+        yb = tgt_cpu.to(device)
+        mb = mask_cpu.to(device)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            h_v, _ = model.run_trunk(xb, n_loops=n_loops, loop_plan_fn=loop_plan_fn)
+            h_act = h_v[mb]
+            y_act = yb[mb]
+            logits = F.linear(h_act, w_lm.to(h_act.dtype)).float()
+            loss = float(F.cross_entropy(logits, y_act).item())
+            tok_ok = logits.argmax(dim=-1) == y_act
+            ok_grid = torch.ones_like(mb, dtype=torch.bool)
+            ok_grid[mb] = tok_ok
+            exact_acc = float(ok_grid.all(dim=1).float().mean().item())
+        out[fam] = {"acc": round(exact_acc * 100.0, 2), "nll": round(loss, 4)}
+
+    if out:
+        out["mean"] = {
+            "acc": round(sum(v["acc"] for v in out.values()) / len(out), 2),
+            "nll": round(sum(v["nll"] for v in out.values()) / len(out), 4),
+        }
+    if was_training:
+        model.train()
+    return out
+
+
 def sample_loop_count(rng: random.Random, choices: tuple[int, ...], probs: tuple[float, ...]) -> int:
     return rng.choices(choices, weights=probs, k=1)[0]
 
@@ -499,6 +766,26 @@ def cosine_warmup_scale(step: int, total_steps: int, warmup_steps: int, min_rati
     prog = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
     prog = min(1.0, max(0.0, prog))
     return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * prog))
+
+
+def wsd_warmup_scale(
+    step: int,
+    total_steps: int,
+    warmup_steps: int,
+    *,
+    decay_frac: float = 0.15,
+    min_ratio: float = 0.02,
+) -> float:
+    """Warmup-Stable-Decay schedule with `1 - sqrt(progress)` cooldown tail."""
+    if step < warmup_steps:
+        return float(step + 1) / float(max(1, warmup_steps))
+    decay_steps = max(1, round(total_steps * max(0.01, min(0.95, float(decay_frac)))))
+    decay_start = max(warmup_steps, total_steps - decay_steps)
+    if step < decay_start:
+        return 1.0
+    prog = float(step - decay_start) / float(max(1, total_steps - decay_start))
+    prog = min(1.0, max(0.0, prog))
+    return float(min_ratio) + (1.0 - float(min_ratio)) * (1.0 - math.sqrt(prog))
 
 
 def parse_args() -> argparse.Namespace:
@@ -517,6 +804,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lr-jepa", type=float, default=1.5e-3)
     p.add_argument("--gate-lr-mult", type=float, default=4.0)
     p.add_argument("--engram-lr-mult", type=float, default=4.0)
+    p.add_argument("--router-lr-mult", type=float, default=1.0, help="LR multiplier for MoE router_rings")
+    p.add_argument("--lr-plan", type=float, default=1.5e-3, help="Base LR for isolated JEPA Plan Bridge optimizer")
     p.add_argument("--weight-decay", type=float, default=0.01)
     p.add_argument(
         "--ortho-mode",
@@ -537,6 +826,25 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--normuon-beta2", type=float, default=0.95, help="NorMuon neuron second-moment EMA beta2")
     p.add_argument("--warmup-steps", type=int, default=300)
+    p.add_argument(
+        "--lr-schedule",
+        type=str,
+        choices=["cosine", "wsd"],
+        default="cosine",
+        help="LR decay schedule: cosine (default) or WSD (stable plateau + 1-sqrt cooldown)",
+    )
+    p.add_argument(
+        "--wsd-decay-frac",
+        type=float,
+        default=0.15,
+        help="Fraction of total steps spent in WSD cooldown tail when --lr-schedule=wsd",
+    )
+    p.add_argument(
+        "--min-lr-ratio",
+        type=float,
+        default=-1.0,
+        help="Minimum LR ratio at end of schedule (<0 uses 0.1 for cosine, 0.02 for wsd)",
+    )
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--moe-lb-gamma", type=float, default=1e-2)
     p.add_argument("--use-jepa", action="store_true", help="Enable joint Multi-Span EMA-JEPA loss")
@@ -637,6 +945,109 @@ def parse_args() -> argparse.Namespace:
         help="Zero-shock shared QuatGP hub chunk expansion (`k_hub += N`, e.g. 1 grows d_hub_eff 128 -> 256)",
     )
     p.add_argument(
+        "--split-experts-factor",
+        type=int,
+        default=1,
+        help="Zero-shock fine-grained MoE split factor (e.g. 2 splits 8x256 top-1 -> 16x128 top-2 at exact same FLOPs/params)",
+    )
+    p.add_argument(
+        "--split-router-noise",
+        type=float,
+        default=0.0,
+        help="Orthogonal anti-correlated sibling router perturbation std at split time (e.g. 0.06 unlocks cross-pair routing)",
+    )
+    p.add_argument(
+        "--attach-skip-engram",
+        action="store_true",
+        help="Attach zero-shock skip-bigram conditional memory bank ((0,2) and (0,3) gapped n-grams)",
+    )
+    p.add_argument(
+        "--select-min-nll",
+        type=float,
+        default=0.0,
+        help="Online selective Cut-CE lower NLL threshold (0 disables; e.g. 0.20 downsamples memorized boilerplate)",
+    )
+    p.add_argument(
+        "--select-max-nll",
+        type=float,
+        default=0.0,
+        help="Online selective Cut-CE upper NLL cap (0 disables; e.g. 10.0 masks irreducible noise outliers)",
+    )
+    p.add_argument(
+        "--select-easy-keep",
+        type=float,
+        default=0.20,
+        help="Stochastic keep probability for trivial tokens below --select-min-nll (prevents drift/forgetting)",
+    )
+    p.add_argument(
+        "--loop-supervise",
+        action="store_true",
+        help="Enable deep-loop supervision + zero-HBM R_max -> R_early hidden self-distillation on penultimate loop pass",
+    )
+    p.add_argument("--loop-sup-min-loops", type=int, default=3, help="Minimum cur_r to trigger deep-loop supervision (3 avoids untrained R=1)")
+    p.add_argument("--loop-sup-ce-weight", type=float, default=0.05, help="Weight on penultimate loop auxiliary Cut-CE")
+    p.add_argument("--loop-sup-kd-weight", type=float, default=0.08, help="Weight on R_max -> R_early pre-logit self-distillation")
+    p.add_argument(
+        "--loop-sup-batch-frac",
+        type=float,
+        default=0.25,
+        help="Microbatch slice fraction supervised on penultimate loop pass (default 0.25 -> <3%% overhead)",
+    )
+    p.add_argument(
+        "--jepa-plan-bridge",
+        action="store_true",
+        help="Enable zero-shock closed-loop JEPA plan bridge injecting causal z_plan - z into loops r>=1",
+    )
+    p.add_argument(
+        "--jepa-plan-multi-horizon",
+        action="store_true",
+        help="Use fused multi-horizon ([1..5] + [5..13]) semantic displacement in JEPA Plan Bridge",
+    )
+    p.add_argument(
+        "--attach-loop-prelude",
+        action="store_true",
+        help="Attach zero-shock Huginn contextualized Preamble re-injector for loop passes r>=1",
+    )
+    p.add_argument(
+        "--attach-ouro-exit",
+        action="store_true",
+        help="Attach zero-shock Ouro per-token loop exit gate + entropy-regularized weighted-exit loss",
+    )
+    p.add_argument(
+        "--ouro-entropy-beta",
+        type=float,
+        default=0.04,
+        help="Ouro per-token exit entropy bonus weight (-beta * H(q))",
+    )
+    p.add_argument(
+        "--ouro-balance-weight",
+        type=float,
+        default=0.02,
+        help="Ouro batch-mean depth balance KL weight (prevents premature all-token collapse)",
+    )
+    p.add_argument(
+        "--ouro-min-loop",
+        type=int,
+        default=2,
+        help="Minimum loop depth eligible for Ouro per-token exit (default 2)",
+    )
+    p.add_argument(
+        "--sluice-top-frac",
+        type=float,
+        default=1.0,
+        help="Keep top fraction of documents per batch ranked by Sluice data_value + 0.5*ic_drop (1.0 disables)",
+    )
+    p.add_argument(
+        "--sluice-exclude-incompressible",
+        action="store_true",
+        help="Drop documents marked regime=='Incompressible' in curated OSAILABS Parquet metadata",
+    )
+    p.add_argument(
+        "--eval-reasoning",
+        action="store_true",
+        help="Evaluate deterministic OOD zero-shot reasoning probes (math/algebra/logic/counterfactual) at R=2,3,4",
+    )
+    p.add_argument(
         "--attach-spin4-heads",
         type=int,
         default=0,
@@ -676,6 +1087,12 @@ def parse_args() -> argparse.Namespace:
         help="Attach zero-shock DeepSeek-V3 Multi-Token Prediction head of depth K (0 disables)",
     )
     p.add_argument("--mtp-weight", type=float, default=0.3, help="Weight on auxiliary MTP loss")
+    p.add_argument(
+        "--mtp-batch-frac",
+        type=float,
+        default=1.0,
+        help="Microbatch slice fraction passed to compiled MTP head (e.g. 0.25 cuts MTP overhead by 4x)",
+    )
     p.add_argument("--pack-docs", action="store_true", help="Use Best-Fit Decreasing document bin packing")
     p.add_argument(
         "--mask-eod-cross-doc",
@@ -828,6 +1245,39 @@ def main() -> int:
             f"Zero-shock grow_hub_(+{args.grow_hub}) -> ok={ok_k}, "
             f"k_hub={model.cfg.k_hub} (d_hub_eff={model.cfg.d_hub * model.cfg.k_hub})"
         )
+    if args.split_experts_factor > 1:
+        n_sp = model.split_experts_(
+            args.split_experts_factor, router_noise_std=args.split_router_noise
+        )
+        print(
+            f"Zero-shock split_experts_({args.split_experts_factor}, noise={args.split_router_noise}) "
+            f"across {n_sp} MoE layers -> n_experts={model.cfg.n_experts}, active_k={model.cfg.active_k}, d_exp={model.cfg.d_exp}"
+        )
+
+    if args.attach_skip_engram and all(b.spec.name != "skip_bigram" for b in model.engram_banks):
+        skip_spec = EngramBankSpec(
+            name="skip_bigram",
+            ngrams=((0, 2), (0, 3)),
+            n_heads=4,
+            n_buckets=65536,
+            d_head=16,
+            dropout_p=0.15,
+            tier="hot",
+            alpha_init=0.0,
+            conv_kernel=4,
+            seed_offset=31,
+        )
+        skip_bank = EngramBank(
+            skip_spec,
+            n_rings=model.cfg.n_rings,
+            d_ring=model.cfg.d_ring,
+            n_sites=len(model.cfg.engram_sites),
+        ).to(device)
+        model.attach_engram_bank_(skip_bank, zero_init=True)
+        print(
+            f"Attached zero-shock skip_bigram Engram bank ((0,2)+(0,3), "
+            f"params={sum(p.numel() for p in skip_bank.parameters()):,}, 0.0 Step-0 drift)"
+        )
 
     if args.attach_attn_gate and model.cfg.attn_gate_mode == "none":
         n_ag = model.attach_attn_gate_(mode=args.attn_gate_mode)
@@ -851,6 +1301,21 @@ def main() -> int:
             f"Attached zero-shock Sinkhorn mHC cross-ring mixers (n_rings={model.cfg.n_rings}, "
             f"dyn_dim={args.mhc_dyn_dim}) to {n_mhc} layers (0.0 Step-0 drift)"
         )
+    if args.attach_loop_prelude and model.loop_prelude is None and model.attach_loop_prelude_():
+        assert model.loop_prelude is not None
+        lp_params = sum(p.numel() for p in model.loop_prelude.parameters())
+        print(
+            f"Attached zero-shock Huginn LoopPreludeInjector "
+            f"(params={lp_params:,}, 0.0 Step-0 drift)"
+        )
+    if args.attach_ouro_exit and model.ouro_exit_gate is None and model.attach_ouro_exit_gate_():
+        assert model.ouro_exit_gate is not None
+        oe_params = sum(p.numel() for p in model.ouro_exit_gate.parameters())
+        print(
+            f"Attached zero-shock OuroExitGate "
+            f"(params={oe_params:,}, min_loop={args.ouro_min_loop}, "
+            f"beta={args.ouro_entropy_beta}, bal={args.ouro_balance_weight})"
+        )
 
     backbone_params = sum(
         p.numel()
@@ -865,8 +1330,12 @@ def main() -> int:
         f"trained_loops={model.trained_loop_passes}, seed_tokens={seed_tokens:,}, seed_step={seed_step:,}"
     )
 
+    if args.jepa_plan_bridge:
+        args.use_jepa = True
+
     jepa_head: MultiSpanJepaHead | None = None
     jepa_opt: torch.optim.Optimizer | None = None
+    plan_opt: torch.optim.Optimizer | None = None
     if args.use_jepa:
         if (ckpt_dir / "jepa_head.safetensors").exists():
             jepa_head = MultiSpanJepaHead.load_safetensors(ckpt_dir, device=device)
@@ -884,13 +1353,56 @@ def main() -> int:
                 MultiSpanJepaConfig(d_model=model.d_model, d_vocab=model.d_vocab)
             ).to(device)
             print(f"Initialized fresh JEPA head: {sum(p.numel() for p in jepa_head.parameters()):,} params")
+        if args.jepa_plan_bridge and jepa_head.plan_proj is None:
+            jepa_head.attach_plan_bridge_(
+                model.cfg.n_rings,
+                model.cfg.d_ring,
+                multi_horizon=args.jepa_plan_multi_horizon,
+            )
+            print(
+                f"Attached zero-shock closed-loop JEPA Plan Bridge "
+                f"(d_jepa={jepa_head.cfg.d_jepa}, multi_horizon={jepa_head.cfg.plan_multi_horizon} -> "
+                f"{model.cfg.n_rings}x{model.cfg.d_ring}, 0.0 Step-0 drift)"
+            )
         jepa_opt = torch.optim.AdamW(
-            [p for p in jepa_head.parameters() if p.requires_grad],
-            lr=args.lr_jepa,
+            [
+                {
+                    "params": jepa_head.non_plan_bridge_parameters(),
+                    "lr": args.lr_jepa,
+                    "weight_decay": args.weight_decay,
+                    "base_lr": args.lr_jepa,
+                }
+            ],
             betas=(0.9, 0.95),
-            weight_decay=args.weight_decay,
             fused=(device.type == "cuda"),
         )
+        pb_named = jepa_head.plan_bridge_named_parameters()
+        if pb_named:
+            pb_gates = [p for n, p in pb_named if "plan_alphas" in n]
+            pb_main = [p for n, p in pb_named if "plan_alphas" not in n]
+            pb_groups: list[dict[str, Any]] = [
+                {
+                    "params": pb_main,
+                    "lr": args.lr_plan,
+                    "weight_decay": args.weight_decay,
+                    "base_lr": args.lr_plan,
+                }
+            ]
+            if pb_gates:
+                pb_gate_lr = args.lr_plan * max(4.0, args.gate_lr_mult)
+                pb_groups.append(
+                    {
+                        "params": pb_gates,
+                        "lr": pb_gate_lr,
+                        "weight_decay": 0.0,
+                        "base_lr": pb_gate_lr,
+                    }
+                )
+            plan_opt = torch.optim.AdamW(
+                pb_groups,
+                betas=(0.9, 0.95),
+                fused=(device.type == "cuda"),
+            )
 
     mtp_head: MultiTokenPredictionHead | None = None
     mtp_opt: torch.optim.Optimizer | None = None
@@ -967,14 +1479,34 @@ def main() -> int:
             f"train_shards={len(pool.train_shards):3d} | eval_shards={len(pool.eval_shards):2d} | {pool.repo_id}"
         )
 
+    loop_plan_fn: Any = (
+        jepa_head.compute_loop_plan_delta
+        if (args.jepa_plan_bridge and jepa_head is not None and jepa_head.plan_proj is not None)
+        else None
+    )
+
     eval_data = build_eval_batches(
         pools, tokenizer, seq_len=args.seq_len, cache_dir=args.work_dir / "hf_cache"
     )
-    print("\n--- Baseline Held-Out Evaluation (R=2 and R=3) ---")
-    base_r2 = evaluate_domains(model, eval_data, device=device, n_loops=2)
-    base_r3 = evaluate_domains(model, eval_data, device=device, n_loops=3)
+    print("\n--- Baseline Held-Out Evaluation (R=2, R=3, R=4) ---")
+    base_r2 = evaluate_domains(model, eval_data, device=device, n_loops=2, loop_plan_fn=loop_plan_fn)
+    base_r3 = evaluate_domains(model, eval_data, device=device, n_loops=3, loop_plan_fn=loop_plan_fn)
+    base_r4 = evaluate_domains(model, eval_data, device=device, n_loops=4, loop_plan_fn=loop_plan_fn)
     print("  Baseline R=2:", json.dumps(base_r2))
     print("  Baseline R=3:", json.dumps(base_r3))
+    print("  Baseline R=4:", json.dumps(base_r4))
+
+    reasoning_suite = (
+        build_reasoning_probe_suite(tokenizer, per_family=32, seed=2026)
+        if args.eval_reasoning
+        else None
+    )
+    if reasoning_suite is not None:
+        for r_pr in (2, 3, 4):
+            pr_res = evaluate_reasoning_probes(
+                model, reasoning_suite, device=device, n_loops=r_pr, loop_plan_fn=loop_plan_fn
+            )
+            print(f"  Baseline Reasoning R={r_pr}:", json.dumps(pr_res))
 
     if args.eval_only:
         return 0
@@ -995,6 +1527,8 @@ def main() -> int:
         pack_docs=args.pack_docs,
         mask_eod_cross_doc=args.mask_eod_cross_doc,
         min_cursors_per_domain=args.min_shard_cursors,
+        sluice_top_frac=args.sluice_top_frac,
+        sluice_exclude_incompressible=args.sluice_exclude_incompressible,
         cache_dir=args.work_dir / "hf_cache",
     )
     optimizer = BatchedMuonAdamW(
@@ -1004,6 +1538,7 @@ def main() -> int:
         weight_decay=args.weight_decay,
         gate_mult=args.gate_lr_mult,
         engram_lr_mult=args.engram_lr_mult,
+        router_lr_mult=args.router_lr_mult,
         ortho_mode=args.ortho_mode,
         cautious_wd=args.cautious_wd,
         use_normuon=args.normuon,
@@ -1074,24 +1609,109 @@ def main() -> int:
 
     use_bf16 = device.type == "cuda"
     eod_id = tokenizer.eod_id
+    early_b = max(1, round(args.batch_size * max(0.05, min(1.0, float(args.loop_sup_batch_frac)))))
+    mtp_b = max(1, round(args.batch_size * max(0.05, min(1.0, float(args.mtp_batch_frac)))))
+    loop_sup_ce_w = float(args.loop_sup_ce_weight)
+    loop_sup_kd_w = float(args.loop_sup_kd_weight)
+    loop_sup_min_r = int(args.loop_sup_min_loops)
+    sel_min_nll = float(args.select_min_nll)
+    sel_max_nll = float(args.select_max_nll)
+    sel_easy_keep = float(args.select_easy_keep)
 
     def _run_trunk_and_ce(
         xb: torch.Tensor, yb: torch.Tensor, cur_r: int, bmask: Any = None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-            h_vocab, trunk_partial = model.run_trunk(xb, n_loops=cur_r, block_mask=bmask)
+            w_lm = model._lm_head_weight()
+            if args.loop_supervise and cur_r >= loop_sup_min_r:
+                h_vocab, trunk_partial, early_h_vocab = model.run_trunk(
+                    xb,
+                    n_loops=cur_r,
+                    block_mask=bmask,
+                    loop_plan_fn=loop_plan_fn,
+                    return_early_vocab=True,
+                    early_batch_size=early_b,
+                    early_min_loops=loop_sup_min_r,
+                )
+            else:
+                h_vocab, trunk_partial = model.run_trunk(
+                    xb,
+                    n_loops=cur_r,
+                    block_mask=bmask,
+                    loop_plan_fn=loop_plan_fn,
+                )
+                early_h_vocab = None
             ce_loss = chunked_linear_ce(
-                h_vocab, model._lm_head_weight(), yb, use_fp8=args.fp8_lm_head
+                h_vocab,
+                w_lm,
+                yb,
+                use_fp8=args.fp8_lm_head,
+                select_min_nll=sel_min_nll,
+                select_max_nll=sel_max_nll,
+                select_easy_keep=sel_easy_keep,
             )
-            return ce_loss, trunk_partial
+            total_l = ce_loss
+            aux_l = torch.zeros((), device=xb.device, dtype=torch.float32)
+            if early_h_vocab is not None:
+                if loop_sup_ce_w > 0.0:
+                    ce_early = chunked_linear_ce(
+                        early_h_vocab, w_lm, yb[:early_b], use_fp8=args.fp8_lm_head
+                    )
+                    total_l = total_l + loop_sup_ce_w * ce_early
+                    aux_l = aux_l + (loop_sup_ce_w * ce_early).detach().float()
+                if loop_sup_kd_w > 0.0:
+                    hf_det = h_vocab[:early_b].detach().float()
+                    he_f = early_h_vocab.float()
+                    kd_l = F.smooth_l1_loss(he_f, hf_det) + (
+                        1.0 - F.cosine_similarity(he_f, hf_det, dim=-1).mean()
+                    )
+                    total_l = total_l + loop_sup_kd_w * kd_l
+                    aux_l = aux_l + (loop_sup_kd_w * kd_l).detach().float()
+            if mtp_head is not None:
+                tp_m = trunk_partial[:mtp_b] if mtp_b < trunk_partial.size(0) else trunk_partial
+                yb_m = yb[:mtp_b] if mtp_b < yb.size(0) else yb
+                mtp_l = mtp_head.compute_loss(
+                    model,
+                    tp_m,
+                    yb_m,
+                    eod_id=eod_id,
+                    use_fp8_lm_head=args.fp8_lm_head,
+                )
+                total_l = total_l + mtp_l
+                aux_l = aux_l + mtp_l.detach().float()
+            return total_l, ce_loss.detach().float(), aux_l, trunk_partial
 
-    # Compile trunk + FlexAttention + Cut CE while keeping auxiliary heads (JEPA/MTP) eager
-    # with their own fused Triton kernels (avoids Inductor sm_120 broadcast-reduction bugs and
-    # runs >4x faster end-to-end on Blackwell).
+    # Compile trunk + FlexAttention + Cut CE + deep-loop / MTP heads while keeping Multi-Span
+    # EMA-JEPA loss and chunked Ouro weighted-exit CE eager (zero graph breaks, full Blackwell speed).
     trunk_ce_fn: Any = (
         torch.compile(_run_trunk_and_ce, mode=args.compile_mode)
         if (args.compile and device.type == "cuda")
         else _run_trunk_and_ce
+    )
+
+    ouro_min_r = max(1, int(args.ouro_min_loop))
+    ouro_beta = float(args.ouro_entropy_beta)
+    ouro_bal_w = float(args.ouro_balance_weight)
+    use_ouro_train = bool(args.attach_ouro_exit and model.ouro_exit_gate is not None)
+
+    def _run_trunk_ouro(
+        xb: torch.Tensor, cur_r: int, bmask: Any = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            _, trunk_partial, loop_vocabs, exit_logits = model.run_trunk(
+                xb,
+                n_loops=cur_r,
+                block_mask=bmask,
+                loop_plan_fn=loop_plan_fn,
+                return_loop_vocabs=True,
+                loop_vocab_min_r=ouro_min_r,
+            )
+            return trunk_partial, loop_vocabs, exit_logits
+
+    trunk_ouro_fn: Any = (
+        torch.compile(_run_trunk_ouro, mode=args.compile_mode)
+        if (use_ouro_train and args.compile and device.type == "cuda")
+        else _run_trunk_ouro
     )
 
     def _run_train_microbatch(
@@ -1102,38 +1722,48 @@ def main() -> int:
         *,
         run_jepa: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        ce_loss, trunk_partial = trunk_ce_fn(xb, yb, cur_r, bmask)
-        total_l = ce_loss
-        aux_l = torch.zeros((), device=xb.device, dtype=torch.float32)
-        if mtp_head is not None or (jepa_head is not None and run_jepa):
+        if use_ouro_train and cur_r >= ouro_min_r + 1:
+            trunk_partial, loop_vocabs, exit_logits = trunk_ouro_fn(xb, cur_r, bmask)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                if mtp_head is not None:
-                    mtp_l = mtp_head.compute_loss(
-                        model,
-                        trunk_partial,
-                        yb,
-                        eod_id=eod_id,
-                        use_fp8_lm_head=args.fp8_lm_head,
+                w_lm = model._lm_head_weight()
+                q = F.softmax(exit_logits.float(), dim=0)  # [K, B, T]
+                n_cands = q.size(0)
+                ouro_ce = torch.zeros((), device=xb.device, dtype=torch.float32)
+                for k_i in range(n_cands):
+                    l_k, _ = chunked_weighted_linear_ce(
+                        loop_vocabs[k_i], w_lm, yb, q[k_i], ignore_index=-100
                     )
-                    total_l = total_l + mtp_l
-                    aux_l = aux_l + mtp_l.detach().float()
-                if jepa_head is not None and run_jepa:
-                    if jepa_batch_frac < 1.0 and xb.size(0) > 1:
-                        b_j = max(1, round(xb.size(0) * jepa_batch_frac))
-                        xb_j, yb_j, tp_j = xb[:b_j], yb[:b_j], trunk_partial[:b_j]
-                    else:
-                        xb_j, yb_j, tp_j = xb, yb, trunk_partial
-                    j_loss, _ = jepa_head.compute_jepa_losses(
-                        model,
-                        xb_j,
-                        yb_j,
-                        tp_j,
-                        use_fp8_lm_head=args.fp8_lm_head,
-                        return_stats=False,
-                    )
-                    total_l = total_l + j_loss
-                    aux_l = aux_l + j_loss.detach().float()
-        return total_l, ce_loss.detach().float(), aux_l
+                    ouro_ce = ouro_ce + l_k
+                valid_f = (yb != -100).float()
+                v_sum = valid_f.sum().clamp_min(1.0)
+                h_tok = -(q * q.clamp_min(1e-8).log()).sum(dim=0)
+                h_mean = (h_tok * valid_f).sum() / v_sum
+                q_bar = (q * valid_f.unsqueeze(0)).sum(dim=(1, 2)) / v_sum
+                bal_kl = (q_bar * (q_bar.clamp_min(1e-8).log() + math.log(float(n_cands)))).sum()
+                reg_l = -ouro_beta * h_mean + ouro_bal_w * bal_kl
+                total_l = ouro_ce + reg_l
+                ce_det = ouro_ce.detach().float()
+                aux_l = reg_l.detach().float()
+        else:
+            total_l, ce_det, aux_l, trunk_partial = trunk_ce_fn(xb, yb, cur_r, bmask)
+        if jepa_head is not None and run_jepa:
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                if jepa_batch_frac < 1.0 and xb.size(0) > 1:
+                    b_j = max(1, round(xb.size(0) * jepa_batch_frac))
+                    xb_j, yb_j, tp_j = xb[:b_j], yb[:b_j], trunk_partial[:b_j]
+                else:
+                    xb_j, yb_j, tp_j = xb, yb, trunk_partial
+                j_loss, _ = jepa_head.compute_jepa_losses(
+                    model,
+                    xb_j,
+                    yb_j,
+                    tp_j,
+                    use_fp8_lm_head=args.fp8_lm_head,
+                    return_stats=False,
+                )
+                total_l = total_l + j_loss
+                aux_l = aux_l + j_loss.detach().float()
+        return total_l, ce_det, aux_l
 
     t_start = time.perf_counter()
     new_tokens = 0
@@ -1161,16 +1791,38 @@ def main() -> int:
             f"window=[{swa_start_step}, {total_steps}], gram_every={args.eigen_swa_gram_every}"
         )
 
+    min_lr_ratio = (
+        float(args.min_lr_ratio)
+        if args.min_lr_ratio >= 0.0
+        else (0.02 if args.lr_schedule == "wsd" else 0.1)
+    )
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
     try:
         for step_i in range(1, total_steps + 1):
-            lr_scale = cosine_warmup_scale(step_i - 1, total_steps, args.warmup_steps, min_ratio=0.1)
+            if args.lr_schedule == "wsd":
+                lr_scale = wsd_warmup_scale(
+                    step_i - 1,
+                    total_steps,
+                    args.warmup_steps,
+                    decay_frac=args.wsd_decay_frac,
+                    min_ratio=min_lr_ratio,
+                )
+            else:
+                lr_scale = cosine_warmup_scale(
+                    step_i - 1, total_steps, args.warmup_steps, min_ratio=min_lr_ratio
+                )
             optimizer.set_lr_scale(lr_scale)
             run_jepa_step = (jepa_head is not None) and (
                 ((step_i - 1) % jepa_every == 0) or (step_i == total_steps)
             )
             if jepa_opt is not None and run_jepa_step:
                 for pg in jepa_opt.param_groups:
-                    pg["lr"] = args.lr_jepa * lr_scale
+                    pg["lr"] = float(pg.get("base_lr", args.lr_jepa)) * lr_scale
+            if plan_opt is not None:
+                for pg in plan_opt.param_groups:
+                    pg["lr"] = float(pg.get("base_lr", args.lr_plan)) * lr_scale
             if mtp_opt is not None:
                 for pg in mtp_opt.param_groups:
                     pg["lr"] = args.lr_adamw * lr_scale
@@ -1178,6 +1830,8 @@ def main() -> int:
             optimizer.zero_grad(set_to_none=True)
             if jepa_opt is not None and run_jepa_step:
                 jepa_opt.zero_grad(set_to_none=True)
+            if plan_opt is not None:
+                plan_opt.zero_grad(set_to_none=True)
             if mtp_opt is not None:
                 mtp_opt.zero_grad(set_to_none=True)
 
@@ -1193,15 +1847,22 @@ def main() -> int:
                     xb, yb, cur_r, bmask, run_jepa=run_jepa_step
                 )
                 step_ce_t = step_ce_t + ce_val / float(args.grad_accum)
-                if run_jepa_step or mtp_head is not None:
+                if run_jepa_step or mtp_head is not None or args.loop_supervise or use_ouro_train:
                     step_jepa_t = step_jepa_t + j_val / float(args.grad_accum)
                 (total_loss / args.grad_accum).backward()
                 new_tokens += int(yb.numel())
 
             gn_model = nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
             gn_jepa = (
-                nn.utils.clip_grad_norm_(jepa_head.parameters(), args.grad_clip)
+                nn.utils.clip_grad_norm_(jepa_head.non_plan_bridge_parameters(), args.grad_clip)
                 if (run_jepa_step and jepa_head is not None and jepa_opt is not None)
+                else None
+            )
+            gn_plan = (
+                nn.utils.clip_grad_norm_(
+                    [p for _, p in jepa_head.plan_bridge_named_parameters()], args.grad_clip
+                )
+                if (plan_opt is not None and jepa_head is not None)
                 else None
             )
             gn_mtp = (
@@ -1213,6 +1874,8 @@ def main() -> int:
             step_finite = torch.isfinite(step_ce_t) & torch.isfinite(step_jepa_t) & torch.isfinite(gn_model)
             if gn_jepa is not None:
                 step_finite = step_finite & torch.isfinite(gn_jepa)
+            if gn_plan is not None:
+                step_finite = step_finite & torch.isfinite(gn_plan)
             if gn_mtp is not None:
                 step_finite = step_finite & torch.isfinite(gn_mtp)
 
@@ -1224,12 +1887,15 @@ def main() -> int:
                     f"ce={float(step_ce_t.item())} jepa={float(step_jepa_t.item())} "
                     f"gn_model={float(gn_model.item())} "
                     f"gn_jepa={float(gn_jepa.item()) if gn_jepa is not None else 0.0} "
+                    f"gn_plan={float(gn_plan.item()) if gn_plan is not None else 0.0} "
                     f"gn_mtp={float(gn_mtp.item()) if gn_mtp is not None else 0.0} -> skipping step",
                     flush=True,
                 )
                 optimizer.zero_grad(set_to_none=True)
                 if jepa_opt is not None and run_jepa_step:
                     jepa_opt.zero_grad(set_to_none=True)
+                if plan_opt is not None:
+                    plan_opt.zero_grad(set_to_none=True)
                 if mtp_opt is not None:
                     mtp_opt.zero_grad(set_to_none=True)
                 if nonfinite_streak >= 3 or total_nonfinite >= 10:
@@ -1263,6 +1929,8 @@ def main() -> int:
             if eigen_swa is not None:
                 eigen_swa.update_weights(model, step=step_i)
 
+            if plan_opt is not None:
+                plan_opt.step()
             if run_jepa_step and jepa_head is not None and jepa_opt is not None:
                 jepa_opt.step()
                 jepa_head.ema_update_()
@@ -1272,7 +1940,7 @@ def main() -> int:
             if need_log:
                 step_ce = float(step_ce_t.item())
                 ce_ema = step_ce if step_i == 1 else (0.95 * ce_ema + 0.05 * step_ce)
-                if run_jepa_step or mtp_head is not None:
+                if run_jepa_step or mtp_head is not None or args.loop_supervise or use_ouro_train:
                     step_jepa = float(step_jepa_t.item())
                     jepa_ema = step_jepa if (step_i == 1 or jepa_ema == 0.0) else (0.95 * jepa_ema + 0.05 * step_jepa)
                 elapsed = max(1e-3, time.perf_counter() - t_start)
@@ -1282,6 +1950,7 @@ def main() -> int:
                     "step": step_i,
                     "new_tokens": new_tokens,
                     "total_tokens": seed_tokens + new_tokens,
+                    "elapsed_sec": round(elapsed, 2),
                     "r": cur_r,
                     "ce": round(step_ce, 4),
                     "ce_ema": round(ce_ema, 4),
@@ -1294,25 +1963,48 @@ def main() -> int:
                     lf.write(json.dumps(rec) + "\n")
                 print(
                     f"  step={step_i:6d}/{total_steps} | +{new_tokens/1e6:7.2f}M tok | "
-                    f"R={cur_r} | ce={ce_ema:.4f} | jepa={jepa_ema:.4f} | "
+                    f"R={cur_r} | ce={ce_ema:.4f} | aux={jepa_ema:.4f} | "
                     f"{tps/1e3:6.1f}k tok/s | moe={moe_s} | {elapsed/60:.1f}m",
                     flush=True,
                 )
 
             if args.eval_every > 0 and (step_i % args.eval_every == 0 or step_i == total_steps):
-                val_r2 = evaluate_domains(model, eval_data, device=device, n_loops=2)
-                val_r3 = evaluate_domains(model, eval_data, device=device, n_loops=3)
+                eval_elapsed = max(1e-3, time.perf_counter() - t_start)
+                val_r2 = evaluate_domains(model, eval_data, device=device, n_loops=2, loop_plan_fn=loop_plan_fn)
+                val_r3 = evaluate_domains(model, eval_data, device=device, n_loops=3, loop_plan_fn=loop_plan_fn)
+                val_r4 = (
+                    evaluate_domains(model, eval_data, device=device, n_loops=4, loop_plan_fn=loop_plan_fn)
+                    if step_i == total_steps
+                    else None
+                )
                 last_val_r2 = val_r2
                 cur_val_loss = float(val_r2.get("mean", {}).get("loss", float("inf")))
                 if cur_val_loss < best_val_r2_loss:
                     best_val_r2_loss = cur_val_loss
+                peak_gb = (
+                    round(torch.cuda.max_memory_allocated(device) / (1024**3), 2)
+                    if device.type == "cuda"
+                    else 0.0
+                )
+                r4_str = f" | R4={val_r4.get('mean')}" if val_r4 is not None else ""
                 print(
-                    f"  [EVAL step={step_i}] R2={val_r2.get('mean')} | R3={val_r3.get('mean')} | "
+                    f"  [EVAL step={step_i} t={eval_elapsed:.1f}s peak={peak_gb:.2f}GB] "
+                    f"R2={val_r2.get('mean')} | R3={val_r3.get('mean')}{r4_str} | "
                     f"domains_R2={ {k: v['loss'] for k, v in val_r2.items() if k != 'mean'} }",
                     flush=True,
                 )
+                eval_rec: dict[str, Any] = {
+                    "eval_step": step_i,
+                    "new_tokens": new_tokens,
+                    "elapsed_sec": round(eval_elapsed, 2),
+                    "peak_vram_gb": peak_gb,
+                    "val_r2": val_r2,
+                    "val_r3": val_r3,
+                }
+                if val_r4 is not None:
+                    eval_rec["val_r4"] = val_r4
                 with log_path.open("a", encoding="utf-8") as lf:
-                    lf.write(json.dumps({"eval_step": step_i, "val_r2": val_r2, "val_r3": val_r3}) + "\n")
+                    lf.write(json.dumps(eval_rec) + "\n")
                 if (
                     args.max_val_regression > 0.0
                     and math.isfinite(best_val_r2_loss)
@@ -1340,25 +2032,63 @@ def main() -> int:
                 optimizer,
                 rms_strength=args.eigen_swa_rms_strength,
             )
-            val_r2_swa = evaluate_domains(model, eval_data, device=device, n_loops=2)
-            val_r3_swa = evaluate_domains(model, eval_data, device=device, n_loops=3)
+            val_r2_swa = evaluate_domains(model, eval_data, device=device, n_loops=2, loop_plan_fn=loop_plan_fn)
+            val_r3_swa = evaluate_domains(model, eval_data, device=device, n_loops=3, loop_plan_fn=loop_plan_fn)
+            val_r4_swa = evaluate_domains(model, eval_data, device=device, n_loops=4, loop_plan_fn=loop_plan_fn)
+            val_ouro_swa = (
+                evaluate_ouro_adaptive(
+                    model,
+                    eval_data,
+                    device=device,
+                    max_loops=4,
+                    min_loop=ouro_min_r,
+                    loop_plan_fn=loop_plan_fn,
+                )
+                if model.ouro_exit_gate is not None
+                else None
+            )
+            reasoning_swa: dict[str, Any] | None = None
+            if reasoning_suite is not None:
+                reasoning_swa = {
+                    f"R{r_pr}": evaluate_reasoning_probes(
+                        model, reasoning_suite, device=device, n_loops=r_pr, loop_plan_fn=loop_plan_fn
+                    )
+                    for r_pr in (2, 3, 4)
+                }
             last_val_r2 = val_r2_swa
+            final_elapsed = max(1e-3, time.perf_counter() - t_start)
+            peak_gb = (
+                round(torch.cuda.max_memory_allocated(device) / (1024**3), 2)
+                if device.type == "cuda"
+                else 0.0
+            )
+            ouro_str = f" | OURO={val_ouro_swa.get('mean')}" if val_ouro_swa is not None else ""
+            reas_str = (
+                " | REAS="
+                + "/".join(f"{k}:{v['mean']['acc']:.1f}%" for k, v in reasoning_swa.items())
+                if reasoning_swa is not None
+                else ""
+            )
             print(
-                f"  [EIGEN-SWA APPLIED] stats={swa_stats} | "
-                f"R2={val_r2_swa.get('mean')} | R3={val_r3_swa.get('mean')}",
+                f"  [EIGEN-SWA APPLIED t={final_elapsed:.1f}s peak={peak_gb:.2f}GB] stats={swa_stats} | "
+                f"R2={val_r2_swa.get('mean')} | R3={val_r3_swa.get('mean')} | R4={val_r4_swa.get('mean')}"
+                f"{ouro_str}{reas_str}",
                 flush=True,
             )
+            swa_rec: dict[str, Any] = {
+                "eigen_swa": swa_stats,
+                "elapsed_sec": round(final_elapsed, 2),
+                "peak_vram_gb": peak_gb,
+                "val_r2_swa": val_r2_swa,
+                "val_r3_swa": val_r3_swa,
+                "val_r4_swa": val_r4_swa,
+            }
+            if val_ouro_swa is not None:
+                swa_rec["val_ouro_swa"] = val_ouro_swa
+            if reasoning_swa is not None:
+                swa_rec["reasoning_swa"] = reasoning_swa
             with log_path.open("a", encoding="utf-8") as lf:
-                lf.write(
-                    json.dumps(
-                        {
-                            "eigen_swa": swa_stats,
-                            "val_r2_swa": val_r2_swa,
-                            "val_r3_swa": val_r3_swa,
-                        }
-                    )
-                    + "\n"
-                )
+                lf.write(json.dumps(swa_rec) + "\n")
 
         save_and_maybe_push(total_steps, new_tokens, last_val_r2)
     finally:

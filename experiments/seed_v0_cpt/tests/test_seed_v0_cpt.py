@@ -1499,3 +1499,366 @@ def test_tier1_compute_multipliers_zero_shock_fused_kv_growth_and_normuon(tmp_pa
     opt.step()
     assert all(torch.isfinite(p).all() for p in model.parameters())
 
+
+def test_tier2_compute_multipliers_split_moe_loop_sup_jepa_bridge_and_wsd(tmp_path: Path) -> None:
+    """Verify zero-shock Fine-Grained MoE split, Deep-Loop Supervision, Closed-Loop JEPA Plan Bridge, and WSD."""
+    torch = pytest.importorskip("torch")
+    from experiments.seed_v0_cpt.geometry import teleport_quat_gp_
+    from experiments.seed_v0_cpt.jepa import MultiSpanJepaConfig, MultiSpanJepaHead
+    from experiments.seed_v0_cpt.model import SeedV0Config, SeedV0Model, SparseQuatMoE
+    from experiments.seed_v0_cpt.optim import BatchedMuonAdamW
+    from experiments.seed_v0_cpt.train_cpt import wsd_warmup_scale
+
+    torch.manual_seed(77)
+    cfg = SeedV0Config(
+        vocab_size=256,
+        d_vocab=32,
+        n_vocab_rings=2,
+        n_rings=2,
+        d_ring=32,
+        n_layers=6,
+        n_blocks=3,
+        n_heads=4,
+        n_kv_heads=2,
+        n_head_groups=1,
+        k_hub=1,
+        d_hub=16,
+        n_experts=4,
+        active_k=1,
+        d_exp=32,
+        max_seq_len=32,
+        mlp_mode="quat_gp",
+        n_preamble=1,
+        n_core=2,
+        n_coda=1,
+        n_loops=2,
+        use_canon_conv=True,
+        use_x0_residual=True,
+        use_backout=True,
+        use_mhc=True,
+    )
+    model = SeedV0Model(cfg)
+    model.eval()
+    x = torch.randint(0, cfg.vocab_size, (4, 16))
+    y = torch.randint(0, cfg.vocab_size, (4, 16))
+
+    # 1. Deep-Loop Supervision: early_h_vocab from R=3 must match full run_trunk(n_loops=2) identically
+    with torch.no_grad():
+        hv_r2_ref, _ = model.run_trunk(x[:2], n_loops=2)
+        hv_r3, _, hv_early = model.run_trunk(
+            x, n_loops=3, return_early_vocab=True, early_batch_size=2
+        )
+        assert hv_early is not None and hv_early.shape == hv_r2_ref.shape
+        assert float((hv_early - hv_r2_ref).abs().max().item()) < 1e-5
+        assert hv_r3.shape == (4, 16, cfg.d_vocab * cfg.n_vocab_rings)
+
+    # 2. Closed-Loop JEPA Plan Bridge: exact 0.0 Step-0 drift, strict causality, Step-1 wakeup, SafeTensors roundtrip
+    jepa = MultiSpanJepaHead(MultiSpanJepaConfig(d_model=model.d_model, d_vocab=model.d_vocab, d_jepa=32, d_act=16))
+    assert jepa.attach_plan_bridge_(cfg.n_rings, cfg.d_ring)
+    jepa.eval()
+    with torch.no_grad():
+        lg_base_r2, _ = model(x, return_logits=True, n_loops=2)
+        lg_plan_r2, _ = model(x, return_logits=True, n_loops=2, loop_plan_fn=jepa.compute_loop_plan_delta)
+        assert lg_base_r2 is not None and lg_plan_r2 is not None
+        assert float((lg_base_r2 - lg_plan_r2).abs().max().item()) == 0.0
+
+        # Non-zero plan_alphas must preserve strict causality (mutating token pos=8 cannot affect pos < 8)
+        assert jepa.plan_alphas is not None
+        for a in jepa.plan_alphas:
+            a.fill_(0.5)
+        x_mut = x.clone()
+        x_mut[:, 8:] = (x_mut[:, 8:] + 13) % cfg.vocab_size
+        lg_a, _ = model(x, return_logits=True, n_loops=2, loop_plan_fn=jepa.compute_loop_plan_delta)
+        lg_b, _ = model(x_mut, return_logits=True, n_loops=2, loop_plan_fn=jepa.compute_loop_plan_delta)
+        assert lg_a is not None and lg_b is not None
+        assert float((lg_a[:, :8] - lg_b[:, :8]).abs().max().item()) < 1e-6
+        assert float((lg_a[:, 8:] - lg_b[:, 8:]).abs().max().item()) > 1e-4
+
+        # Reset gates to 0.0 and verify Step-1 CE gradient wakes plan_alphas without touching block_predictor
+        for a in jepa.plan_alphas:
+            a.zero_()
+    model.train()
+    jepa.train()
+    model.zero_grad(set_to_none=True)
+    jepa.zero_grad(set_to_none=True)
+    _, loss_pb = model(x, targets=y, return_logits=False, n_loops=2, loop_plan_fn=jepa.compute_loop_plan_delta)
+    assert loss_pb is not None and torch.isfinite(loss_pb)
+    loss_pb.backward()
+    assert jepa.plan_alphas is not None
+    assert any(a.grad is not None and float(a.grad.abs().max().item()) > 0.0 for a in jepa.plan_alphas)
+    assert all(p.grad is None for p in jepa.block_predictor.parameters())
+
+    # SafeTensors roundtrip for JEPA head with plan bridge
+    jepa_dir = tmp_path / "jepa_pb"
+    jepa.save_safetensors(jepa_dir)
+    jepa_rel = MultiSpanJepaHead.load_safetensors(jepa_dir)
+    assert jepa_rel.cfg.use_plan_bridge and jepa_rel.plan_proj is not None
+
+    # 3. Fine-Grained Zero-Shock MoE Split (4x32 top-1 -> 8x16 top-2): exact Step-0 parity + Step-1 router separation
+    model.eval()
+    expert_params_before = sum(
+        sum(p.numel() for p in ly.moe.experts.parameters())
+        for ly in model.all_layers()
+        if isinstance(ly.moe, SparseQuatMoE)
+    )
+    with torch.no_grad():
+        lg_before_split, _ = model(x, return_logits=True, n_loops=2)
+    n_split_layers = model.split_experts_(2)
+    assert n_split_layers == len(model.all_layers())
+    assert model.cfg.n_experts == 8 and model.cfg.active_k == 2 and model.cfg.d_exp == 16
+    expert_params_after = sum(
+        sum(p.numel() for p in ly.moe.experts.parameters())
+        for ly in model.all_layers()
+        if isinstance(ly.moe, SparseQuatMoE)
+    )
+    assert expert_params_after == expert_params_before
+    with torch.no_grad():
+        lg_after_split, _ = model(x, return_logits=True, n_loops=2)
+    assert lg_before_split is not None and lg_after_split is not None
+    assert float((lg_before_split - lg_after_split).abs().max().item()) < 2e-5
+
+    # Step-1 backward must break sibling router symmetry immediately (opposite-sign non-zero grads)
+    model.train()
+    opt = BatchedMuonAdamW(model, use_normuon=True, cautious_wd=True)
+    opt.zero_grad(set_to_none=True)
+    _, loss_sp = model(x, targets=y, return_logits=False, n_loops=2)
+    assert loss_sp is not None and torch.isfinite(loss_sp)
+    loss_sp.backward()
+    moe0 = model.all_layers()[0].moe
+    assert isinstance(moe0, SparseQuatMoE)
+    rg = moe0.router_rings[0].grad
+    assert rg is not None
+    assert any(float((rg[2 * e] - rg[2 * e + 1]).abs().max().item()) > 1e-6 for e in range(4))
+    opt.step()
+    model.update_moe_load_balance_()
+    tp_stats = teleport_quat_gp_(model, opt, alpha=0.5)
+    assert tp_stats["n_experts"] > 0
+
+    # SafeTensors save/load roundtrip for split MoE checkpoint
+    sp_dir = tmp_path / "split_moe"
+    model.eval()
+    with torch.no_grad():
+        lg_sp_save, _ = model(x, return_logits=True, n_loops=2)
+    model.save_safetensors_dir(sp_dir, tag="split", stage="test", tokens_seen=1, step=1)
+    m_rel, _ = SeedV0Model.load_safetensors_dir(sp_dir, load_engrams=False)
+    m_rel.eval()
+    assert m_rel.cfg.n_experts == 8 and m_rel.cfg.active_k == 2 and m_rel.cfg.d_exp == 16
+    with torch.no_grad():
+        lg_sp_rel, _ = m_rel(x, return_logits=True, n_loops=2)
+    assert lg_sp_save is not None and lg_sp_rel is not None
+    assert float((lg_sp_save - lg_sp_rel).abs().max().item()) < 1e-6
+
+    # 4. WSD schedule curve check
+    assert abs(wsd_warmup_scale(0, 1000, 100) - 0.01) < 1e-6
+    assert abs(wsd_warmup_scale(100, 1000, 100, decay_frac=0.15) - 1.0) < 1e-6
+    assert abs(wsd_warmup_scale(849, 1000, 100, decay_frac=0.15) - 1.0) < 1e-6
+    assert wsd_warmup_scale(925, 1000, 100, decay_frac=0.15, min_ratio=0.02) < 0.4
+    assert abs(wsd_warmup_scale(1000, 1000, 100, decay_frac=0.15, min_ratio=0.02) - 0.02) < 1e-6
+
+    # 5. Round-2 additions: early_min_loops=3, multi-horizon JEPA bridge, orthogonal split, skip-bigram Engram, selective CE
+    from experiments.seed_v0_cpt.engram import EngramBank, EngramBankSpec
+    from experiments.seed_v0_cpt.kernels import chunked_linear_ce
+
+    model.eval()
+    with torch.no_grad():
+        _, _, eh_none = model.run_trunk(x, n_loops=2, return_early_vocab=True, early_min_loops=3)
+        assert eh_none is None
+        _, _, eh_ok = model.run_trunk(x, n_loops=3, return_early_vocab=True, early_min_loops=3)
+        assert eh_ok is not None
+
+    jepa_mh = MultiSpanJepaHead(MultiSpanJepaConfig(d_model=model.d_model, d_vocab=model.d_vocab, d_jepa=32, d_act=16))
+    assert jepa_mh.attach_plan_bridge_(cfg.n_rings, cfg.d_ring, multi_horizon=True)
+    assert jepa_mh.cfg.plan_multi_horizon and len(jepa_mh.plan_bridge_named_parameters()) > 0
+    with torch.no_grad():
+        lg_mh0, _ = model(x, return_logits=True, n_loops=3)
+        lg_mh1, _ = model(x, return_logits=True, n_loops=3, loop_plan_fn=jepa_mh.compute_loop_plan_delta)
+        assert lg_mh0 is not None and lg_mh1 is not None
+        assert float((lg_mh0 - lg_mh1).abs().max().item()) == 0.0
+
+    # Skip-bigram Engram ((0,2)+(0,3)) zero-shock attach
+    with torch.no_grad():
+        lg_pre_skip, _ = model(x, return_logits=True, n_loops=2)
+    skip_bank = EngramBank(
+        EngramBankSpec(name="skip_bigram", ngrams=((0, 2), (0, 3)), n_heads=2, n_buckets=128, d_head=8, alpha_init=0.0),
+        n_rings=cfg.n_rings,
+        d_ring=cfg.d_ring,
+        n_sites=len(cfg.engram_sites),
+    )
+    model.attach_engram_bank_(skip_bank, zero_init=True)
+    with torch.no_grad():
+        lg_post_skip, _ = model(x, return_logits=True, n_loops=2)
+    assert lg_pre_skip is not None and lg_post_skip is not None
+    assert float((lg_pre_skip - lg_post_skip).abs().max().item()) == 0.0
+
+    # Selective Bandpass Cut-CE forward + backward finite check (deterministic keep_easy=0.0)
+    x_ce = torch.randn(32, 32, requires_grad=True)
+    w_ce = torch.randn(128, 32, requires_grad=True)
+    y_ce = torch.randint(0, 128, (32,))
+    loss_sel = chunked_linear_ce(x_ce, w_ce, y_ce, select_min_nll=0.2, select_max_nll=10.0, select_easy_keep=0.0)
+    assert torch.isfinite(loss_sel)
+    loss_sel.backward()
+    assert x_ce.grad is not None and torch.isfinite(x_ce.grad).all()
+    assert w_ce.grad is not None and torch.isfinite(w_ce.grad).all()
+
+    # Orthogonal sibling split perturbation preserves zero-mean direction and immediately separates siblings
+    m_orth = SeedV0Model(cfg)
+    m_orth.split_experts_(2, router_noise_std=0.06)
+    moe_o = m_orth.all_layers()[0].moe
+    assert isinstance(moe_o, SparseQuatMoE)
+    rn = torch.nn.functional.normalize(moe_o.router_rings[0].float(), dim=-1)
+    sib_cos = (rn[0::2] * rn[1::2]).sum(dim=-1)
+    assert float(sib_cos.max().item()) < 0.999 and float(sib_cos.min().item()) > 0.95
+
+
+def test_tier3_huginn_prelude_ouro_exit_weighted_ce_and_sluice(tmp_path: Path) -> None:
+    """Verify Huginn Prelude Injection (0.0 drift), Ouro Weighted-Exit, chunked weighted CE parity, and Sluice filter."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("safetensors")
+    import math
+
+    import torch.nn.functional as F
+
+    from experiments.seed_v0_cpt.kernels import chunked_weighted_linear_ce
+    from experiments.seed_v0_cpt.model import SeedV0Config, SeedV0Model
+    from experiments.seed_v0_cpt.optim import BatchedMuonAdamW
+    from experiments.seed_v0_cpt.train_cpt import filter_sluice_batch
+
+    # 1. Exact analytical value + gradient parity for chunked_weighted_linear_ce (dx, dw, d_weights)
+    torch.manual_seed(7)
+    x1 = torch.randn(4, 16, 32, requires_grad=True)
+    w1 = torch.randn(128, 32, requires_grad=True)
+    tw1 = torch.rand(4, 16, requires_grad=True)
+    y = torch.randint(0, 128, (4, 16))
+    y[0, :3] = -100
+
+    x2 = x1.detach().clone().requires_grad_(True)
+    w2 = w1.detach().clone().requires_grad_(True)
+    tw2 = tw1.detach().clone().requires_grad_(True)
+
+    loss_chk, nll_chk = chunked_weighted_linear_ce(x1, w1, y, tw1, ignore_index=-100, chunk_size=13)
+    loss_chk.backward()
+
+    logits_ref = F.linear(x2, w2).float()
+    nll_ref = F.cross_entropy(
+        logits_ref.reshape(-1, 128), y.reshape(-1), ignore_index=-100, reduction="none"
+    ).reshape(4, 16)
+    valid = y != -100
+    nll_ref = torch.where(valid, nll_ref, torch.zeros_like(nll_ref))
+    loss_ref = (nll_ref * tw2).sum() / valid.float().sum().clamp_min(1.0)
+    loss_ref.backward()
+
+    assert abs(float(loss_chk.item()) - float(loss_ref.item())) < 1e-5
+    assert float((nll_chk - nll_ref.detach()).abs().max().item()) < 1e-5
+    assert x1.grad is not None and x2.grad is not None
+    assert w1.grad is not None and w2.grad is not None
+    assert tw1.grad is not None and tw2.grad is not None
+    assert float((x1.grad - x2.grad).abs().max().item()) < 1e-5
+    assert float((w1.grad - w2.grad).abs().max().item()) < 1e-5
+    assert float((tw1.grad - tw2.grad).abs().max().item()) < 1e-5
+
+    # 2. Huginn Prelude Injector: exact 0.0 Step-0 drift + backward grads + width growth + checkpoint roundtrip
+    cfg = SeedV0Config(
+        vocab_size=128,
+        d_vocab=16,
+        n_vocab_rings=2,
+        n_rings=1,
+        d_ring=32,
+        n_heads=2,
+        n_kv_heads=1,
+        k_hub=1,
+        d_hub=16,
+        n_experts=4,
+        active_k=1,
+        d_exp=32,
+        max_seq_len=32,
+        n_preamble=1,
+        n_core=2,
+        n_coda=1,
+        n_loops=2,
+        max_loop_adapters=4,
+        use_backout=True,
+    )
+    model = SeedV0Model(cfg)
+    xb = torch.randint(0, 128, (2, 16))
+    yb = torch.randint(0, 128, (2, 16))
+
+    model.eval()
+    with torch.no_grad():
+        lg_base_r3, _ = model(xb, return_logits=True, n_loops=3)
+    assert model.attach_loop_prelude_()
+    assert model.attach_ouro_exit_gate_()
+    with torch.no_grad():
+        lg_post_r3, _ = model(xb, return_logits=True, n_loops=3)
+    assert lg_base_r3 is not None and lg_post_r3 is not None
+    assert float((lg_base_r3 - lg_post_r3).abs().max().item()) == 0.0
+
+    # 3. Ouro Per-Token Weighted-Exit forward/backward + optimizer routing check
+    model.train()
+    opt = BatchedMuonAdamW(model, use_normuon=True, cautious_wd=True)
+    # Verify alpha_exit_proj & alpha_pre_loops landed in gate AdamW group (not muon_2d!)
+    gate_ids = {id(p) for pg in opt.param_groups if pg.get("tag") == "gate" for p in pg["params"]}
+    assert model.loop_prelude is not None and model.ouro_exit_gate is not None
+    assert id(model.loop_prelude.alpha_pre_loops[1][0]) in gate_ids
+    assert id(model.ouro_exit_gate.alpha_exit_proj[0].weight) in gate_ids
+
+    opt.zero_grad(set_to_none=True)
+    _, _, loop_vocabs, exit_logits = model.run_trunk(
+        xb, n_loops=4, return_loop_vocabs=True, loop_vocab_min_r=2
+    )
+    assert loop_vocabs.shape == (3, 2, 16, model.d_vocab)
+    assert exit_logits.shape == (3, 2, 16)
+    q = F.softmax(exit_logits.float(), dim=0)
+    w_lm = model._lm_head_weight()
+    ouro_ce = sum(
+        chunked_weighted_linear_ce(loop_vocabs[k], w_lm, yb, q[k])[0] for k in range(3)
+    )
+    h_mean = -(q * q.clamp_min(1e-8).log()).sum(dim=0).mean()
+    q_bar = q.mean(dim=(1, 2))
+    bal_kl = (q_bar * (q_bar.clamp_min(1e-8).log() + math.log(3.0))).sum()
+    total = ouro_ce - 0.04 * h_mean + 0.02 * bal_kl
+    assert torch.isfinite(total)
+    total.backward()
+    assert model.loop_prelude.alpha_pre_loops[1][0].grad is not None
+    assert float(model.loop_prelude.alpha_pre_loops[1][0].grad.abs().max().item()) > 0.0
+    assert model.ouro_exit_gate.alpha_exit_proj[0].weight.grad is not None
+    assert float(model.ouro_exit_gate.alpha_exit_proj[0].weight.grad.abs().max().item()) > 0.0
+    opt.step()
+
+    # Width growth + SafeTensors roundtrip preserve Huginn + Ouro cleanly
+    assert model.grow_width_(1, optimizer=opt)
+    assert model.loop_prelude.n_rings == 2 and model.ouro_exit_gate.n_rings == 2
+    model.eval()
+    with torch.no_grad():
+        _, _, lv_save, el_save = model.run_trunk(xb, n_loops=3, return_loop_vocabs=True, loop_vocab_min_r=2)
+    out_d = tmp_path / "huginn_ouro"
+    model.save_safetensors_dir(out_d, tag="ho", stage="test", tokens_seen=1, step=1)
+    m_rel, _ = SeedV0Model.load_safetensors_dir(out_d, load_engrams=False)
+    m_rel.eval()
+    assert m_rel.loop_prelude is not None and m_rel.ouro_exit_gate is not None
+    with torch.no_grad():
+        _, _, lv_rel, el_rel = m_rel.run_trunk(xb, n_loops=3, return_loop_vocabs=True, loop_vocab_min_r=2)
+    assert float((lv_save - lv_rel).abs().max().item()) < 1e-6
+    assert float((el_save - el_rel).abs().max().item()) < 1e-6
+
+    # 4. Sluice metadata filter drops Incompressible and keeps top density docs
+    texts = [f"doc_{i}" for i in range(10)]
+    dvals = [0.1, 2.5, 0.2, 2.1, 0.3, 1.9, 0.4, 2.3, 0.5, 1.8]
+    ic = [0.0, 1.0, -0.5, 0.8, 0.0, 0.7, -0.1, 0.9, 0.0, 0.6]
+    boil = [0.3, 0.0, 0.2, 0.1, 0.2, 0.1, 0.3, 0.0, 0.2, 0.1]
+    regimes = ["Standard", "Incompressible", "Standard", "Goldilocks", "Standard", "Goldilocks", "Incompressible", "Goldilocks", "Standard", "Goldilocks"]
+    kept = filter_sluice_batch(
+        texts,
+        data_values=dvals,
+        ic_drops=ic,
+        boil_fracs=boil,
+        regimes=regimes,
+        top_frac=0.5,
+        exclude_incompressible=True,
+        min_keep=2,
+    )
+    assert "doc_1" not in kept and "doc_6" not in kept  # Incompressible excluded
+    assert kept == ["doc_7", "doc_3", "doc_5", "doc_9"]
+
+
+
+

@@ -30,17 +30,38 @@ def cut_linear_ce_torch_ref(
     targets: Any,
     *,
     ignore_index: int = -100,
+    select_min_nll: float = 0.0,
+    select_max_nll: float = 0.0,
+    select_easy_keep: float = 1.0,
 ) -> Any:
-    """Exact float32-accumulated PyTorch reference for Linear + Cross-Entropy."""
+    """Exact float32-accumulated PyTorch reference for Linear + Cross-Entropy (with optional selective token masking)."""
     x_2d = x.reshape(-1, x.shape[-1])
     y_1d = targets.reshape(-1).long()
     logits = torch.nn.functional.linear(x_2d.float(), weight.float())
-    valid = y_1d != ignore_index
-    n_valid = valid.sum().float()
-    loss_sum = torch.nn.functional.cross_entropy(
-        logits, y_1d, ignore_index=ignore_index, reduction="sum"
+    tok_loss = torch.nn.functional.cross_entropy(
+        logits, y_1d, ignore_index=ignore_index, reduction="none"
     )
-    return torch.where(n_valid > 0, loss_sum / n_valid.clamp_min(1.0), torch.zeros_like(loss_sum))
+    valid = y_1d != ignore_index
+    if select_min_nll > 0.0 or select_max_nll > 0.0:
+        tl_det = tok_loss.detach()
+        keep = valid
+        if select_min_nll > 0.0:
+            is_easy = tl_det < float(select_min_nll)
+            if select_easy_keep <= 0.0:
+                keep = keep & (~is_easy)
+            elif select_easy_keep < 1.0:
+                keep_easy = torch.rand_like(tl_det) < float(select_easy_keep)
+                keep = keep & ((~is_easy) | keep_easy)
+        if select_max_nll > 0.0:
+            keep = keep & (tl_det <= float(select_max_nll))
+        # Fall back cleanly to all valid tokens if every token was filtered out
+        n_kept = keep.sum()
+        keep = torch.where(n_kept > 0, keep, valid)
+    else:
+        keep = valid
+    n_keep = keep.sum().float()
+    loss_sum = torch.where(keep, tok_loss, torch.zeros_like(tok_loss)).sum()
+    return torch.where(n_keep > 0, loss_sum / n_keep.clamp_min(1.0), torch.zeros_like(loss_sum))
 
 
 if HAS_TRITON:
@@ -886,6 +907,135 @@ if HAS_TRITON:
         _cut_linear_ce_bf16_autograd_bwd, setup_context=_cut_linear_ce_bf16_setup_ctx
     )
 
+    @torch.library.custom_op("model1::cut_linear_ce_sel_bf16_fwd", mutates_args=())
+    def _cut_linear_ce_sel_bf16_fwd_op(
+        x_2d: torch.Tensor,
+        weight: torch.Tensor,
+        targets_1d: torch.Tensor,
+        ignore_index: int,
+        select_min_nll: float,
+        select_max_nll: float,
+        select_easy_keep: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        x_c = x_2d.contiguous()
+        w_c = weight.to(x_c.dtype).contiguous()
+        y_l = targets_1d.to(torch.int64).contiguous()
+        n_tok, d_in = x_c.shape
+        v_size = w_c.shape[0]
+        device = x_c.device
+
+        lse = torch.empty((n_tok,), device=device, dtype=torch.float32)
+        if d_in <= 256:
+            d_pad = max(16, triton.next_power_of_2(d_in))
+            unit = torch.ones((), device=device, dtype=torch.float32)
+            _cce_fwd_lse_hoisted_kernel[lambda meta: (triton.cdiv(n_tok, meta["BLOCK_M"]),)](
+                x_c,
+                w_c,
+                unit,
+                lse,
+                x_c.stride(0),
+                w_c.stride(0),
+                n_tok,
+                v_size,
+                D=d_in,
+                D_PAD=d_pad,
+                N_BUCKET=_size_bucket(n_tok),
+                V_BUCKET=_size_bucket(v_size),
+                IS_FP8=False,
+            )
+        else:
+            _cce_fwd_lse_tiled_kernel[(triton.cdiv(n_tok, 128),)](
+                x_c,
+                w_c,
+                lse,
+                x_c.stride(0),
+                w_c.stride(0),
+                n_tok,
+                v_size,
+                D=d_in,
+                BLOCK_M=128,
+                BLOCK_N=128,
+                BLOCK_K=64,
+                num_warps=4,
+                num_stages=3,
+            )
+
+        tok_loss = torch.empty((n_tok,), device=device, dtype=torch.float32)
+        blk_k = min(128, max(32, triton.next_power_of_2(d_in)))
+        _cce_tgt_loss_kernel[(triton.cdiv(n_tok, 64),)](
+            x_c,
+            w_c,
+            y_l,
+            lse,
+            tok_loss,
+            x_c.stride(0),
+            w_c.stride(0),
+            n_tok,
+            D=d_in,
+            ignore_index=int(ignore_index),
+            BLOCK_M=64,
+            BLOCK_K=blk_k,
+            num_warps=4,
+        )
+        valid = y_l != ignore_index
+        keep = valid
+        if select_min_nll > 0.0:
+            is_easy = tok_loss < float(select_min_nll)
+            if select_easy_keep <= 0.0:
+                keep = keep & (~is_easy)
+            elif select_easy_keep < 1.0:
+                keep = keep & ((~is_easy) | (torch.rand_like(tok_loss) < float(select_easy_keep)))
+        if select_max_nll > 0.0:
+            keep = keep & (tok_loss <= float(select_max_nll))
+        n_kept = keep.sum()
+        keep = torch.where(n_kept > 0, keep, valid)
+        y_eff = torch.where(keep, y_l, torch.full_like(y_l, int(ignore_index)))
+        n_final = keep.sum().to(torch.float32)
+        inv_n = torch.where(n_final > 0, 1.0 / n_final.clamp_min(1.0), torch.zeros_like(n_final))
+        loss = torch.where(keep, tok_loss, torch.zeros_like(tok_loss)).sum() * inv_n
+        return loss, lse, inv_n, y_eff
+
+    @_cut_linear_ce_sel_bf16_fwd_op.register_fake
+    def _cut_linear_ce_sel_bf16_fwd_fake(
+        x_2d: torch.Tensor,
+        weight: torch.Tensor,
+        targets_1d: torch.Tensor,
+        ignore_index: int,
+        select_min_nll: float,
+        select_max_nll: float,
+        select_easy_keep: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        _ = (weight, ignore_index, select_min_nll, select_max_nll, select_easy_keep)
+        dev = x_2d.device
+        return (
+            torch.empty((), device=dev, dtype=torch.float32),
+            torch.empty((x_2d.shape[0],), device=dev, dtype=torch.float32),
+            torch.empty((), device=dev, dtype=torch.float32),
+            torch.empty((targets_1d.shape[0],), device=dev, dtype=torch.int64),
+        )
+
+    def _cut_linear_ce_sel_bf16_setup_ctx(ctx: Any, inputs: Any, output: Any) -> None:
+        x_2d, weight, _targets_1d, ignore_index, _mn, _mx, _ek = inputs
+        _loss, lse, inv_n, y_eff = output
+        ctx.mark_non_differentiable(lse, inv_n, y_eff)
+        ctx.save_for_backward(x_2d, weight, y_eff, lse, inv_n)
+        ctx.ignore_index = int(ignore_index)
+
+    def _cut_linear_ce_sel_bf16_autograd_bwd(
+        ctx: Any, grad_out: Any, _g_lse: Any, _g_inv_n: Any, _g_yeff: Any
+    ) -> tuple[Any, Any, None, None, None, None, None]:
+        x_2d, weight, y_eff, lse, inv_n = ctx.saved_tensors
+        need_dx = bool(ctx.needs_input_grad[0])
+        need_dw = bool(ctx.needs_input_grad[1])
+        dx, dw = _cut_linear_ce_bf16_bwd_op(
+            grad_out, x_2d, weight, y_eff, lse, inv_n, ctx.ignore_index, need_dx, need_dw
+        )
+        return (dx if need_dx else None), (dw if need_dw else None), None, None, None, None, None
+
+    _cut_linear_ce_sel_bf16_fwd_op.register_autograd(
+        _cut_linear_ce_sel_bf16_autograd_bwd, setup_context=_cut_linear_ce_sel_bf16_setup_ctx
+    )
+
     @torch.library.custom_op("model1::cut_linear_ce_fp8_fwd", mutates_args=())
     def _cut_linear_ce_fp8_fwd_op(
         x_2d: torch.Tensor,
@@ -1083,13 +1233,17 @@ def cut_linear_ce_triton(
     *,
     ignore_index: int = -100,
     use_fp8: bool = False,
+    select_min_nll: float = 0.0,
+    select_max_nll: float = 0.0,
+    select_easy_keep: float = 1.0,
 ) -> Any:
-    """Blackwell zero-HBM Triton Cut Cross-Entropy with exact PyTorch fallback."""
+    """Blackwell zero-HBM Triton Cut Cross-Entropy with optional online selective token masking."""
     if not HAS_TORCH:
         raise ImportError("PyTorch is required for cut_linear_ce_triton")
     x_2d = x.reshape(-1, x.shape[-1])
     y_1d = targets.reshape(-1)
     d_in = x_2d.shape[-1]
+    use_select = (select_min_nll > 0.0) or (select_max_nll > 0.0)
     if (
         HAS_TRITON
         and x_2d.is_cuda
@@ -1098,12 +1252,31 @@ def cut_linear_ce_triton(
         and d_in >= 16
         and x_2d.dtype in (torch.bfloat16, torch.float16)
     ):
+        if use_select:
+            loss, *_ = _cut_linear_ce_sel_bf16_fwd_op(
+                x_2d,
+                weight,
+                y_1d,
+                int(ignore_index),
+                float(select_min_nll),
+                float(select_max_nll),
+                float(select_easy_keep),
+            )
+            return loss
         if use_fp8 and d_in <= 256 and hasattr(torch, "float8_e4m3fn"):
             loss, *_ = _cut_linear_ce_fp8_fwd_op(x_2d, weight, y_1d, int(ignore_index))
             return loss
         loss, _lse, _inv_n = _cut_linear_ce_bf16_fwd_op(x_2d, weight, y_1d, int(ignore_index))
         return loss
-    return cut_linear_ce_torch_ref(x_2d, weight, y_1d, ignore_index=ignore_index)
+    return cut_linear_ce_torch_ref(
+        x_2d,
+        weight,
+        y_1d,
+        ignore_index=ignore_index,
+        select_min_nll=select_min_nll,
+        select_max_nll=select_max_nll,
+        select_easy_keep=select_easy_keep,
+    )
 
 
 if HAS_TRITON:

@@ -87,6 +87,7 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
         weight_decay: float = 0.01,
         gate_mult: float = 4.0,
         engram_lr_mult: float = 4.0,
+        router_lr_mult: float = 1.0,
         ortho_mode: str = "polar_express",
         cautious_wd: bool = False,
         use_normuon: bool = False,
@@ -105,6 +106,7 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
         adam_nodecay: list[nn.Parameter] = []
         adam_gates: list[nn.Parameter] = []
         adam_engram: list[nn.Parameter] = []
+        adam_router: list[nn.Parameter] = []
 
         gate_tokens = (
             "alpha_",
@@ -161,6 +163,8 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
                 and ".mhc." not in nm
             ):
                 muon_2d.append(p)
+            elif "router_rings" in nm:
+                adam_router.append(p)
             elif p.ndim >= 2:
                 adam_decay.append(p)
             else:
@@ -233,6 +237,16 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
                 "betas": (0.9, 0.95),
                 "eps": 1e-8,
                 "weight_decay": 0.0,
+            },
+            {
+                "params": adam_router,
+                "kind": "adamw",
+                "tag": "router",
+                "lr": lr_adamw * router_lr_mult,
+                "base_lr": lr_adamw * router_lr_mult,
+                "betas": (0.9, 0.95),
+                "eps": 1e-8,
+                "weight_decay": weight_decay,
             },
         ]
         super().__init__(groups, {})

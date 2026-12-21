@@ -114,6 +114,8 @@ class SeedV0Config:
     use_backout: bool = False
     use_mhc: bool = False
     mhc_dyn_dim: int = 8
+    use_loop_prelude: bool = False
+    use_ouro_exit: bool = False
     engram_sites: tuple[int, ...] = (0, 1)
     mtp_depth: int = 0
     mtp_weight: float = 0.3
@@ -1634,6 +1636,70 @@ class SparseQuatMoE(nn.Module):
         return n
 
     @torch.no_grad()
+    def split_experts_(self, factor: int = 2, *, router_noise_std: float = 0.0) -> int:
+        """Zero-shock fine-grained MoE split (`E -> E*factor`, `active_k -> active_k*factor`, `d_exp -> d_exp//factor`).
+
+        Preserves exact total expert parameters, exact active FLOPs, and `< 1e-4` Step-0 output drift
+        when `router_noise_std == 0.0`. Passing a small `router_noise_std` (e.g. `0.06`) applies
+        zero-mean orthogonal anti-correlated perturbations (`+eps`, `-eps` for `factor=2`) across
+        sibling router rows to immediately unlock cross-pair specialization.
+        """
+        f = int(factor)
+        if f <= 1:
+            return 0
+        old_d_exp = int(self.d_exp)
+        if old_d_exp % f != 0:
+            raise ValueError(f"Cannot split d_exp={old_d_exp} by factor={f}")
+        new_d_exp = old_d_exp // f
+        if self.mlp_mode == "quat_gp" and new_d_exp % 4 != 0:
+            raise ValueError(f"QuatGP split requires new_d_exp % 4 == 0, got {new_d_exp}")
+        if len(self.gated_experts) > 0:
+            raise ValueError("split_experts_ requires gated_experts to be empty")
+
+        dev = self.router_rings[0].device
+        new_experts = nn.ModuleList()
+        for old_exp in self.experts:
+            assert isinstance(old_exp, ExpertLeaf)
+            dt = old_exp.w_uv.dtype
+            u_part, v_part = old_exp.w_uv.data.split(old_d_exp, dim=1)
+            for j in range(f):
+                sl = slice(j * new_d_exp, (j + 1) * new_d_exp)
+                sub = ExpertLeaf(
+                    old_exp.in_rings,
+                    self.d_ring,
+                    new_d_exp,
+                    self.n_layers,
+                    mlp_mode=self.mlp_mode,
+                ).to(device=dev, dtype=dt)
+                sub.w_uv.data.copy_(torch.cat([u_part[:, sl], v_part[:, sl]], dim=1))
+                sub.w_o.data.copy_(old_exp.w_o.data[sl, :] * float(f))
+                new_experts.append(sub)
+
+        self.experts = new_experts
+        noise_std = float(router_noise_std)
+        for c in range(self.n_rings):
+            old_r = self.router_rings[c].data
+            new_r = old_r.repeat_interleave(f, dim=0).contiguous()
+            if noise_std > 0.0:
+                # Zero-mean orthogonal perturbation across siblings so mean router direction is preserved
+                old_e = old_r.shape[0]
+                r_norm = old_r.float().norm(dim=-1, keepdim=True).clamp_min(1e-6)
+                r_unit = old_r.float() / r_norm
+                raw = torch.randn((old_e, f, self.d_ring), device=dev, dtype=torch.float32)
+                raw = raw - raw.mean(dim=1, keepdim=True)
+                proj = (raw * r_unit.unsqueeze(1)).sum(dim=-1, keepdim=True) * r_unit.unsqueeze(1)
+                orth = raw - proj
+                orth = orth / orth.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+                delta = (orth * (noise_std * r_norm.unsqueeze(1))).reshape(old_e * f, self.d_ring)
+                new_r = (new_r.float() + delta).to(dtype=old_r.dtype).contiguous()
+            self.router_rings[c] = nn.Parameter(new_r)
+        self.router_bias = self.router_bias.repeat_interleave(f, dim=0).contiguous()
+        self._last_expert_counts = torch.zeros(len(new_experts), device=dev, dtype=torch.float32)
+        self.d_exp = new_d_exp
+        self.active_k = int(self.active_k) * f
+        return len(new_experts)
+
+    @torch.no_grad()
     def update_load_balance_(self, gamma: float = 1e-2, clamp_val: float = 4.0) -> None:
         if gamma <= 0.0 or len(self.experts) <= self.active_k:
             return
@@ -2057,6 +2123,143 @@ class LoopPassAdapter(nn.Module):
         return all(float(q.q_rings[0].abs().max().item()) <= 0.0 for q in self.moe_res_qs)
 
 
+class LoopPreludeInjector(nn.Module):
+    """Huginn-style zero-shock ring-isolated contextualized Preamble re-injector for loop passes `r >= 1`.
+
+    Pre-computes `p_val` and `p_gate` from `e_pre` ONCE before the loop, then at each loop pass
+    `r >= 1` adds `alpha_pre[r] * sigmoid(W_h(norm(h_r)) + p_gate) * p_val` with `alpha_pre = 0`
+    at init (exact `0.000e+00` Step-0 drift on pretrained checkpoints).
+    """
+
+    def __init__(self, n_rings: int, d_ring: int, max_loops: int) -> None:
+        super().__init__()
+        self.n_rings = int(n_rings)
+        self.d_ring = int(d_ring)
+        self.max_loops = max(1, int(max_loops))
+        self.pre_norm = RingRMSNorm(self.n_rings, self.d_ring)
+        self.h_norm = RingRMSNorm(self.n_rings, self.d_ring)
+        self.w_pre_val = nn.ModuleList()
+        self.w_pre_gate = nn.ModuleList()
+        self.w_h_gate = nn.ModuleList()
+        for _ in range(self.n_rings):
+            wv = nn.Linear(self.d_ring, self.d_ring, bias=False)
+            wg = nn.Linear(self.d_ring, self.d_ring, bias=False)
+            wh = nn.Linear(self.d_ring, self.d_ring, bias=False)
+            nn.init.normal_(wv.weight, std=1.0 / math.sqrt(float(self.d_ring)))
+            nn.init.normal_(wg.weight, std=0.02)
+            nn.init.normal_(wh.weight, std=0.02)
+            self.w_pre_val.append(wv)
+            self.w_pre_gate.append(wg)
+            self.w_h_gate.append(wh)
+        # Named with `alpha_` so BatchedMuonAdamW routes them to the high-LR no-decay gate group
+        self.alpha_pre_loops = nn.ModuleList(
+            [
+                nn.ParameterList(
+                    [nn.Parameter(torch.zeros(1, dtype=torch.float32)) for _ in range(self.n_rings)]
+                )
+                for _ in range(self.max_loops)
+            ]
+        )
+
+    def grow_rings_(
+        self, delta_c: int, optimizer: torch.optim.Optimizer | None = None
+    ) -> list[tuple[nn.Parameter, str]]:
+        dev = self.pre_norm.ring_weights[0].device
+        dt = self.w_pre_val[0].weight.dtype
+        self.pre_norm.grow_rings_(delta_c, optimizer=optimizer)
+        self.h_norm.grow_rings_(delta_c, optimizer=optimizer)
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(delta_c):
+            wv = nn.Linear(self.d_ring, self.d_ring, bias=False).to(device=dev, dtype=dt)
+            wg = nn.Linear(self.d_ring, self.d_ring, bias=False).to(device=dev, dtype=dt)
+            wh = nn.Linear(self.d_ring, self.d_ring, bias=False).to(device=dev, dtype=dt)
+            nn.init.normal_(wv.weight, std=1.0 / math.sqrt(float(self.d_ring)))
+            nn.init.normal_(wg.weight, std=0.02)
+            nn.init.normal_(wh.weight, std=0.02)
+            self.w_pre_val.append(wv)
+            self.w_pre_gate.append(wg)
+            self.w_h_gate.append(wh)
+            added.extend([(wv.weight, "muon"), (wg.weight, "muon"), (wh.weight, "muon")])
+            for r_alphas in self.alpha_pre_loops:
+                a = nn.Parameter(torch.zeros(1, device=dev, dtype=torch.float32))
+                r_alphas.append(a)
+                added.append((a, "gate"))
+        self.n_rings += int(delta_c)
+        register_new_params_in_optimizer(optimizer, added)
+        return added
+
+    def prepare_prelude(self, e_pre: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        pn = self.pre_norm(e_pre)
+        b_sz, t_len, _ = pn.shape
+        pn_r = pn.view(b_sz, t_len, self.n_rings, self.d_ring)
+        vals = [self.w_pre_val[c](pn_r[:, :, c, :]) for c in range(self.n_rings)]
+        gates = [self.w_pre_gate[c](pn_r[:, :, c, :]) for c in range(self.n_rings)]
+        return torch.cat(vals, dim=-1), torch.cat(gates, dim=-1)
+
+    def inject(
+        self,
+        h: torch.Tensor,
+        p_val: torch.Tensor,
+        p_gate: torch.Tensor,
+        ad_idx: int,
+        scale: float = 1.0,
+    ) -> torch.Tensor:
+        hn = self.h_norm(h)
+        b_sz, t_len, _ = hn.shape
+        hn_r = hn.view(b_sz, t_len, self.n_rings, self.d_ring)
+        h_gate = torch.cat([self.w_h_gate[c](hn_r[:, :, c, :]) for c in range(self.n_rings)], dim=-1)
+        delta = torch.sigmoid(h_gate + p_gate) * p_val
+        r_idx = min(int(ad_idx), len(self.alpha_pre_loops) - 1)
+        scaled = _scale_by_ring_alphas(delta, self.alpha_pre_loops[r_idx], self.d_ring)
+        if scale != 1.0:
+            scaled = scaled * float(scale)
+        return h + scaled.to(h.dtype)
+
+
+class OuroExitGate(nn.Module):
+    """Ouro-style zero-shock per-token loop exit logit head (`[B, T, d_model] -> [B, T]`)."""
+
+    def __init__(self, n_rings: int, d_ring: int, max_loops: int) -> None:
+        super().__init__()
+        self.n_rings = int(n_rings)
+        self.d_ring = int(d_ring)
+        self.max_loops = max(1, int(max_loops))
+        self.norm = RingRMSNorm(self.n_rings, self.d_ring)
+        # Zero-initialized so Step-0 exit distribution starts uniform across candidate depths
+        self.alpha_exit_proj = nn.ModuleList()
+        for _ in range(self.n_rings):
+            lin = nn.Linear(self.d_ring, 1, bias=False)
+            nn.init.zeros_(lin.weight)
+            self.alpha_exit_proj.append(lin)
+        self.alpha_exit_bias = nn.Parameter(torch.zeros(self.max_loops, dtype=torch.float32))
+
+    def grow_rings_(
+        self, delta_c: int, optimizer: torch.optim.Optimizer | None = None
+    ) -> list[tuple[nn.Parameter, str]]:
+        dev = self.norm.ring_weights[0].device
+        dt = self.alpha_exit_proj[0].weight.dtype
+        self.norm.grow_rings_(delta_c, optimizer=optimizer)
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(delta_c):
+            lin = nn.Linear(self.d_ring, 1, bias=False).to(device=dev, dtype=dt)
+            nn.init.zeros_(lin.weight)
+            self.alpha_exit_proj.append(lin)
+            added.append((lin.weight, "gate"))
+        self.n_rings += int(delta_c)
+        register_new_params_in_optimizer(optimizer, added)
+        return added
+
+    def forward(self, h: torch.Tensor, loop_idx: int) -> torch.Tensor:
+        hn = self.norm(h).float()
+        b_sz, t_len, _ = hn.shape
+        hn_r = hn.view(b_sz, t_len, self.n_rings, self.d_ring)
+        acc = F.linear(hn_r[:, :, 0, :], self.alpha_exit_proj[0].weight.float()).squeeze(-1)
+        for c in range(1, self.n_rings):
+            acc = acc + F.linear(hn_r[:, :, c, :], self.alpha_exit_proj[c].weight.float()).squeeze(-1)
+        b_idx = min(int(loop_idx), self.alpha_exit_bias.numel() - 1)
+        return acc + self.alpha_exit_bias[b_idx]
+
+
 class SeedV0Model(nn.Module):
     """OSAI Labs Model 1 Seed-v0: Ring-Factored Looped QuatGP MoE + Separable Engrams."""
 
@@ -2147,6 +2350,16 @@ class SeedV0Model(nn.Module):
             self.backout_alphas = nn.ParameterList(
                 [nn.Parameter(torch.zeros(1, dtype=torch.float32)) for _ in range(cfg.n_rings)]
             )
+        self.loop_prelude: LoopPreludeInjector | None = (
+            LoopPreludeInjector(cfg.n_rings, cfg.d_ring, max(cfg.max_loop_adapters, cfg.n_loops))
+            if (cfg.use_loop_prelude and cfg.n_core > 0)
+            else None
+        )
+        self.ouro_exit_gate: OuroExitGate | None = (
+            OuroExitGate(cfg.n_rings, cfg.d_ring, max(cfg.max_loop_adapters, cfg.n_loops))
+            if (cfg.use_ouro_exit and cfg.n_core > 0)
+            else None
+        )
         self._max_trained_loops: int = 0
 
     def _sync_engram_drop_buffers_(self) -> None:
@@ -2385,6 +2598,54 @@ class SeedV0Model(nn.Module):
         self.cfg.mhc_dyn_dim = int(dyn_dim)
         return n_attached
 
+    def attach_loop_prelude_(self, optimizer: torch.optim.Optimizer | None = None) -> bool:
+        """Attach zero-shock Huginn contextualized Preamble re-injector (`0.0` Step-0 drift)."""
+        if not self.is_looped or self.loop_prelude is not None:
+            return False
+        dev = self.tok_emb_rings[0].weight.device
+        dt = self.tok_emb_rings[0].weight.dtype
+        n_ad = max(len(self.loop_adapters), self.cfg.max_loop_adapters, self.cfg.n_loops)
+        self.loop_prelude = LoopPreludeInjector(self.cfg.n_rings, self.cfg.d_ring, n_ad).to(
+            device=dev, dtype=dt
+        )
+        # Keep norm weights & zero-init gate alphas in fp32 for sharp updates
+        self.loop_prelude.pre_norm.float()
+        self.loop_prelude.h_norm.float()
+        self.loop_prelude.alpha_pre_loops.float()
+        self.cfg.use_loop_prelude = True
+        if optimizer is not None:
+            added: list[tuple[nn.Parameter, str]] = []
+            for nm, p in self.loop_prelude.named_parameters():
+                if not p.requires_grad:
+                    continue
+                if "alpha_" in nm:
+                    added.append((p, "gate"))
+                elif p.ndim >= 2:
+                    added.append((p, "muon"))
+                else:
+                    added.append((p, "nodecay"))
+            register_new_params_in_optimizer(optimizer, added)
+        return True
+
+    def attach_ouro_exit_gate_(self, optimizer: torch.optim.Optimizer | None = None) -> bool:
+        """Attach zero-shock Ouro per-token loop exit gate (`0.0` initial exit logits)."""
+        if not self.is_looped or self.ouro_exit_gate is not None:
+            return False
+        dev = self.tok_emb_rings[0].weight.device
+        n_ad = max(len(self.loop_adapters), self.cfg.max_loop_adapters, self.cfg.n_loops)
+        self.ouro_exit_gate = OuroExitGate(self.cfg.n_rings, self.cfg.d_ring, n_ad).to(
+            device=dev, dtype=torch.float32
+        )
+        self.cfg.use_ouro_exit = True
+        if optimizer is not None:
+            added: list[tuple[nn.Parameter, str]] = []
+            for nm, p in self.ouro_exit_gate.named_parameters():
+                if not p.requires_grad:
+                    continue
+                added.append((p, "gate" if "alpha_" in nm else "nodecay"))
+            register_new_params_in_optimizer(optimizer, added)
+        return True
+
     @torch.no_grad()
     def unlock_dead_gates_(
         self,
@@ -2485,6 +2746,10 @@ class SeedV0Model(nn.Module):
                 ba = nn.Parameter(torch.zeros(1, device=dev, dtype=torch.float32))
                 self.backout_alphas.append(ba)
                 added.append((ba, "gate"))
+        if self.loop_prelude is not None:
+            self.loop_prelude.grow_rings_(delta_c, optimizer=optimizer)
+        if self.ouro_exit_gate is not None:
+            self.ouro_exit_gate.grow_rings_(delta_c, optimizer=optimizer)
         self.final_norm.grow_rings_(delta_c, optimizer=optimizer)
         self.cfg.n_rings += delta_c
         register_new_params_in_optimizer(optimizer, added)
@@ -2497,6 +2762,27 @@ class SeedV0Model(nn.Module):
             if isinstance(ly.moe, SparseQuatMoE):
                 n += ly.moe.graft_experts_(optimizer=optimizer)
         return n
+
+    @torch.no_grad()
+    def split_experts_(self, factor: int = 2, *, router_noise_std: float = 0.0) -> int:
+        """Zero-shock fine-grained MoE split across all `SparseQuatMoE` layers (exact FLOPs & params)."""
+        f = int(factor)
+        if f <= 1:
+            return 0
+        if self.cfg.n_experts * f > self.budget.max_experts_per_layer:
+            raise ValueError(
+                f"split_experts_({f}) would exceed max_experts_per_layer={self.budget.max_experts_per_layer}"
+            )
+        n_layers_split = 0
+        for ly in self.all_layers():
+            if isinstance(ly.moe, SparseQuatMoE):
+                ly.moe.split_experts_(f, router_noise_std=router_noise_std)
+                n_layers_split += 1
+        if n_layers_split > 0:
+            self.cfg.n_experts = int(self.cfg.n_experts) * f
+            self.cfg.active_k = int(self.cfg.active_k) * f
+            self.cfg.d_exp = int(self.cfg.d_exp) // f
+        return n_layers_split
 
     def grow_heads_(
         self, delta_groups: int = 1, optimizer: torch.optim.Optimizer | None = None
@@ -2615,8 +2901,15 @@ class SeedV0Model(nn.Module):
         visual_mask: torch.Tensor | None = None,
         enable_ple: bool = True,
         block_mask: Any = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run full trunk returning `(h_vocab [B, T, d_vocab], trunk_partial [B, T, d_model])`.
+        loop_plan_fn: Any = None,
+        return_early_vocab: bool = False,
+        early_batch_size: int | None = None,
+        early_min_loops: int = 2,
+        return_loop_vocabs: bool = False,
+        loop_vocab_min_r: int = 2,
+    ) -> Any:
+        """Run full trunk returning `(h_vocab [B, T, d_vocab], trunk_partial [B, T, d_model])`
+        (or `(h_vocab, trunk_partial, early_h_vocab)` when `return_early_vocab=True`).
 
         When `visual_embeds` (`[B, N_v, d_model]`) and `visual_mask` (`[B, T]` bool) are given,
         visual positions receive `visual_embeds` while PLE and Engram injections are strictly
@@ -2665,6 +2958,14 @@ class SeedV0Model(nn.Module):
         partial = x
         h_mid: torch.Tensor | None = None
         v0_list: list[torch.Tensor] | None = None
+        early_partial: torch.Tensor | None = None
+        early_hist: list[torch.Tensor] | None = None
+        early_h_mid: torch.Tensor | None = None
+        early_b = (
+            x.size(0)
+            if early_batch_size is None
+            else max(1, min(int(early_batch_size), x.size(0)))
+        )
 
         if self.is_looped:
             n_pre = len(self.block_layers[0])
@@ -2681,6 +2982,10 @@ class SeedV0Model(nn.Module):
                     )
             block_hist.append(partial)
             partial = self._apply_engram_site(0, partial, bank_embs, bank_gates, visual_mask)
+            pre_val_gate: tuple[torch.Tensor, torch.Tensor] | None = (
+                self.loop_prelude.prepare_prelude(partial) if self.loop_prelude is not None else None
+            )
+            ouro_loop_snaps: list[tuple[int, torch.Tensor, list[torch.Tensor], torch.Tensor | None]] = []
 
             limit = self.active_loop_limit()
             last_idx = max(0, limit - 1)
@@ -2692,6 +2997,10 @@ class SeedV0Model(nn.Module):
             )
             for r in range(cur_loops):
                 ad_idx, is_extrap, scale = self.resolve_loop_pass(r)
+                if pre_val_gate is not None and r >= 1:
+                    partial = self.loop_prelude.inject(
+                        partial, pre_val_gate[0], pre_val_gate[1], ad_idx, scale=scale
+                    )
                 ad = self.loop_adapters[ad_idx]
                 if not (is_extrap and self.cfg.loop_extrap_skip_step_bias):
                     sb = ad.step_bias(partial.dtype)
@@ -2738,7 +3047,16 @@ class SeedV0Model(nn.Module):
                 if r == 0:
                     partial = self._apply_engram_site(1, partial, bank_embs, bank_gates, visual_mask)
                     h_mid = partial
+                if loop_plan_fn is not None and r < cur_loops - 1:
+                    partial = partial + loop_plan_fn(partial).to(partial.dtype)
+                if return_loop_vocabs and (r + 1) >= int(loop_vocab_min_r) and r < cur_loops - 1:
+                    ouro_loop_snaps.append((r, partial, list(block_hist), h_mid))
+                if return_early_vocab and cur_loops >= int(early_min_loops) and r == cur_loops - 2:
+                    early_partial = partial[:early_b]
+                    early_hist = [h[:early_b] for h in block_hist]
+                    early_h_mid = h_mid[:early_b] if h_mid is not None else None
 
+            final_pre_coda_partial = partial
             for ci, ly in enumerate(self.block_layers[2]):
                 partial, _ = ly(partial, block_hist, v0_list=v0_list, block_mask=block_mask, x0=x0)
                 if ple_all is not None and self.ple_bank is not None:
@@ -2784,7 +3102,87 @@ class SeedV0Model(nn.Module):
             ).to(partial.dtype)
 
         h_vocab = self._project_to_vocab_space(partial)
-        return h_vocab, partial
+        if return_loop_vocabs and self.is_looped:
+            n_pre = len(self.block_layers[0])
+            n_core = len(self.block_layers[1])
+            loop_vocabs: list[torch.Tensor] = []
+            exit_logits: list[torch.Tensor] = []
+            for r_snap, p_snap, hist_snap, hmid_snap in ouro_loop_snaps:
+                if self.ouro_exit_gate is not None:
+                    exit_logits.append(self.ouro_exit_gate(p_snap, r_snap))
+                ep = p_snap
+                for ci, ly in enumerate(self.block_layers[2]):
+                    ep, _ = ly(
+                        ep,
+                        hist_snap,
+                        v0_list=v0_list,
+                        accum_moe_counts=True,
+                        block_mask=block_mask,
+                        x0=x0,
+                    )
+                    if ple_all is not None and self.ple_bank is not None:
+                        ep = self.ple_bank.apply_layer(
+                            n_pre + n_core + ci,
+                            ep,
+                            ple_all,
+                            gate_scale=ple_drop_scale,
+                            visual_mask=visual_mask,
+                        )
+                if self.cfg.use_backout and hmid_snap is not None and hasattr(self, "backout_alphas"):
+                    ep = ep - _scale_by_ring_alphas(
+                        hmid_snap, self.backout_alphas, self.cfg.d_ring
+                    ).to(ep.dtype)
+                loop_vocabs.append(self._project_to_vocab_space(ep))
+            if self.ouro_exit_gate is not None:
+                exit_logits.append(self.ouro_exit_gate(final_pre_coda_partial, cur_loops - 1))
+            loop_vocabs.append(h_vocab)
+            vocabs_stack = torch.stack(loop_vocabs, dim=0)
+            logits_stack = (
+                torch.stack(exit_logits, dim=0)
+                if exit_logits
+                else torch.zeros(
+                    (len(loop_vocabs), x.size(0), x.size(1)),
+                    device=x.device,
+                    dtype=torch.float32,
+                )
+            )
+            return h_vocab, partial, vocabs_stack, logits_stack
+        if not return_early_vocab:
+            return h_vocab, partial
+
+        early_h_vocab: torch.Tensor | None = None
+        if early_partial is not None and early_hist is not None and self.is_looped:
+            n_pre = len(self.block_layers[0])
+            n_core = len(self.block_layers[1])
+            ep = early_partial
+            e_v0 = [v[:early_b] for v in v0_list] if v0_list is not None else None
+            e_x0 = x0[:early_b]
+            e_ple = ple_all[:early_b] if ple_all is not None else None
+            e_vmask = visual_mask[:early_b] if visual_mask is not None else None
+            e_bmask = block_mask if early_b == x.size(0) else None
+            for ci, ly in enumerate(self.block_layers[2]):
+                ep, _ = ly(
+                    ep,
+                    early_hist,
+                    v0_list=e_v0,
+                    accum_moe_counts=True,
+                    block_mask=e_bmask,
+                    x0=e_x0,
+                )
+                if e_ple is not None and self.ple_bank is not None:
+                    ep = self.ple_bank.apply_layer(
+                        n_pre + n_core + ci,
+                        ep,
+                        e_ple,
+                        gate_scale=ple_drop_scale,
+                        visual_mask=e_vmask,
+                    )
+            if self.cfg.use_backout and early_h_mid is not None and hasattr(self, "backout_alphas"):
+                ep = ep - _scale_by_ring_alphas(
+                    early_h_mid, self.backout_alphas, self.cfg.d_ring
+                ).to(ep.dtype)
+            early_h_vocab = self._project_to_vocab_space(ep)
+        return h_vocab, partial, early_h_vocab
 
     def forward(
         self,
@@ -2801,6 +3199,7 @@ class SeedV0Model(nn.Module):
         ignore_index: int = -100,
         use_fp8_lm_head: bool = False,
         block_mask: Any = None,
+        loop_plan_fn: Any = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         h_vocab, _ = self.run_trunk(
             idx,
@@ -2811,6 +3210,7 @@ class SeedV0Model(nn.Module):
             visual_mask=visual_mask,
             enable_ple=enable_ple,
             block_mask=block_mask,
+            loop_plan_fn=loop_plan_fn,
         )
         w_lm = self._lm_head_weight()
         if targets is not None and not return_logits:
