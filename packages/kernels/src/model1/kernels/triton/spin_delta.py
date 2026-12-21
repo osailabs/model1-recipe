@@ -765,6 +765,7 @@ if HAS_TORCH and HAS_TRITON:
                 C_SZ=c_sz,
                 USE_TF32=use_tf32,
                 num_warps=4,
+                num_stages=1,
             )
         return s_hist, z
 
@@ -840,6 +841,7 @@ if HAS_TORCH and HAS_TRITON:
                 C_SZ=c_sz,
                 USE_TF32=use_tf32,
                 num_warps=4,
+                num_stages=1,
             )
         return dkd, dw, du, dgl
 
