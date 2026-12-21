@@ -1117,9 +1117,15 @@ def test_tier1_compute_multipliers_zero_shock_fused_kv_growth_and_normuon(tmp_pa
     assert float((fn_before - fn_after).abs().max().item()) < 1e-5
     row_rms_before = o_het[0].square().mean(dim=-1).sqrt()
     row_rms_after = o_het_hat[0].square().mean(dim=-1).sqrt()
-    assert float((row_rms_after.max() / row_rms_after.min()).item()) < 1.01
+    # Bounded variance floor reduces >20x row-energy spread sharply without exploding tiny/dead rows
     assert float((row_rms_before.max() / row_rms_before.min()).item()) > 20.0
+    assert float((row_rms_after.max() / row_rms_after.min()).item()) < float((row_rms_before.max() / row_rms_before.min()).item()) * 0.25
     assert torch.isfinite(v_het).all()
+    # Verify dead/near-zero row does NOT explode spectral norm under bounded min_rel_var floor
+    o_dead = torch.randn((1, 4, 8), dtype=torch.float32)
+    o_dead[:, 3, :] = 1e-5
+    o_dead_hat, _ = _apply_normuon_neuron_norm(o_dead, torch.zeros((1, 4, 1)), reduce_dim=2, beta2=0.95)
+    assert float(o_dead_hat[0, 3].abs().max().item()) < 1e-3
 
     # 3. Zero-shock 0.0 Step-0 attach on a 2-ring, 2-head-group, 2-hub d=512-topology model
     cfg = SeedV0Config(

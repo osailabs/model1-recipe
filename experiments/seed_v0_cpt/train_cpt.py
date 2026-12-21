@@ -688,6 +688,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--hf-push-every", type=int, default=2000, help="Push private checkpoint every N steps (0=end only)")
     p.add_argument("--no-hf-push", action="store_true", help="Disable private HF checkpoint upload")
     p.add_argument(
+        "--max-val-regression",
+        type=float,
+        default=0.35,
+        help="Abort training (saving GPU credits) if held-out R2 eval loss regresses > this many nats above best (0 disables)",
+    )
+    p.add_argument(
         "--fp8-lm-head",
         action="store_true",
         help="Experimental: per-tensor Blackwell FP8 Cut CE (keep disabled / exact BF16 Cut CE for sharp pretrained logits)",
@@ -1108,6 +1114,7 @@ def main() -> int:
     ce_ema = 0.0
     jepa_ema = 0.0
     last_val_r2 = base_r2
+    best_val_r2_loss = float(base_r2.get("mean", {}).get("loss", float("inf")))
     nonfinite_streak = 0
     total_nonfinite = 0
 
@@ -1264,6 +1271,9 @@ def main() -> int:
                 val_r2 = evaluate_domains(model, eval_data, device=device, n_loops=2)
                 val_r3 = evaluate_domains(model, eval_data, device=device, n_loops=3)
                 last_val_r2 = val_r2
+                cur_val_loss = float(val_r2.get("mean", {}).get("loss", float("inf")))
+                if cur_val_loss < best_val_r2_loss:
+                    best_val_r2_loss = cur_val_loss
                 print(
                     f"  [EVAL step={step_i}] R2={val_r2.get('mean')} | R3={val_r3.get('mean')} | "
                     f"domains_R2={ {k: v['loss'] for k, v in val_r2.items() if k != 'mean'} }",
@@ -1271,9 +1281,26 @@ def main() -> int:
                 )
                 with log_path.open("a", encoding="utf-8") as lf:
                     lf.write(json.dumps({"eval_step": step_i, "val_r2": val_r2, "val_r3": val_r3}) + "\n")
+                if (
+                    args.max_val_regression > 0.0
+                    and math.isfinite(best_val_r2_loss)
+                    and cur_val_loss > best_val_r2_loss + float(args.max_val_regression)
+                ):
+                    raise RuntimeError(
+                        f"Aborting CPT [{args.run_tag}] at step={step_i}: held-out R2 eval loss "
+                        f"{cur_val_loss:.4f} regressed > +{args.max_val_regression:.2f} above best "
+                        f"{best_val_r2_loss:.4f} (divergence guard triggered; refusing to burn GPU credits)"
+                    )
 
             if args.hf_push_every > 0 and step_i % args.hf_push_every == 0 and step_i < total_steps:
-                save_and_maybe_push(step_i, new_tokens, last_val_r2)
+                cur_push_loss = float(last_val_r2.get("mean", {}).get("loss", float("inf")))
+                if cur_push_loss <= best_val_r2_loss + 0.05:
+                    save_and_maybe_push(step_i, new_tokens, last_val_r2)
+                else:
+                    print(
+                        f"  [SKIP HF PUSH step={step_i}] eval loss {cur_push_loss:.4f} > best {best_val_r2_loss:.4f} + 0.05",
+                        flush=True,
+                    )
 
         if eigen_swa is not None and eigen_swa.weight_count > 0:
             swa_stats = eigen_swa.apply_(

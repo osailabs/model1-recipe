@@ -42,9 +42,13 @@ def _apply_normuon_neuron_norm(
     *,
     reduce_dim: int,
     beta2: float,
-    eps: float = 1e-10,
+    eps: float = 1e-6,
+    min_rel_var: float = 0.10,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """NorMuon neuron-wise second-moment normalization with exact Frobenius norm preservation.
+
+    Bounds relative neuron boost to `<= 1 / sqrt(min_rel_var)` (~3.16x at `min_rel_var=0.10`) so
+    quiet or newly grown neurons cannot spike and break Polar Express's spectral norm bound.
 
     Args:
         orth_batch: `[B, M, N]` orthogonalized Polar Express / NS-5 updates.
@@ -61,7 +65,10 @@ def _apply_normuon_neuron_norm(
     v_init = torch.where(v_stack > 0.0, v_stack, v_cur)
     v_new = v_init.lerp(v_cur, 1.0 - float(beta2))
 
-    o_norm = o32 * torch.rsqrt(v_new.clamp_min(float(eps)))
+    # Relative variance floor prevents near-zero rows/cols from exploding by 100x-10000x
+    neuron_dim = 1 if reduce_dim == 2 else 2
+    v_floor = (v_new.mean(dim=neuron_dim, keepdim=True) * float(min_rel_var)).clamp_min(float(eps))
+    o_norm = o32 * torch.rsqrt(torch.maximum(v_new, v_floor))
     orig_fnorm = o32.square().sum(dim=(1, 2), keepdim=True).sqrt().clamp_min(1e-8)
     new_fnorm = o_norm.square().sum(dim=(1, 2), keepdim=True).sqrt().clamp_min(1e-8)
     o_hat = o_norm * (orig_fnorm / new_fnorm)
