@@ -490,3 +490,77 @@ def pin4_ring_rms_norm_ref(
     co = c_odd.astype(np.float64)[..., None, None]
     out = y_sec + cr * ref_y + co * odd_y
     return out.reshape(x.shape).astype(orig_dtype)
+
+
+@register_kernel(
+    "canon_dwconv1d_silu_add",
+    backend=Backend.CPU,
+    framework=Framework.NUMPY,
+    priority=-100,
+    dtypes=("fp64", "fp32", "bf16"),
+    description="Reference float64 causal depthwise short-conv with SiLU + per-ring residual gate",
+)
+def canon_dwconv1d_silu_add_ref(
+    x: np.ndarray,
+    cw: np.ndarray,
+    conv_alpha: np.ndarray,
+    d_ring: int,
+) -> np.ndarray:
+    """Reference `x + conv_alpha * SiLU(CausalDWConv1d(x, cw))` on `[B, T, C*D_ring]`."""
+    orig_dtype = x.dtype
+    b_size, t_len, d_tot = x.shape
+    c_rings = d_tot // int(d_ring)
+    k_sz = cw.shape[-1]
+    x64 = x.astype(np.float64)
+    w64 = cw.reshape(d_tot, k_sz).astype(np.float64)
+    ca64 = conv_alpha.reshape(c_rings).astype(np.float64)
+    ca_d = np.repeat(ca64, int(d_ring))
+
+    conv = np.zeros((b_size, t_len, d_tot), dtype=np.float64)
+    for k in range(k_sz):
+        lag = k_sz - 1 - k
+        if lag == 0:
+            conv += x64 * w64[:, k]
+        elif lag < t_len:
+            conv[:, lag:, :] += x64[:, :-lag, :] * w64[:, k]
+    silu_c = conv / (1.0 + np.exp(-conv))
+    out = x64 + silu_c * ca_d[None, None, :]
+    return out.astype(orig_dtype)
+
+
+@register_kernel(
+    "spin4_rotate_heads",
+    backend=Backend.CPU,
+    framework=Framework.NUMPY,
+    priority=-100,
+    dtypes=("fp64", "fp32", "bf16"),
+    description="Reference float64 Spin(4) SU(2)_L x SU(2)_R dynamic quaternion head rotation",
+)
+def spin4_rotate_heads_ref(
+    x: np.ndarray,
+    q_dyn: np.ndarray,
+    h_rope: int,
+    conjugate: bool = False,
+) -> np.ndarray:
+    """Apply `SU(2)_L x SU(2)_R` quaternion rotation to trailing heads `[h_rope:]` of `x`.
+
+    Args:
+        x: `[B, G, H, T, D]` where `D % 8 == 0` (`D // 4` packed quaternions per head).
+        q_dyn: `[B, G, H_sp_kv, T, D]` packed unit quaternions (`(H - h_rope) % H_sp_kv == 0`).
+        h_rope: Number of leading RoPE heads left unmodified.
+        conjugate: If `True`, apply inverse `conj(q_dyn) * x` (parallel-transport unwind).
+    """
+    orig_dtype = x.dtype
+    b_sz, g_cnt, h_tot, t_len, d_head = x.shape
+    h_sp = h_tot - int(h_rope)
+    h_sp_kv = q_dyn.shape[2]
+    rep = h_sp // h_sp_kv
+    out = x.astype(np.float64).copy()
+    q64 = q_dyn.astype(np.float64).reshape(b_sz, g_cnt, h_sp_kv, t_len, d_head // 4, 4)
+    if conjugate:
+        q64 = _quat_conj_np(q64)
+    if rep != 1:
+        q64 = np.repeat(q64, rep, axis=2)
+    x_sp = out[:, :, h_rope:].reshape(b_sz, g_cnt, h_sp, t_len, d_head // 4, 4)
+    out[:, :, h_rope:] = _quat_mul_np(q64, x_sp).reshape(b_sz, g_cnt, h_sp, t_len, d_head)
+    return out.astype(orig_dtype)

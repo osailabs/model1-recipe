@@ -15,6 +15,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from model1.common.backend import Backend, Framework
+from model1.kernels.registry import register_kernel
 from model1.kernels.triton._utils import HAS_TORCH, HAS_TRITON, get_num_sms, tl, torch, triton
 
 
@@ -48,6 +50,25 @@ def causal_dwconv1d_silu_add_torch_ref(
         b_size, t_len, d_tot
     )
     return (u + c_out) * scale.to(un.dtype).view(1, 1, 1)
+
+
+def canon_dwconv1d_silu_add_torch_ref(
+    x: Any,
+    cw: Any,
+    conv_alpha: Any,
+    d_ring: int,
+) -> Any:
+    """Exact PyTorch reference for `[B, T, D]` Canon `x + conv_alpha * SiLU(CausalDWConv1d(x))`."""
+    b_size, t_len, d_tot = x.shape
+    c_rings = d_tot // d_ring
+    k_sz = cw.shape[-1]
+    x_pad = torch.nn.functional.pad(x.transpose(1, 2), (k_sz - 1, 0))
+    c_out = torch.nn.functional.conv1d(x_pad, cw.to(x_pad.dtype), groups=d_tot).transpose(1, 2)
+    ca = conv_alpha.to(x.dtype).view(1, 1, c_rings, 1)
+    c_out = (torch.nn.functional.silu(c_out).view(b_size, t_len, c_rings, d_ring) * ca).reshape(
+        b_size, t_len, d_tot
+    )
+    return x + c_out
 
 
 if HAS_TRITON:
@@ -190,7 +211,7 @@ if HAS_TRITON:
             tl.store(dgk_part_ptr + split_id * C_RINGS + 7, dgk7)
 
     @triton.jit
-    def _causal_dwconv4_silu_add_fwd_kernel(
+    def _causal_dwconv_pipelined_fwd_kernel(
         un_ptr,
         cw_ptr,
         ca_ptr,
@@ -202,54 +223,103 @@ if HAS_TRITON:
         D,
         d_ring,
         K: tl.constexpr,
-        BLOCK_T: tl.constexpr,
+        T_CHUNK: tl.constexpr,
         BLOCK_D: tl.constexpr,
+        SELF_RESIDUAL: tl.constexpr,
     ):
+        """1-read-per-element register-pipelined causal DWConv1d + SiLU + residual + scale forward."""
         pid_b = tl.program_id(0)
         pid_t = tl.program_id(1)
         pid_d = tl.program_id(2)
 
-        rt = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        t_start = pid_t * T_CHUNK
+        t_end = tl.minimum(t_start + T_CHUNK, T)
+        if t_start >= t_end:
+            return
+
         rd = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
-        t_mask = rt < T
         d_mask = rd < D
-        mask = t_mask[:, None] & d_mask[None, :]
-        rt64 = rt.to(tl.int64)
         base_b = pid_b.to(tl.int64) * T * D
 
         ring_idx = rd // d_ring
         ca = tl.load(ca_ptr + ring_idx, mask=d_mask, other=0.0).to(tl.float32)
-        sc = tl.load(scale_ptr).to(tl.float32)
+        sc = 1.0 if SELF_RESIDUAL else tl.load(scale_ptr).to(tl.float32)
 
-        conv = tl.zeros([BLOCK_T, BLOCK_D], dtype=tl.float32)
-        for k in tl.static_range(K):
-            w_k = tl.load(cw_ptr + rd * K + k, mask=d_mask, other=0.0).to(tl.float32)
-            t_src = rt - (K - 1 - k)
-            src_ok = (t_src >= 0) & (t_src < T)
-            safe_t = tl.where(src_ok, t_src, 0).to(tl.int64)
-            x_k = tl.load(
-                un_ptr + base_b + safe_t[:, None] * D + rd[None, :],
-                mask=src_ok[:, None] & d_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            conv += x_k * w_k[None, :]
-
-        c_out = (conv * tl.sigmoid(conv)) * ca[None, :]
-        u_val = tl.load(u_ptr + base_b + rt64[:, None] * D + rd[None, :], mask=mask, other=0.0).to(
-            tl.float32
+        # Lag-indexed taps: wl0 multiplies x[t], wl1 multiplies x[t-1], wl2 x[t-2], wl3 x[t-3]
+        wl0 = tl.load(cw_ptr + rd * K + (K - 1), mask=d_mask, other=0.0).to(tl.float32)
+        wl1 = (
+            tl.load(cw_ptr + rd * K + (K - 2), mask=d_mask, other=0.0).to(tl.float32)
+            if K > 1
+            else tl.zeros([BLOCK_D], dtype=tl.float32)
         )
-        tl.store(out_ptr + base_b + rt64[:, None] * D + rd[None, :], (u_val + c_out) * sc, mask=mask)
+        wl2 = (
+            tl.load(cw_ptr + rd * K + (K - 3), mask=d_mask, other=0.0).to(tl.float32)
+            if K > 2
+            else tl.zeros([BLOCK_D], dtype=tl.float32)
+        )
+        wl3 = (
+            tl.load(cw_ptr + rd * K + (K - 4), mask=d_mask, other=0.0).to(tl.float32)
+            if K > 3
+            else tl.zeros([BLOCK_D], dtype=tl.float32)
+        )
+
+        # Preload K-1 causal history taps once per chunk
+        x_m1 = tl.zeros([BLOCK_D], dtype=tl.float32)
+        x_m2 = tl.zeros([BLOCK_D], dtype=tl.float32)
+        x_m3 = tl.zeros([BLOCK_D], dtype=tl.float32)
+        if K > 1:
+            t_p1 = t_start - 1
+            if t_p1 >= 0:
+                x_m1 = tl.load(
+                    un_ptr + base_b + t_p1.to(tl.int64) * D + rd, mask=d_mask, other=0.0
+                ).to(tl.float32)
+        if K > 2:
+            t_p2 = t_start - 2
+            if t_p2 >= 0:
+                x_m2 = tl.load(
+                    un_ptr + base_b + t_p2.to(tl.int64) * D + rd, mask=d_mask, other=0.0
+                ).to(tl.float32)
+        if K > 3:
+            t_p3 = t_start - 3
+            if t_p3 >= 0:
+                x_m3 = tl.load(
+                    un_ptr + base_b + t_p3.to(tl.int64) * D + rd, mask=d_mask, other=0.0
+                ).to(tl.float32)
+
+        tau = t_start
+        while tau < t_end:
+            tau64 = tau.to(tl.int64)
+            x_cur = tl.load(un_ptr + base_b + tau64 * D + rd, mask=d_mask, other=0.0).to(tl.float32)
+            conv = x_cur * wl0
+            if K > 1:
+                conv += x_m1 * wl1
+            if K > 2:
+                conv += x_m2 * wl2
+            if K > 3:
+                conv += x_m3 * wl3
+            c_out = (conv * tl.sigmoid(conv)) * ca
+            if SELF_RESIDUAL:
+                out_v = x_cur + c_out
+            else:
+                u_val = tl.load(u_ptr + base_b + tau64 * D + rd, mask=d_mask, other=0.0).to(tl.float32)
+                out_v = (u_val + c_out) * sc
+            tl.store(out_ptr + base_b + tau64 * D + rd, out_v, mask=d_mask)
+
+            x_m3 = x_m2
+            x_m2 = x_m1
+            x_m1 = x_cur
+            tau += 1
 
     @triton.jit
-    def _causal_dwconv_bwd_pass1_kernel(
+    def _causal_dwconv_pipelined_bwd_kernel(
         dout_ptr,
         un_ptr,
         cw_ptr,
         ca_ptr,
         u_ptr,
         scale_ptr,
+        dun_ptr,
         du_ptr,
-        dconv_ptr,
         dcw_part_ptr,
         dca_part_ptr,
         dscale_part_ptr,
@@ -257,141 +327,163 @@ if HAS_TRITON:
         T,
         D,
         d_ring,
-        C_RINGS: tl.constexpr,
+        n_t_chunks,
         K: tl.constexpr,
-        BLOCK_T: tl.constexpr,
+        T_CHUNK: tl.constexpr,
         BLOCK_D: tl.constexpr,
+        SELF_RESIDUAL: tl.constexpr,
     ):
-        pid_b = tl.program_id(0)
-        pid_d = tl.program_id(1)
-        n_d_blks = tl.num_programs(1)
-
-        rd = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
-        d_mask = rd < D
-        base_b = pid_b.to(tl.int64) * T * D
-        ring_idx = rd // d_ring
-        ca = tl.load(ca_ptr + ring_idx, mask=d_mask, other=0.0).to(tl.float32)
-        sc = tl.load(scale_ptr).to(tl.float32)
-
-        acc_dscale = 0.0
-        acc_dca = tl.zeros([BLOCK_D], dtype=tl.float32)
-        # Store K partial dcw accumulators in registers (K <= 4 specialized cleanly, general loop via partial store)
-        dcw0 = tl.zeros([BLOCK_D], dtype=tl.float32)
-        dcw1 = tl.zeros([BLOCK_D], dtype=tl.float32)
-        dcw2 = tl.zeros([BLOCK_D], dtype=tl.float32)
-        dcw3 = tl.zeros([BLOCK_D], dtype=tl.float32)
-
-        w0 = tl.load(cw_ptr + rd * K + 0, mask=d_mask, other=0.0).to(tl.float32)
-        w1 = tl.load(cw_ptr + rd * K + 1, mask=d_mask, other=0.0).to(tl.float32) if K > 1 else tl.zeros([BLOCK_D], dtype=tl.float32)
-        w2 = tl.load(cw_ptr + rd * K + 2, mask=d_mask, other=0.0).to(tl.float32) if K > 2 else tl.zeros([BLOCK_D], dtype=tl.float32)
-        w3 = tl.load(cw_ptr + rd * K + 3, mask=d_mask, other=0.0).to(tl.float32) if K > 3 else tl.zeros([BLOCK_D], dtype=tl.float32)
-
-        for t0 in range(0, T, BLOCK_T):
-            rt = t0 + tl.arange(0, BLOCK_T)
-            t_mask = rt < T
-            mask = t_mask[:, None] & d_mask[None, :]
-            rt64 = rt.to(tl.int64)
-
-            dout = tl.load(dout_ptr + base_b + rt64[:, None] * D + rd[None, :], mask=mask, other=0.0).to(tl.float32)
-            u_val = tl.load(u_ptr + base_b + rt64[:, None] * D + rd[None, :], mask=mask, other=0.0).to(tl.float32)
-
-            # Recompute causal conv taps x0..x3
-            t_0 = rt - (K - 1)
-            ok0 = (t_0 >= 0) & (t_0 < T)
-            x0 = tl.load(un_ptr + base_b + tl.where(ok0, t_0, 0).to(tl.int64)[:, None] * D + rd[None, :], mask=ok0[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
-            conv = x0 * w0[None, :]
-
-            x1 = tl.zeros([BLOCK_T, BLOCK_D], dtype=tl.float32)
-            if K > 1:
-                t_1 = rt - (K - 2)
-                ok1 = (t_1 >= 0) & (t_1 < T)
-                x1 = tl.load(un_ptr + base_b + tl.where(ok1, t_1, 0).to(tl.int64)[:, None] * D + rd[None, :], mask=ok1[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
-                conv += x1 * w1[None, :]
-
-            x2 = tl.zeros([BLOCK_T, BLOCK_D], dtype=tl.float32)
-            if K > 2:
-                t_2 = rt - (K - 3)
-                ok2 = (t_2 >= 0) & (t_2 < T)
-                x2 = tl.load(un_ptr + base_b + tl.where(ok2, t_2, 0).to(tl.int64)[:, None] * D + rd[None, :], mask=ok2[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
-                conv += x2 * w2[None, :]
-
-            x3 = tl.zeros([BLOCK_T, BLOCK_D], dtype=tl.float32)
-            if K > 3:
-                t_3 = rt - (K - 4)
-                ok3 = (t_3 >= 0) & (t_3 < T)
-                x3 = tl.load(un_ptr + base_b + tl.where(ok3, t_3, 0).to(tl.int64)[:, None] * D + rd[None, :], mask=ok3[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
-                conv += x3 * w3[None, :]
-
-            sig = tl.sigmoid(conv)
-            silu_c = conv * sig
-            c_out = silu_c * ca[None, :]
-
-            acc_dscale += tl.sum(dout * (u_val + c_out))
-            d_sum = dout * sc
-            tl.store(du_ptr + base_b + rt64[:, None] * D + rd[None, :], d_sum, mask=mask)
-
-            acc_dca += tl.sum(d_sum * silu_c, axis=0)
-            d_conv = d_sum * ca[None, :] * (sig * (1.0 + conv * (1.0 - sig)))
-            tl.store(dconv_ptr + base_b + rt64[:, None] * D + rd[None, :], d_conv, mask=mask)
-
-            dcw0 += tl.sum(d_conv * x0, axis=0)
-            if K > 1:
-                dcw1 += tl.sum(d_conv * x1, axis=0)
-            if K > 2:
-                dcw2 += tl.sum(d_conv * x2, axis=0)
-            if K > 3:
-                dcw3 += tl.sum(d_conv * x3, axis=0)
-
-        tl.store(dcw_part_ptr + (pid_b * D + rd) * K + 0, dcw0, mask=d_mask)
-        if K > 1:
-            tl.store(dcw_part_ptr + (pid_b * D + rd) * K + 1, dcw1, mask=d_mask)
-        if K > 2:
-            tl.store(dcw_part_ptr + (pid_b * D + rd) * K + 2, dcw2, mask=d_mask)
-        if K > 3:
-            tl.store(dcw_part_ptr + (pid_b * D + rd) * K + 3, dcw3, mask=d_mask)
-
-        tl.store(dca_part_ptr + pid_b * D + rd, acc_dca, mask=d_mask)
-        tl.store(dscale_part_ptr + pid_b * n_d_blks + pid_d, acc_dscale)
-
-    @triton.jit
-    def _causal_dwconv_bwd_pass2_dun_kernel(
-        dconv_ptr,
-        cw_ptr,
-        dun_ptr,
-        B,
-        T,
-        D,
-        K: tl.constexpr,
-        BLOCK_T: tl.constexpr,
-        BLOCK_D: tl.constexpr,
-    ):
+        """Single-pass register-pipelined causal DWConv1d backward (zero `dconv` HBM, zero pass-2)."""
         pid_b = tl.program_id(0)
         pid_t = tl.program_id(1)
         pid_d = tl.program_id(2)
+        n_d_blks = tl.num_programs(2)
 
-        rt = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+        t_start = pid_t * T_CHUNK
+        t_end = tl.minimum(t_start + T_CHUNK, T)
+        n_steps = tl.maximum(t_end - t_start, 0)
+        part_idx = (pid_b * n_t_chunks + pid_t).to(tl.int64)
+
         rd = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
-        t_mask = rt < T
         d_mask = rd < D
-        mask = t_mask[:, None] & d_mask[None, :]
-        rt64 = rt.to(tl.int64)
         base_b = pid_b.to(tl.int64) * T * D
 
-        dun = tl.zeros([BLOCK_T, BLOCK_D], dtype=tl.float32)
-        for k in tl.static_range(K):
-            w_k = tl.load(cw_ptr + rd * K + k, mask=d_mask, other=0.0).to(tl.float32)
-            # Adjoint of causal tap: un[t] contributed to conv[t + (K - 1 - k)] with weight w_k
-            t_dst = rt + (K - 1 - k)
-            dst_ok = (t_dst >= 0) & (t_dst < T)
-            safe_t = tl.where(dst_ok, t_dst, 0).to(tl.int64)
-            dc_k = tl.load(
-                dconv_ptr + base_b + safe_t[:, None] * D + rd[None, :],
-                mask=dst_ok[:, None] & d_mask[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            dun += dc_k * w_k[None, :]
+        ring_idx = rd // d_ring
+        ca = tl.load(ca_ptr + ring_idx, mask=d_mask, other=0.0).to(tl.float32)
+        sc = 1.0 if SELF_RESIDUAL else tl.load(scale_ptr).to(tl.float32)
 
-        tl.store(dun_ptr + base_b + rt64[:, None] * D + rd[None, :], dun, mask=mask)
+        wl0 = tl.load(cw_ptr + rd * K + (K - 1), mask=d_mask, other=0.0).to(tl.float32)
+        wl1 = (
+            tl.load(cw_ptr + rd * K + (K - 2), mask=d_mask, other=0.0).to(tl.float32)
+            if K > 1
+            else tl.zeros([BLOCK_D], dtype=tl.float32)
+        )
+        wl2 = (
+            tl.load(cw_ptr + rd * K + (K - 3), mask=d_mask, other=0.0).to(tl.float32)
+            if K > 2
+            else tl.zeros([BLOCK_D], dtype=tl.float32)
+        )
+        wl3 = (
+            tl.load(cw_ptr + rd * K + (K - 4), mask=d_mask, other=0.0).to(tl.float32)
+            if K > 3
+            else tl.zeros([BLOCK_D], dtype=tl.float32)
+        )
+
+        x_m1 = tl.zeros([BLOCK_D], dtype=tl.float32)
+        x_m2 = tl.zeros([BLOCK_D], dtype=tl.float32)
+        x_m3 = tl.zeros([BLOCK_D], dtype=tl.float32)
+        if K > 1:
+            t_p1 = t_start - 1
+            if t_p1 >= 0:
+                x_m1 = tl.load(
+                    un_ptr + base_b + t_p1.to(tl.int64) * D + rd, mask=d_mask, other=0.0
+                ).to(tl.float32)
+        if K > 2:
+            t_p2 = t_start - 2
+            if t_p2 >= 0:
+                x_m2 = tl.load(
+                    un_ptr + base_b + t_p2.to(tl.int64) * D + rd, mask=d_mask, other=0.0
+                ).to(tl.float32)
+        if K > 3:
+            t_p3 = t_start - 3
+            if t_p3 >= 0:
+                x_m3 = tl.load(
+                    un_ptr + base_b + t_p3.to(tl.int64) * D + rd, mask=d_mask, other=0.0
+                ).to(tl.float32)
+
+        dc_m1 = tl.zeros([BLOCK_D], dtype=tl.float32)
+        dc_m2 = tl.zeros([BLOCK_D], dtype=tl.float32)
+        dc_m3 = tl.zeros([BLOCK_D], dtype=tl.float32)
+        du_m1 = tl.zeros([BLOCK_D], dtype=tl.float32)
+        du_m2 = tl.zeros([BLOCK_D], dtype=tl.float32)
+        du_m3 = tl.zeros([BLOCK_D], dtype=tl.float32)
+
+        dcwl0 = tl.zeros([BLOCK_D], dtype=tl.float32)
+        dcwl1 = tl.zeros([BLOCK_D], dtype=tl.float32)
+        dcwl2 = tl.zeros([BLOCK_D], dtype=tl.float32)
+        dcwl3 = tl.zeros([BLOCK_D], dtype=tl.float32)
+        acc_dca = tl.zeros([BLOCK_D], dtype=tl.float32)
+        acc_dscale = 0.0
+
+        total_steps = n_steps + (K - 1) if n_steps > 0 else 0
+        step = 0
+        while step < total_steps:
+            tau = t_start + step
+            if tau < T:
+                tau64 = tau.to(tl.int64)
+                x_cur = tl.load(un_ptr + base_b + tau64 * D + rd, mask=d_mask, other=0.0).to(tl.float32)
+                dout_cur = tl.load(dout_ptr + base_b + tau64 * D + rd, mask=d_mask, other=0.0).to(tl.float32)
+
+                conv = x_cur * wl0
+                if K > 1:
+                    conv += x_m1 * wl1
+                if K > 2:
+                    conv += x_m2 * wl2
+                if K > 3:
+                    conv += x_m3 * wl3
+
+                sig = tl.sigmoid(conv)
+                silu_c = conv * sig
+                d_sum = dout_cur if SELF_RESIDUAL else (dout_cur * sc)
+                dc_cur = d_sum * ca * (sig * (1.0 + conv * (1.0 - sig)))
+
+                if step < n_steps:
+                    if not SELF_RESIDUAL:
+                        u_cur = tl.load(u_ptr + base_b + tau64 * D + rd, mask=d_mask, other=0.0).to(tl.float32)
+                        acc_dscale += tl.sum(dout_cur * (u_cur + silu_c * ca))
+                        tl.store(du_ptr + base_b + tau64 * D + rd, d_sum, mask=d_mask)
+                    acc_dca += d_sum * silu_c
+                    dcwl0 += dc_cur * x_cur
+                    if K > 1:
+                        dcwl1 += dc_cur * x_m1
+                    if K > 2:
+                        dcwl2 += dc_cur * x_m2
+                    if K > 3:
+                        dcwl3 += dc_cur * x_m3
+
+                x_m3 = x_m2
+                x_m2 = x_m1
+                x_m1 = x_cur
+            else:
+                dc_cur = tl.zeros([BLOCK_D], dtype=tl.float32)
+                d_sum = tl.zeros([BLOCK_D], dtype=tl.float32)
+
+            if step >= K - 1:
+                t_out64 = (tau - (K - 1)).to(tl.int64)
+                if K == 1:
+                    dun_out = dc_cur * wl0
+                    du_out = d_sum
+                elif K == 2:
+                    dun_out = dc_m1 * wl0 + dc_cur * wl1
+                    du_out = du_m1
+                elif K == 3:
+                    dun_out = dc_m2 * wl0 + dc_m1 * wl1 + dc_cur * wl2
+                    du_out = du_m2
+                else:
+                    dun_out = dc_m3 * wl0 + dc_m2 * wl1 + dc_m1 * wl2 + dc_cur * wl3
+                    du_out = du_m3
+                out_grad = (dun_out + du_out) if SELF_RESIDUAL else dun_out
+                tl.store(dun_ptr + base_b + t_out64 * D + rd, out_grad, mask=d_mask)
+
+            dc_m3 = dc_m2
+            dc_m2 = dc_m1
+            dc_m1 = dc_cur
+            if SELF_RESIDUAL:
+                du_m3 = du_m2
+                du_m2 = du_m1
+                du_m1 = d_sum
+            step += 1
+
+        tl.store(dcw_part_ptr + (part_idx * D + rd) * K + (K - 1), dcwl0, mask=d_mask)
+        if K > 1:
+            tl.store(dcw_part_ptr + (part_idx * D + rd) * K + (K - 2), dcwl1, mask=d_mask)
+        if K > 2:
+            tl.store(dcw_part_ptr + (part_idx * D + rd) * K + (K - 3), dcwl2, mask=d_mask)
+        if K > 3:
+            tl.store(dcw_part_ptr + (part_idx * D + rd) * K + (K - 4), dcwl3, mask=d_mask)
+        tl.store(dca_part_ptr + part_idx * D + rd, acc_dca, mask=d_mask)
+        if not SELF_RESIDUAL:
+            tl.store(dscale_part_ptr + part_idx * n_d_blks + pid_d, acc_dscale)
 
     @triton.jit
     def _engram_hash_kernel(
@@ -618,9 +710,9 @@ if HAS_TRITON:
 
         out = torch.empty_like(un_c)
         block_d = min(128, max(64, triton.next_power_of_2(d_tot)))
-        block_t = 32
-        grid = (b_size, triton.cdiv(t_len, block_t), triton.cdiv(d_tot, block_d))
-        _causal_dwconv4_silu_add_fwd_kernel[grid](
+        t_chunk = 64
+        grid = (b_size, triton.cdiv(t_len, t_chunk), triton.cdiv(d_tot, block_d))
+        _causal_dwconv_pipelined_fwd_kernel[grid](
             un_c,
             cw2,
             ca1,
@@ -632,8 +724,9 @@ if HAS_TRITON:
             d_tot,
             d_ring,
             K=k_sz,
-            BLOCK_T=block_t,
+            T_CHUNK=t_chunk,
             BLOCK_D=block_d,
+            SELF_RESIDUAL=False,
             num_warps=4,
         )
         return out
@@ -670,25 +763,27 @@ if HAS_TRITON:
         sc0 = scale.reshape(()).contiguous()
         dout = grad_out.contiguous()
 
+        dun = torch.empty_like(un_c)
         du = torch.empty_like(u_c)
-        dconv = torch.empty((b_size, t_len, d_tot), device=un_c.device, dtype=torch.float32)
 
         block_d = min(128, max(64, triton.next_power_of_2(d_tot)))
-        block_t = 32
+        t_chunk = 64
+        n_t_chunks = triton.cdiv(t_len, t_chunk)
         n_d_blks = triton.cdiv(d_tot, block_d)
-        dcw_part = torch.empty((b_size, d_tot, k_sz), device=un_c.device, dtype=torch.float32)
-        dca_part = torch.empty((b_size, d_tot), device=un_c.device, dtype=torch.float32)
-        dscale_part = torch.empty((b_size, n_d_blks), device=un_c.device, dtype=torch.float32)
+        n_parts = b_size * n_t_chunks
+        dcw_part = torch.empty((n_parts, d_tot, k_sz), device=un_c.device, dtype=torch.float32)
+        dca_part = torch.empty((n_parts, d_tot), device=un_c.device, dtype=torch.float32)
+        dscale_part = torch.empty((n_parts, n_d_blks), device=un_c.device, dtype=torch.float32)
 
-        _causal_dwconv_bwd_pass1_kernel[(b_size, n_d_blks)](
+        _causal_dwconv_pipelined_bwd_kernel[(b_size, n_t_chunks, n_d_blks)](
             dout,
             un_c,
             cw2,
             ca1,
             u_c,
             sc0,
+            dun,
             du,
-            dconv,
             dcw_part,
             dca_part,
             dscale_part,
@@ -696,25 +791,11 @@ if HAS_TRITON:
             t_len,
             d_tot,
             d_ring,
-            C_RINGS=c_rings,
+            n_t_chunks,
             K=k_sz,
-            BLOCK_T=block_t,
+            T_CHUNK=t_chunk,
             BLOCK_D=block_d,
-            num_warps=4,
-        )
-
-        dun = torch.empty_like(un_c)
-        grid2 = (b_size, triton.cdiv(t_len, block_t), n_d_blks)
-        _causal_dwconv_bwd_pass2_dun_kernel[grid2](
-            dconv,
-            cw2,
-            dun,
-            b_size,
-            t_len,
-            d_tot,
-            K=k_sz,
-            BLOCK_T=block_t,
-            BLOCK_D=block_d,
+            SELF_RESIDUAL=False,
             num_warps=4,
         )
 
@@ -765,6 +846,140 @@ if HAS_TRITON:
 
     _causal_dwconv_fwd_op.register_autograd(
         _causal_dwconv_autograd_bwd, setup_context=_causal_dwconv_setup_ctx
+    )
+
+    @torch.library.custom_op("model1::canon_dwconv1d_silu_add_fwd", mutates_args=())
+    def _canon_dwconv_fwd_op(
+        x: torch.Tensor,
+        cw: torch.Tensor,
+        conv_alpha: torch.Tensor,
+        d_ring: int,
+    ) -> torch.Tensor:
+        x_c = x.contiguous()
+        b_size, t_len, d_tot = x_c.shape
+        k_sz = cw.shape[-1]
+        c_rings = d_tot // d_ring
+        cw2 = cw.reshape(d_tot, k_sz).contiguous()
+        ca1 = conv_alpha.reshape(c_rings).contiguous()
+        out = torch.empty_like(x_c)
+        block_d = min(128, max(64, triton.next_power_of_2(d_tot)))
+        t_chunk = 64
+        grid = (b_size, triton.cdiv(t_len, t_chunk), triton.cdiv(d_tot, block_d))
+        _causal_dwconv_pipelined_fwd_kernel[grid](
+            x_c,
+            cw2,
+            ca1,
+            x_c,
+            ca1,
+            out,
+            b_size,
+            t_len,
+            d_tot,
+            d_ring,
+            K=k_sz,
+            T_CHUNK=t_chunk,
+            BLOCK_D=block_d,
+            SELF_RESIDUAL=True,
+            num_warps=4,
+        )
+        return out
+
+    @_canon_dwconv_fwd_op.register_fake
+    def _canon_dwconv_fwd_fake(
+        x: torch.Tensor,
+        cw: torch.Tensor,
+        conv_alpha: torch.Tensor,
+        d_ring: int,
+    ) -> torch.Tensor:
+        _ = (cw, conv_alpha, d_ring)
+        return torch.empty(x.shape, device=x.device, dtype=x.dtype)
+
+    @torch.library.custom_op("model1::canon_dwconv1d_silu_add_bwd", mutates_args=())
+    def _canon_dwconv_bwd_op(
+        grad_out: torch.Tensor,
+        x: torch.Tensor,
+        cw: torch.Tensor,
+        conv_alpha: torch.Tensor,
+        d_ring: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        x_c = x.contiguous()
+        dout = grad_out.contiguous()
+        b_size, t_len, d_tot = x_c.shape
+        k_sz = cw.shape[-1]
+        c_rings = d_tot // d_ring
+        cw2 = cw.reshape(d_tot, k_sz).contiguous()
+        ca1 = conv_alpha.reshape(c_rings).contiguous()
+
+        dx = torch.empty_like(x_c)
+        block_d = min(128, max(64, triton.next_power_of_2(d_tot)))
+        t_chunk = 64
+        n_t_chunks = triton.cdiv(t_len, t_chunk)
+        n_d_blks = triton.cdiv(d_tot, block_d)
+        n_parts = b_size * n_t_chunks
+        dcw_part = torch.empty((n_parts, d_tot, k_sz), device=x_c.device, dtype=torch.float32)
+        dca_part = torch.empty((n_parts, d_tot), device=x_c.device, dtype=torch.float32)
+
+        _causal_dwconv_pipelined_bwd_kernel[(b_size, n_t_chunks, n_d_blks)](
+            dout,
+            x_c,
+            cw2,
+            ca1,
+            x_c,
+            ca1,
+            dx,
+            dx,
+            dcw_part,
+            dca_part,
+            dca_part,
+            b_size,
+            t_len,
+            d_tot,
+            d_ring,
+            n_t_chunks,
+            K=k_sz,
+            T_CHUNK=t_chunk,
+            BLOCK_D=block_d,
+            SELF_RESIDUAL=True,
+            num_warps=4,
+        )
+        dcw = dcw_part.sum(dim=0).view(cw.shape).to(cw.dtype)
+        dca = (
+            dca_part.sum(dim=0)
+            .view(c_rings, d_ring)
+            .sum(dim=-1)
+            .view(conv_alpha.shape)
+            .to(conv_alpha.dtype)
+        )
+        return dx, dcw, dca
+
+    @_canon_dwconv_bwd_op.register_fake
+    def _canon_dwconv_bwd_fake(
+        grad_out: torch.Tensor,
+        x: torch.Tensor,
+        cw: torch.Tensor,
+        conv_alpha: torch.Tensor,
+        d_ring: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        _ = (grad_out, d_ring)
+        return (
+            torch.empty(x.shape, device=x.device, dtype=x.dtype),
+            torch.empty(cw.shape, device=cw.device, dtype=cw.dtype),
+            torch.empty(conv_alpha.shape, device=conv_alpha.device, dtype=conv_alpha.dtype),
+        )
+
+    def _canon_dwconv_setup_ctx(ctx: Any, inputs: Any, output: Any) -> None:
+        x, cw, conv_alpha, d_ring = inputs
+        _ = output
+        ctx.save_for_backward(x, cw, conv_alpha)
+        ctx.d_ring = int(d_ring)
+
+    def _canon_dwconv_autograd_bwd(ctx: Any, grad_out: Any) -> tuple[Any, Any, Any, None]:
+        x, cw, conv_alpha = ctx.saved_tensors
+        dx, dcw, dca = _canon_dwconv_bwd_op(grad_out, x, cw, conv_alpha, ctx.d_ring)
+        return dx, dcw, dca, None
+
+    _canon_dwconv_fwd_op.register_autograd(
+        _canon_dwconv_autograd_bwd, setup_context=_canon_dwconv_setup_ctx
     )
 
     @torch.library.custom_op("model1::engram_hash", mutates_args=())
@@ -864,6 +1079,26 @@ def causal_dwconv1d_silu_add_triton(
     return causal_dwconv1d_silu_add_torch_ref(un, cw, conv_alpha, u, scale, d_ring)
 
 
+def canon_dwconv1d_silu_add_triton(
+    x: Any,
+    cw: Any,
+    conv_alpha: Any,
+    d_ring: int,
+) -> Any:
+    """Single-pass register-pipelined Canon `x + conv_alpha * SiLU(CausalDWConv1d(x))`."""
+    if not HAS_TORCH:
+        raise ImportError("PyTorch is required for canon_dwconv1d_silu_add_triton")
+    k_sz = int(cw.shape[-1])
+    if (
+        HAS_TRITON
+        and x.is_cuda
+        and 1 <= k_sz <= 4
+        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        return _canon_dwconv_fwd_op(x, cw, conv_alpha, int(d_ring))
+    return canon_dwconv1d_silu_add_torch_ref(x, cw, conv_alpha, d_ring)
+
+
 def engram_hash_triton(
     idx: Any,
     pat_offs: Any,
@@ -880,3 +1115,14 @@ def engram_hash_triton(
     return _engram_hash_op(
         idx, pat_offs, pat_lens, pat_ids, primes, offsets, head_seeds, hash_mults
     )
+
+
+if HAS_TRITON:
+    register_kernel(
+        "canon_dwconv1d_silu_add",
+        backend=Backend.CUDA,
+        framework=Framework.TORCH,
+        priority=50,
+        dtypes=("fp32", "bf16", "fp16"),
+        description="Blackwell single-pass register-pipelined Canon causal DWConv1d + SiLU + residual",
+    )(canon_dwconv1d_silu_add_triton)

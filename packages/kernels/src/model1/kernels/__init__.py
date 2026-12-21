@@ -4,6 +4,7 @@ from model1.kernels.parity import ParityResult, assert_parity, check_parity
 from model1.kernels.reference import (
     apply_rope_ref,
     block_attn_res_ref,
+    canon_dwconv1d_silu_add_ref,
     causal_sdpa_ref,
     fp8_linear_ref,
     grouped_gemm_ref,
@@ -15,6 +16,7 @@ from model1.kernels.reference import (
     ring_rms_norm_ref,
     rms_norm_ref,
     sigreg_char_fn_ref,
+    spin4_rotate_heads_ref,
     swiglu_ref,
     symm_xxt_ref,
 )
@@ -34,6 +36,7 @@ __all__ = [
     "apply_rope_ref",
     "assert_parity",
     "block_attn_res_ref",
+    "canon_dwconv1d_silu_add_ref",
     "causal_sdpa_ref",
     "check_parity",
     "dispatch_kernel",
@@ -48,6 +51,7 @@ __all__ = [
     "ring_rms_norm_ref",
     "rms_norm_ref",
     "sigreg_char_fn_ref",
+    "spin4_rotate_heads_ref",
     "swiglu_ref",
     "symm_xxt_ref",
 ]

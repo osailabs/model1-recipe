@@ -22,7 +22,7 @@ import torch.nn.functional as F
 from experiments.seed_v0_cpt.engram import EngramBank, EngramBankSpec
 from experiments.seed_v0_cpt.kernels import (
     block_attn_res,
-    causal_dwconv1d_silu_add,
+    canon_dwconv1d_silu_add,
     chunked_linear_ce,
     fast_sdpa,
     grouped_expert_mm,
@@ -31,6 +31,7 @@ from experiments.seed_v0_cpt.kernels import (
     quat_swiglu_packed,
     ring_rmsnorm,
     rope_qk_interleaved,
+    spin4_rotate_heads,
     swiglu_packed,
 )
 from experiments.seed_v0_cpt.ple import PerLayerEmbeddingBank
@@ -395,7 +396,7 @@ class RingCanonConv1d(nn.Module):
             else torch.cat([m.weight for m in self.dwconv_rings], dim=0)
         )
         ca = self.conv_alpha[0] if self.n_rings == 1 else torch.cat(list(self.conv_alpha), dim=0)
-        return causal_dwconv1d_silu_add(x, cw, ca, x, self._one, self.d_ring)
+        return canon_dwconv1d_silu_add(x, cw, ca, self.d_ring)
 
 
 class RingMHCMixer(nn.Module):
@@ -476,11 +477,42 @@ class RingMHCMixer(nn.Module):
         self._eye = torch.eye(new_c, device=dev, dtype=torch.float32)
         register_new_params_in_optimizer(optimizer, added)
 
+    def _compute_c2_gp(self, h: torch.Tensor) -> torch.Tensor:
+        """Exact analytic infinite-iteration Sinkhorn off-diagonal weight `g * p` (`[B, T]`) for `C=2`."""
+        b_size, t_len, _ = h.shape
+        h_r = h.view(b_size, t_len, 2, self.d_ring)
+        w0 = torch.cat((self.q_dyn_rings[0].weight, self.k_dyn_rings[0].weight), dim=0)
+        w1 = torch.cat((self.q_dyn_rings[1].weight, self.k_dyn_rings[1].weight), dim=0)
+        qk0 = F.linear(h_r[:, :, 0, :], w0).float()
+        qk1 = F.linear(h_r[:, :, 1, :], w1).float()
+        q0, k0 = qk0.split(self.dyn_dim, dim=-1)
+        q1, k1 = qk1.split(self.dyn_dim, dim=-1)
+        q0 = q0 * torch.rsqrt(q0.square().mean(dim=-1, keepdim=True) + 1.0)
+        k0 = k0 * torch.rsqrt(k0.square().mean(dim=-1, keepdim=True) + 1.0)
+        q1 = q1 * torch.rsqrt(q1.square().mean(dim=-1, keepdim=True) + 1.0)
+        k1 = k1 * torch.rsqrt(k1.square().mean(dim=-1, keepdim=True) + 1.0)
+        m_s = self.m_logits.float()
+        stat_diff = (m_s[0, 1] + m_s[1, 0]) - (m_s[0, 0] + m_s[1, 1])
+        dyn_diff = -((q0 - q1) * (k0 - k1)).sum(dim=-1) * (
+            self.mhc_dyn_alpha.float() * (1.0 / math.sqrt(float(self.dyn_dim)))
+        )
+        p = torch.sigmoid(0.5 * (stat_diff + dyn_diff))
+        a = self.mhc_alpha.float()
+        g = torch.where(a >= 0.0, torch.tanh(a), 0.15 * torch.tanh(a))
+        return g * p
+
     def compute_mixing_matrix(self, h: torch.Tensor) -> torch.Tensor:
         """Compute token-wise `[B, T, C, C]` Birkhoff-polytope cross-ring mixing matrix `H`."""
         b_size, t_len, _ = h.shape
         if self.n_rings <= 1:
             return torch.ones((b_size, t_len, 1, 1), device=h.device, dtype=torch.float32)
+        if self.n_rings == 2:
+            gp = self._compute_c2_gp(h)
+            one_m = 1.0 - gp
+            return torch.stack(
+                (torch.stack((one_m, gp), dim=-1), torch.stack((gp, one_m), dim=-1)),
+                dim=-2,
+            )
         h_r = h.view(b_size, t_len, self.n_rings, self.d_ring)
         q_dyn = torch.stack(
             [self.q_dyn_rings[c](h_r[:, :, c, :]) for c in range(self.n_rings)], dim=2
@@ -508,6 +540,13 @@ class RingMHCMixer(nn.Module):
         if self.n_rings <= 1:
             return h
         b_size, t_len, _ = h.shape
+        if self.n_rings == 2:
+            gp = self._compute_c2_gp(h).to(h.dtype).unsqueeze(-1)
+            h_r = h.view(b_size, t_len, 2, self.d_ring)
+            h0 = h_r[:, :, 0, :]
+            h1 = h_r[:, :, 1, :]
+            diff = (h1 - h0) * gp
+            return torch.cat((h0 + diff, h1 - diff), dim=-1)
         h_mat = self.compute_mixing_matrix(h)
         h_r = h.view(b_size, t_len, self.n_rings, self.d_ring)
         return torch.matmul(h_mat.to(h.dtype), h_r).reshape(b_size, t_len, -1)
@@ -1195,21 +1234,40 @@ class RingGQA(nn.Module):
                 rot_raw.view(b_size, t_len, g_cnt, n_sp_kv, m_h, 2, 3)
                 * a_rots.view(1, 1, g_cnt, 1, 1, 1, 1)
             ).permute(0, 2, 3, 1, 4, 5, 6)  # [B, G, n_sp_kv, T, m_h, 2, 3]
-            q_dyn_l = _su2_exp(b_all[..., 0, :])
-            q_dyn_r = _su2_exp(b_all[..., 1, :])
-            q_dyn_lq = q_dyn_l.repeat_interleave(rep, dim=2) if rep != 1 else q_dyn_l
-            q_dyn_rq = q_dyn_r.repeat_interleave(rep, dim=2) if rep != 1 else q_dyn_r
 
-            dt = q_g.dtype
-            q_sp = q_g[:, :, h_rope:].float().view(b_size, g_cnt, n_sp, t_len, m_h, 2, 4)
-            k_sp = k_g[:, :, kv_rope:].float().view(b_size, g_cnt, n_sp_kv, t_len, m_h, 2, 4)
-            v_sp = v_g[:, :, kv_rope:].float().view(b_size, g_cnt, n_sp_kv, t_len, m_h, 2, 4)
+            if grp0.spin4_pos_mode == "hybrid_rope":
+                q_dyn = _su2_exp(b_all).reshape(b_size, g_cnt, n_sp_kv, t_len, d_head)
+                q_sdpa = spin4_rotate_heads(q_g, q_dyn, h_rope, conjugate=False)
+                k_sdpa = spin4_rotate_heads(k_g, q_dyn, kv_rope, conjugate=False)
+                v_sdpa = spin4_rotate_heads(v_g, q_dyn, kv_rope, conjugate=False)
+                y_flat = fast_sdpa(
+                    q_sdpa.reshape(b_size, g_cnt * n_heads, t_len, d_head),
+                    k_sdpa.reshape(b_size, g_cnt * n_kv, t_len, d_head),
+                    v_sdpa.reshape(b_size, g_cnt * n_kv, t_len, d_head),
+                    is_causal=True,
+                    block_mask=block_mask,
+                )
+                y_g = spin4_rotate_heads(
+                    y_flat.view(b_size, g_cnt, n_heads, t_len, d_head),
+                    q_dyn,
+                    h_rope,
+                    conjugate=True,
+                )
+            else:
+                q_dyn_l = _su2_exp(b_all[..., 0, :])
+                q_dyn_r = _su2_exp(b_all[..., 1, :])
+                q_dyn_lq = q_dyn_l.repeat_interleave(rep, dim=2) if rep != 1 else q_dyn_l
+                q_dyn_rq = q_dyn_r.repeat_interleave(rep, dim=2) if rep != 1 else q_dyn_r
 
-            q_l = _quat_mul(q_dyn_lq, q_sp[..., 0, :])
-            q_r = _quat_mul(q_dyn_rq, q_sp[..., 1, :])
-            k_l = _quat_mul(q_dyn_l, k_sp[..., 0, :])
-            k_r = _quat_mul(q_dyn_r, k_sp[..., 1, :])
-            if grp0.spin4_pos_mode == "spin4_subgroup":
+                dt = q_g.dtype
+                q_sp = q_g[:, :, h_rope:].float().view(b_size, g_cnt, n_sp, t_len, m_h, 2, 4)
+                k_sp = k_g[:, :, kv_rope:].float().view(b_size, g_cnt, n_sp_kv, t_len, m_h, 2, 4)
+                v_sp = v_g[:, :, kv_rope:].float().view(b_size, g_cnt, n_sp_kv, t_len, m_h, 2, 4)
+
+                q_l = _quat_mul(q_dyn_lq, q_sp[..., 0, :])
+                q_r = _quat_mul(q_dyn_rq, q_sp[..., 1, :])
+                k_l = _quat_mul(q_dyn_l, k_sp[..., 0, :])
+                k_r = _quat_mul(q_dyn_r, k_sp[..., 1, :])
                 p_l, p_r = grp0._spin4_pos_quats(torch.arange(t_len, device=x.device, dtype=torch.long))
                 p_l = p_l.view(1, 1, 1, t_len, m_h, 4)
                 p_r = p_r.view(1, 1, 1, t_len, m_h, 4)
@@ -1217,33 +1275,33 @@ class RingGQA(nn.Module):
                 q_r = _quat_mul(q_r, p_r)
                 k_l = _quat_mul(k_l, p_l)
                 k_r = _quat_mul(k_r, p_r)
-            v_l = _quat_mul(q_dyn_l, v_sp[..., 0, :])
-            v_r = _quat_mul(q_dyn_r, v_sp[..., 1, :])
+                v_l = _quat_mul(q_dyn_l, v_sp[..., 0, :])
+                v_r = _quat_mul(q_dyn_r, v_sp[..., 1, :])
 
-            q_sp_out = torch.stack((q_l, q_r), dim=-2).reshape(b_size, g_cnt, n_sp, t_len, d_head).to(dt)
-            k_sp_out = torch.stack((k_l, k_r), dim=-2).reshape(b_size, g_cnt, n_sp_kv, t_len, d_head).to(dt)
-            v_sp_out = torch.stack((v_l, v_r), dim=-2).reshape(b_size, g_cnt, n_sp_kv, t_len, d_head).to(dt)
+                q_sp_out = torch.stack((q_l, q_r), dim=-2).reshape(b_size, g_cnt, n_sp, t_len, d_head).to(dt)
+                k_sp_out = torch.stack((k_l, k_r), dim=-2).reshape(b_size, g_cnt, n_sp_kv, t_len, d_head).to(dt)
+                v_sp_out = torch.stack((v_l, v_r), dim=-2).reshape(b_size, g_cnt, n_sp_kv, t_len, d_head).to(dt)
 
-            if h_rope == 0:
-                q_sdpa, k_sdpa, v_sdpa = q_sp_out, k_sp_out, v_sp_out
-            else:
-                q_sdpa = torch.cat((q_g[:, :, :h_rope], q_sp_out), dim=2)
-                k_sdpa = torch.cat((k_g[:, :, :kv_rope], k_sp_out), dim=2)
-                v_sdpa = torch.cat((v_g[:, :, :kv_rope], v_sp_out), dim=2)
+                if h_rope == 0:
+                    q_sdpa, k_sdpa, v_sdpa = q_sp_out, k_sp_out, v_sp_out
+                else:
+                    q_sdpa = torch.cat((q_g[:, :, :h_rope], q_sp_out), dim=2)
+                    k_sdpa = torch.cat((k_g[:, :, :kv_rope], k_sp_out), dim=2)
+                    v_sdpa = torch.cat((v_g[:, :, :kv_rope], v_sp_out), dim=2)
 
-            y_flat = fast_sdpa(
-                q_sdpa.reshape(b_size, g_cnt * n_heads, t_len, d_head),
-                k_sdpa.reshape(b_size, g_cnt * n_kv, t_len, d_head),
-                v_sdpa.reshape(b_size, g_cnt * n_kv, t_len, d_head),
-                is_causal=True,
-                block_mask=block_mask,
-            )
-            y_g = y_flat.view(b_size, g_cnt, n_heads, t_len, d_head)
-            y_sp = y_g[:, :, h_rope:].float().view(b_size, g_cnt, n_sp, t_len, m_h, 2, 4)
-            y_ul = _quat_mul(_quat_conj(q_dyn_lq), y_sp[..., 0, :])
-            y_ur = _quat_mul(_quat_conj(q_dyn_rq), y_sp[..., 1, :])
-            y_sp_out = torch.stack((y_ul, y_ur), dim=-2).reshape(b_size, g_cnt, n_sp, t_len, d_head).to(dt)
-            y_g = y_sp_out if h_rope == 0 else torch.cat((y_g[:, :, :h_rope], y_sp_out), dim=2)
+                y_flat = fast_sdpa(
+                    q_sdpa.reshape(b_size, g_cnt * n_heads, t_len, d_head),
+                    k_sdpa.reshape(b_size, g_cnt * n_kv, t_len, d_head),
+                    v_sdpa.reshape(b_size, g_cnt * n_kv, t_len, d_head),
+                    is_causal=True,
+                    block_mask=block_mask,
+                )
+                y_g = y_flat.view(b_size, g_cnt, n_heads, t_len, d_head)
+                y_sp = y_g[:, :, h_rope:].float().view(b_size, g_cnt, n_sp, t_len, m_h, 2, 4)
+                y_ul = _quat_mul(_quat_conj(q_dyn_lq), y_sp[..., 0, :])
+                y_ur = _quat_mul(_quat_conj(q_dyn_rq), y_sp[..., 1, :])
+                y_sp_out = torch.stack((y_ul, y_ur), dim=-2).reshape(b_size, g_cnt, n_sp, t_len, d_head).to(dt)
+                y_g = y_sp_out if h_rope == 0 else torch.cat((y_g[:, :, :h_rope], y_sp_out), dim=2)
 
         # 4. Single fused Qwen3 attention gate projection across all G groups
         if grp0.attn_gate_mode != "none":

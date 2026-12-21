@@ -1285,9 +1285,11 @@ def test_tier1_compute_multipliers_zero_shock_fused_kv_growth_and_normuon(tmp_pa
     opt.step()
 
     # 5. Verify Sinkhorn Birkhoff-polytope invariants on RingMHCMixer (H >= 0, row/col sums == 1, ||H||_2 <= 1)
+    #    and exact parity between analytic C=2 closed form and iterative Sinkhorn-Knopp!
     model.eval()
     with torch.no_grad():
         ly0.mhc.mhc_alpha.fill_(0.6)
+        ly0.mhc.m_logits.normal_(std=0.4)
         h_probe = torch.randn(2, 6, model.d_model)
         h_mat = ly0.mhc.compute_mixing_matrix(h_probe)
         assert float(h_mat.min().item()) >= -1e-7
@@ -1295,6 +1297,23 @@ def test_tier1_compute_multipliers_zero_shock_fused_kv_growth_and_normuon(tmp_pa
         assert float((h_mat.sum(dim=-2) - 1.0).abs().max().item()) < 1e-6
         svals = torch.linalg.svdvals(h_mat)
         assert float(svals.max().item()) <= 1.0 + 1e-5
+        # Verify forward matches explicit H @ h_r and iterative 16-step Sinkhorn to < 1e-6
+        h_out = ly0.mhc(h_probe)
+        h_exp = torch.matmul(h_mat.to(h_probe.dtype), h_probe.view(2, 6, 2, cfg.d_ring)).reshape(2, 6, -1)
+        assert float((h_out - h_exp).abs().max().item()) < 1e-6
+        h_r = h_probe.view(2, 6, 2, cfg.d_ring)
+        qd = torch.stack([ly0.mhc.q_dyn_rings[c](h_r[:, :, c, :]) for c in range(2)], dim=2).float()
+        kd = torch.stack([ly0.mhc.k_dyn_rings[c](h_r[:, :, c, :]) for c in range(2)], dim=2).float()
+        qd = qd * torch.rsqrt(qd.square().mean(dim=-1, keepdim=True) + 1.0)
+        kd = kd * torch.rsqrt(kd.square().mean(dim=-1, keepdim=True) + 1.0)
+        log_p = ly0.mhc.m_logits.float().view(1, 1, 2, 2) + torch.matmul(qd, kd.transpose(-1, -2)) * (
+            ly0.mhc.mhc_dyn_alpha.float() / (ly0.mhc.dyn_dim**0.5)
+        )
+        for _ in range(16):
+            log_p = log_p - torch.logsumexp(log_p, dim=-1, keepdim=True)
+            log_p = log_p - torch.logsumexp(log_p, dim=-2, keepdim=True)
+        h_iter = torch.eye(2) + torch.tanh(ly0.mhc.mhc_alpha.float()) * (torch.exp(log_p) - torch.eye(2))
+        assert float((h_mat - h_iter).abs().max().item()) < 1e-6
 
     # 6. Verify exact parity of Fused Multi-Head-Group RingGQA & Fused Multi-Hub SharedQuatHub vs sequential
     with torch.no_grad():

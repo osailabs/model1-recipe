@@ -18,6 +18,8 @@ from model1.kernels.triton.cut_cross_entropy import (
     cut_linear_ce_triton,
 )
 from model1.kernels.triton.engram import (
+    canon_dwconv1d_silu_add_torch_ref,
+    canon_dwconv1d_silu_add_triton,
     causal_dwconv1d_silu_add_torch_ref,
     causal_dwconv1d_silu_add_triton,
     engram_dot_gate_torch_ref,
@@ -59,12 +61,18 @@ from model1.kernels.triton.sigreg import (
     sigreg_char_fn_torch_ref,
     sigreg_char_fn_triton,
 )
+from model1.kernels.triton.spin4 import (
+    spin4_rotate_heads_torch_ref,
+    spin4_rotate_heads_triton,
+)
 
 __all__ = [
     "HAS_TORCH",
     "HAS_TRITON",
     "block_attn_res_torch_ref",
     "block_attn_res_triton",
+    "canon_dwconv1d_silu_add_torch_ref",
+    "canon_dwconv1d_silu_add_triton",
     "causal_dwconv1d_silu_add_torch_ref",
     "causal_dwconv1d_silu_add_triton",
     "cut_linear_ce_torch_ref",
@@ -95,6 +103,8 @@ __all__ = [
     "rope_qk_interleaved_triton",
     "sigreg_char_fn_torch_ref",
     "sigreg_char_fn_triton",
+    "spin4_rotate_heads_torch_ref",
+    "spin4_rotate_heads_triton",
     "swiglu_packed_torch_ref",
     "swiglu_packed_triton",
     "symm_poly_gram_triton",

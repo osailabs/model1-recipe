@@ -271,16 +271,25 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
                 torch._foreach_add_(bufs_all, gs_f32)
                 us_in = torch._foreach_add(gs_f32, bufs_all, alpha=beta)
 
-                buckets: dict[tuple[int, int, torch.device], list[tuple[torch.Tensor, torch.Tensor]]] = {}
+                buckets: dict[
+                    tuple[int, int, torch.device, torch.dtype], list[tuple[torch.Tensor, torch.Tensor]]
+                ] = {}
                 for p, u_in in zip(ps_all, us_in, strict=True):
-                    buckets.setdefault((u_in.shape[0], u_in.shape[1], p.device), []).append((p, u_in))
-                for (m_dim, n_dim, _dev), items in buckets.items():
+                    buckets.setdefault((u_in.shape[0], u_in.shape[1], p.device, p.dtype), []).append(
+                        (p, u_in)
+                    )
+                for (m_dim, n_dim, _dev, p_dtype), items in buckets.items():
                     ps = [p for p, _ in items]
                     if kind == "muon_exp_uv":
                         d_exp = n_dim // 2
                         scale = 0.2 * math.sqrt(float(max(m_dim, d_exp)))
-                        g_stack = torch.cat(
-                            [torch.stack([u[:, :d_exp], u[:, d_exp:]], dim=0) for _, u in items], dim=0
+                        n_items = len(items)
+                        u_stack = torch.stack([u for _, u in items], dim=0)
+                        g_stack = (
+                            u_stack.view(n_items, m_dim, 2, d_exp)
+                            .transpose(1, 2)
+                            .reshape(n_items * 2, m_dim, d_exp)
+                            .contiguous()
                         )
                         u2_flat = _batched_orthogonalize(g_stack, self.ortho_mode)
                         if self.use_normuon:
@@ -300,11 +309,14 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
                                 reduce_dim=1,
                                 beta2=self.normuon_beta2,
                             )
-                            v_new_3d = v_new.view(len(items), 2, 1, d_exp)
-                            for i, p in enumerate(ps):
-                                self.state[p]["normuon_v"].copy_(v_new_3d[i])
-                        u2 = u2_flat.view(len(items), 2, m_dim, d_exp)
-                        us = [torch.cat((u2[i, 0], u2[i, 1]), dim=1).to(ps[i].dtype) for i in range(len(items))]
+                            torch._foreach_copy_(v_list, list(v_new.view(n_items, 2, 1, d_exp).unbind(0)))
+                        u2_cat = (
+                            u2_flat.view(n_items, 2, m_dim, d_exp)
+                            .transpose(1, 2)
+                            .reshape(n_items, m_dim, n_dim)
+                            .to(p_dtype)
+                        )
+                        us = list(u2_cat.unbind(0))
                     else:
                         scale = 0.2 * math.sqrt(float(max(m_dim, n_dim)))
                         u_orth = _batched_orthogonalize(
@@ -330,9 +342,8 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
                                 reduce_dim=reduce_dim,
                                 beta2=self.normuon_beta2,
                             )
-                            for i, p in enumerate(ps):
-                                self.state[p]["normuon_v"].copy_(v_new_2d[i])
-                        us = [u_orth[i].to(ps[i].dtype) for i in range(len(items))]
+                            torch._foreach_copy_(v_list_2d, list(v_new_2d.unbind(0)))
+                        us = list(u_orth.to(p_dtype).unbind(0))
                     if wd != 0.0:
                         if self.cautious_wd:
                             # Pure multi-tensor Cautious WD: sign(u * p).clamp_min(0) == 1[u * p > 0]

@@ -16,6 +16,10 @@ from model1.kernels.triton import HAS_TRITON, grouped_gemm_triton
 from model1.kernels.triton import block_attn_res_torch_ref as block_attn_res_ref
 from model1.kernels.triton import block_attn_res_triton as block_attn_res
 from model1.kernels.triton import (
+    canon_dwconv1d_silu_add_torch_ref as canon_dwconv1d_silu_add_ref,
+)
+from model1.kernels.triton import canon_dwconv1d_silu_add_triton as canon_dwconv1d_silu_add
+from model1.kernels.triton import (
     causal_dwconv1d_silu_add_torch_ref as causal_dwconv1d_silu_add_ref,
 )
 from model1.kernels.triton import causal_dwconv1d_silu_add_triton as causal_dwconv1d_silu_add
@@ -42,6 +46,8 @@ from model1.kernels.triton import rope_qk_interleaved_torch_ref as rope_qk_inter
 from model1.kernels.triton import rope_qk_interleaved_triton as rope_qk_interleaved
 from model1.kernels.triton import sigreg_char_fn_torch_ref as sigreg_char_fn_ref
 from model1.kernels.triton import sigreg_char_fn_triton as sigreg_char_fn
+from model1.kernels.triton import spin4_rotate_heads_torch_ref as spin4_rotate_heads_ref
+from model1.kernels.triton import spin4_rotate_heads_triton as spin4_rotate_heads
 from model1.kernels.triton import swiglu_packed_torch_ref as swiglu_packed_ref
 from model1.kernels.triton import swiglu_packed_triton as swiglu_packed
 from model1.kernels.triton import symm_xxt_torch_ref as symm_xxt_ref
@@ -52,6 +58,8 @@ __all__ = [
     "block_attn_res",
     "block_attn_res_ref",
     "build_doc_block_mask",
+    "canon_dwconv1d_silu_add",
+    "canon_dwconv1d_silu_add_ref",
     "causal_dwconv1d_silu_add",
     "causal_dwconv1d_silu_add_ref",
     "chunked_linear_ce",
@@ -80,6 +88,8 @@ __all__ = [
     "rope_qk_interleaved_ref",
     "sigreg_char_fn",
     "sigreg_char_fn_ref",
+    "spin4_rotate_heads",
+    "spin4_rotate_heads_ref",
     "swiglu_packed",
     "swiglu_packed_ref",
     "symm_xxt",

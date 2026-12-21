@@ -182,7 +182,7 @@ class StreamingHFMixLoader:
         batch_size: int = 64,
         seed: int = 42,
         tok_threads: int = 16,
-        prefetch_batches: int = 8,
+        prefetch_batches: int = 16,
         pack_docs: bool = False,
         mask_eod_cross_doc: bool = False,
         min_cursors_per_domain: int = 4,
@@ -540,6 +540,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--moe-lb-gamma", type=float, default=1e-2)
     p.add_argument("--use-jepa", action="store_true", help="Enable joint Multi-Span EMA-JEPA loss")
+    p.add_argument(
+        "--jepa-every",
+        type=int,
+        default=1,
+        help="Run Multi-Span EMA-JEPA every N training steps (e.g. 4 amortizes JEPA overhead by 75%%)",
+    )
+    p.add_argument(
+        "--jepa-batch-frac",
+        type=float,
+        default=1.0,
+        help="Fraction of each microbatch passed to JEPA head (e.g. 0.5 at bs=256 keeps 65k JEPA tokens/call)",
+    )
     p.add_argument("--attach-ple", action="store_true", help="Attach zero-shock Per-Layer Embeddings (PLE)")
     p.add_argument("--ple-dim", type=int, default=64, help="Per-layer embedding width (d_ple)")
     p.add_argument("--ple-dropout", type=float, default=0.10, help="Training PLE dropout probability")
@@ -1044,10 +1056,14 @@ def main() -> int:
             )
             print(f"  >>> Pushed private HF checkpoint {args.hf_ckpt_repo}/checkpoints/{tag} @ {oid[:10]}")
 
+    jepa_every = max(1, int(args.jepa_every))
+    jepa_batch_frac = max(0.05, min(1.0, float(args.jepa_batch_frac)))
+
     print(
         f"\nStarting CPT [{args.run_tag}] from [{args.seed_tag}]: "
         f"target={args.target_tokens:,} tok ({total_steps:,} steps @ {toks_per_step:,} tok/step), "
-        f"loops={loop_choices}/{loop_probs}, use_jepa={args.use_jepa}"
+        f"loops={loop_choices}/{loop_probs}, use_jepa={args.use_jepa} "
+        f"(every={jepa_every}, batch_frac={jepa_batch_frac:.2f})"
     )
 
     model.train()
@@ -1079,12 +1095,17 @@ def main() -> int:
     )
 
     def _run_train_microbatch(
-        xb: torch.Tensor, yb: torch.Tensor, cur_r: int, bmask: Any = None
+        xb: torch.Tensor,
+        yb: torch.Tensor,
+        cur_r: int,
+        bmask: Any = None,
+        *,
+        run_jepa: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         ce_loss, trunk_partial = trunk_ce_fn(xb, yb, cur_r, bmask)
         total_l = ce_loss
         aux_l = torch.zeros((), device=xb.device, dtype=torch.float32)
-        if mtp_head is not None or jepa_head is not None:
+        if mtp_head is not None or (jepa_head is not None and run_jepa):
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                 if mtp_head is not None:
                     mtp_l = mtp_head.compute_loss(
@@ -1096,12 +1117,17 @@ def main() -> int:
                     )
                     total_l = total_l + mtp_l
                     aux_l = aux_l + mtp_l.detach().float()
-                if jepa_head is not None:
+                if jepa_head is not None and run_jepa:
+                    if jepa_batch_frac < 1.0 and xb.size(0) > 1:
+                        b_j = max(1, round(xb.size(0) * jepa_batch_frac))
+                        xb_j, yb_j, tp_j = xb[:b_j], yb[:b_j], trunk_partial[:b_j]
+                    else:
+                        xb_j, yb_j, tp_j = xb, yb, trunk_partial
                     j_loss, _ = jepa_head.compute_jepa_losses(
                         model,
-                        xb,
-                        yb,
-                        trunk_partial,
+                        xb_j,
+                        yb_j,
+                        tp_j,
                         use_fp8_lm_head=args.fp8_lm_head,
                         return_stats=False,
                     )
@@ -1139,7 +1165,10 @@ def main() -> int:
         for step_i in range(1, total_steps + 1):
             lr_scale = cosine_warmup_scale(step_i - 1, total_steps, args.warmup_steps, min_ratio=0.1)
             optimizer.set_lr_scale(lr_scale)
-            if jepa_opt is not None:
+            run_jepa_step = (jepa_head is not None) and (
+                ((step_i - 1) % jepa_every == 0) or (step_i == total_steps)
+            )
+            if jepa_opt is not None and run_jepa_step:
                 for pg in jepa_opt.param_groups:
                     pg["lr"] = args.lr_jepa * lr_scale
             if mtp_opt is not None:
@@ -1147,7 +1176,7 @@ def main() -> int:
                     pg["lr"] = args.lr_adamw * lr_scale
 
             optimizer.zero_grad(set_to_none=True)
-            if jepa_opt is not None:
+            if jepa_opt is not None and run_jepa_step:
                 jepa_opt.zero_grad(set_to_none=True)
             if mtp_opt is not None:
                 mtp_opt.zero_grad(set_to_none=True)
@@ -1160,9 +1189,11 @@ def main() -> int:
             for _ in range(args.grad_accum):
                 xb, yb = loader.next_batch(device)
                 bmask = build_doc_block_mask(xb, eod_id) if args.doc_mask else None
-                total_loss, ce_val, j_val = _run_train_microbatch(xb, yb, cur_r, bmask)
+                total_loss, ce_val, j_val = _run_train_microbatch(
+                    xb, yb, cur_r, bmask, run_jepa=run_jepa_step
+                )
                 step_ce_t = step_ce_t + ce_val / float(args.grad_accum)
-                if jepa_head is not None or mtp_head is not None:
+                if run_jepa_step or mtp_head is not None:
                     step_jepa_t = step_jepa_t + j_val / float(args.grad_accum)
                 (total_loss / args.grad_accum).backward()
                 new_tokens += int(yb.numel())
@@ -1170,7 +1201,7 @@ def main() -> int:
             gn_model = nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
             gn_jepa = (
                 nn.utils.clip_grad_norm_(jepa_head.parameters(), args.grad_clip)
-                if (jepa_head is not None and jepa_opt is not None)
+                if (run_jepa_step and jepa_head is not None and jepa_opt is not None)
                 else None
             )
             gn_mtp = (
@@ -1197,7 +1228,7 @@ def main() -> int:
                     flush=True,
                 )
                 optimizer.zero_grad(set_to_none=True)
-                if jepa_opt is not None:
+                if jepa_opt is not None and run_jepa_step:
                     jepa_opt.zero_grad(set_to_none=True)
                 if mtp_opt is not None:
                     mtp_opt.zero_grad(set_to_none=True)
@@ -1232,7 +1263,7 @@ def main() -> int:
             if eigen_swa is not None:
                 eigen_swa.update_weights(model, step=step_i)
 
-            if jepa_head is not None and jepa_opt is not None:
+            if run_jepa_step and jepa_head is not None and jepa_opt is not None:
                 jepa_opt.step()
                 jepa_head.ema_update_()
             if mtp_head is not None and mtp_opt is not None:
@@ -1240,9 +1271,10 @@ def main() -> int:
 
             if need_log:
                 step_ce = float(step_ce_t.item())
-                step_jepa = float(step_jepa_t.item())
                 ce_ema = step_ce if step_i == 1 else (0.95 * ce_ema + 0.05 * step_ce)
-                jepa_ema = step_jepa if step_i == 1 else (0.95 * jepa_ema + 0.05 * step_jepa)
+                if run_jepa_step or mtp_head is not None:
+                    step_jepa = float(step_jepa_t.item())
+                    jepa_ema = step_jepa if (step_i == 1 or jepa_ema == 0.0) else (0.95 * jepa_ema + 0.05 * step_jepa)
                 elapsed = max(1e-3, time.perf_counter() - t_start)
                 tps = new_tokens / elapsed
                 moe_s = model.moe_balance_summary()

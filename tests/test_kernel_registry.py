@@ -11,6 +11,7 @@ from model1.kernels import (
     apply_rope_ref,
     assert_parity,
     block_attn_res_ref,
+    canon_dwconv1d_silu_add_ref,
     causal_sdpa_ref,
     check_parity,
     dispatch_kernel,
@@ -24,6 +25,7 @@ from model1.kernels import (
     ring_rms_norm_ref,
     rms_norm_ref,
     sigreg_char_fn_ref,
+    spin4_rotate_heads_ref,
     swiglu_ref,
     symm_xxt_ref,
 )
@@ -306,3 +308,69 @@ def test_pin4_ring_rmsnorm_reference_isometry_and_backward_parity() -> None:
     g_ana = _pin4_bwd_unit_analytic_ref(dy, xt2.detach(), wt2.detach(), vt2.detach(), wqt2.detach(), crt2.detach(), cot2.detach(), eps=1e-6)
     for name, ga, gn in zip(("dx", "dw", "dv_u", "dw_u", "dc_ref", "dc_odd"), g_auto, g_ana, strict=True):
         assert_parity(gn.numpy(), ga.numpy(), atol=1e-5, rtol=1e-5, label=f"pin4_bwd_{name}")
+
+
+def test_canon_dwconv1d_and_spin4_rotate_heads_reference_parity() -> None:
+    rng = np.random.default_rng(77)
+
+    # Canon DWConv1d: zero alpha is exact identity; strictly causal; matches PyTorch ref
+    b_sz, t_len, c_rings, d_ring, k_sz = 2, 11, 2, 16, 4
+    x = rng.normal(size=(b_sz, t_len, c_rings * d_ring)).astype(np.float32)
+    cw = rng.normal(scale=0.2, size=(c_rings * d_ring, 1, k_sz)).astype(np.float32)
+    ca_zero = np.zeros((c_rings,), dtype=np.float32)
+    ca = rng.normal(scale=0.3, size=(c_rings,)).astype(np.float32)
+
+    assert_parity(
+        canon_dwconv1d_silu_add_ref(x, cw, ca_zero, d_ring),
+        x,
+        atol=1e-6,
+        rtol=1e-6,
+        label="canon_zero_shock",
+    )
+    y_c = canon_dwconv1d_silu_add_ref(x, cw, ca, d_ring)
+    x_fut = x.copy()
+    x_fut[:, 6:, :] += 5.0
+    assert_parity(
+        y_c[:, :6, :],
+        canon_dwconv1d_silu_add_ref(x_fut, cw, ca, d_ring)[:, :6, :],
+        atol=1e-6,
+        rtol=1e-6,
+        label="canon_causality",
+    )
+    assert dispatch_kernel("canon_dwconv1d_silu_add", backend=Backend.CPU, framework=Framework.NUMPY) is canon_dwconv1d_silu_add_ref
+
+    # Spin(4) head rotation: exact isometry, exact inverse via conjugate=True, leaves RoPE prefix untouched
+    g_cnt, h_tot, h_rope, h_sp_kv, d_head = 2, 4, 2, 1, 32
+    hx = rng.normal(size=(b_sz, g_cnt, h_tot, t_len, d_head)).astype(np.float32)
+    q_raw = rng.normal(size=(b_sz, g_cnt, h_sp_kv, t_len, d_head // 4, 4)).astype(np.float32)
+    q_unit = (q_raw / np.linalg.norm(q_raw, axis=-1, keepdims=True)).reshape(b_sz, g_cnt, h_sp_kv, t_len, d_head)
+    hy = spin4_rotate_heads_ref(hx, q_unit, h_rope=h_rope, conjugate=False)
+    assert_parity(hy[:, :, :h_rope], hx[:, :, :h_rope], atol=1e-6, rtol=1e-6, label="spin4_rope_untouched")
+    assert_parity(
+        np.linalg.norm(hy, axis=-1),
+        np.linalg.norm(hx, axis=-1),
+        atol=1e-5,
+        rtol=1e-5,
+        label="spin4_isometry",
+    )
+    hx_rt = spin4_rotate_heads_ref(hy, q_unit, h_rope=h_rope, conjugate=True)
+    assert_parity(hx_rt, hx, atol=1e-5, rtol=1e-5, label="spin4_exact_unwind")
+    assert dispatch_kernel("spin4_rotate_heads", backend=Backend.CPU, framework=Framework.NUMPY) is spin4_rotate_heads_ref
+
+    from model1.kernels.triton._utils import HAS_TORCH
+
+    if not HAS_TORCH:
+        return
+    import torch
+
+    from model1.kernels.triton import (
+        canon_dwconv1d_silu_add_torch_ref,
+        spin4_rotate_heads_torch_ref,
+    )
+
+    yc_t = canon_dwconv1d_silu_add_torch_ref(
+        torch.tensor(x), torch.tensor(cw), torch.tensor(ca), d_ring
+    )
+    assert_parity(yc_t.numpy(), y_c, atol=1e-5, rtol=1e-5, label="canon_torch_vs_numpy")
+    hy_t = spin4_rotate_heads_torch_ref(torch.tensor(hx), torch.tensor(q_unit), h_rope=h_rope, conjugate=False)
+    assert_parity(hy_t.numpy(), hy, atol=1e-5, rtol=1e-5, label="spin4_torch_vs_numpy")

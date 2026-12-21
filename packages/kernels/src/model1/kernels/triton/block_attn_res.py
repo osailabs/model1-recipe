@@ -433,6 +433,178 @@ if HAS_TRITON:
 
         tl.store(acc_a_part_ptr + (split_id * C_RINGS + c) * d_ring + offs_d, acc_a, mask=d_mask)
 
+    @triton.jit
+    def _bar_bwd_fused_2ring_kernel(
+        dy_ptr,
+        s0_ptr,
+        s1_ptr,
+        s2_ptr,
+        s3_ptr,
+        s4_ptr,
+        s5_ptr,
+        s6_ptr,
+        s7_ptr,
+        ds0_ptr,
+        ds1_ptr,
+        ds2_ptr,
+        ds3_ptr,
+        ds4_ptr,
+        ds5_ptr,
+        ds6_ptr,
+        ds7_ptr,
+        w_eff_ptr,
+        probs_ptr,
+        rstd_ptr,
+        acc_a_part_ptr,
+        n_rows,
+        d_ring,
+        inv_d_ring,
+        n_splits,
+        N_SRC: tl.constexpr,
+        C_RINGS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Single-pass L1-resident fused backward for `C_RINGS <= 2` (zero `dlogit` HBM roundtrip)."""
+        split_id = tl.program_id(0)
+        rows_per_split = tl.cdiv(n_rows, n_splits)
+        r_start = split_id * rows_per_split
+        r_end = tl.minimum(r_start + rows_per_split, n_rows)
+
+        offs_m = tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, BLOCK_D)
+        d_mask = offs_d < d_ring
+        stride_row = C_RINGS * d_ring
+
+        we0 = tl.load(w_eff_ptr + 0 * d_ring + offs_d, mask=d_mask, other=0.0).to(tl.float32)
+        acc_a0 = tl.zeros([BLOCK_D], dtype=tl.float32)
+        if C_RINGS == 2:
+            we1 = tl.load(w_eff_ptr + 1 * d_ring + offs_d, mask=d_mask, other=0.0).to(tl.float32)
+            acc_a1 = tl.zeros([BLOCK_D], dtype=tl.float32)
+        else:
+            we1 = tl.zeros([BLOCK_D], dtype=tl.float32)
+            acc_a1 = tl.zeros([BLOCK_D], dtype=tl.float32)
+
+        for r0 in range(r_start, r_end, BLOCK_M):
+            rm = r0 + offs_m
+            row_mask = rm < r_end
+            mask = row_mask[:, None] & d_mask[None, :]
+            rm64 = rm.to(tl.int64)
+            off_c0 = rm64[:, None] * stride_row + offs_d[None, :]
+
+            dy0 = tl.load(dy_ptr + off_c0, mask=mask, other=0.0).to(tl.float32)
+            dp0 = tl.sum(dy0 * tl.load(s0_ptr + off_c0, mask=mask, other=0.0).to(tl.float32), axis=1)
+            dp1 = tl.sum(dy0 * tl.load(s1_ptr + off_c0, mask=mask, other=0.0).to(tl.float32), axis=1)
+            dp2 = (
+                tl.sum(dy0 * tl.load(s2_ptr + off_c0, mask=mask, other=0.0).to(tl.float32), axis=1)
+                if N_SRC > 2
+                else tl.zeros([BLOCK_M], dtype=tl.float32)
+            )
+            dp3 = (
+                tl.sum(dy0 * tl.load(s3_ptr + off_c0, mask=mask, other=0.0).to(tl.float32), axis=1)
+                if N_SRC > 3
+                else tl.zeros([BLOCK_M], dtype=tl.float32)
+            )
+            dp4 = (
+                tl.sum(dy0 * tl.load(s4_ptr + off_c0, mask=mask, other=0.0).to(tl.float32), axis=1)
+                if N_SRC > 4
+                else tl.zeros([BLOCK_M], dtype=tl.float32)
+            )
+            dp5 = (
+                tl.sum(dy0 * tl.load(s5_ptr + off_c0, mask=mask, other=0.0).to(tl.float32), axis=1)
+                if N_SRC > 5
+                else tl.zeros([BLOCK_M], dtype=tl.float32)
+            )
+            dp6 = (
+                tl.sum(dy0 * tl.load(s6_ptr + off_c0, mask=mask, other=0.0).to(tl.float32), axis=1)
+                if N_SRC > 6
+                else tl.zeros([BLOCK_M], dtype=tl.float32)
+            )
+            dp7 = (
+                tl.sum(dy0 * tl.load(s7_ptr + off_c0, mask=mask, other=0.0).to(tl.float32), axis=1)
+                if N_SRC > 7
+                else tl.zeros([BLOCK_M], dtype=tl.float32)
+            )
+
+            if C_RINGS == 2:
+                off_c1 = off_c0 + d_ring
+                dy1 = tl.load(dy_ptr + off_c1, mask=mask, other=0.0).to(tl.float32)
+                dp0 += tl.sum(dy1 * tl.load(s0_ptr + off_c1, mask=mask, other=0.0).to(tl.float32), axis=1)
+                dp1 += tl.sum(dy1 * tl.load(s1_ptr + off_c1, mask=mask, other=0.0).to(tl.float32), axis=1)
+                if N_SRC > 2:
+                    dp2 += tl.sum(dy1 * tl.load(s2_ptr + off_c1, mask=mask, other=0.0).to(tl.float32), axis=1)
+                if N_SRC > 3:
+                    dp3 += tl.sum(dy1 * tl.load(s3_ptr + off_c1, mask=mask, other=0.0).to(tl.float32), axis=1)
+                if N_SRC > 4:
+                    dp4 += tl.sum(dy1 * tl.load(s4_ptr + off_c1, mask=mask, other=0.0).to(tl.float32), axis=1)
+                if N_SRC > 5:
+                    dp5 += tl.sum(dy1 * tl.load(s5_ptr + off_c1, mask=mask, other=0.0).to(tl.float32), axis=1)
+                if N_SRC > 6:
+                    dp6 += tl.sum(dy1 * tl.load(s6_ptr + off_c1, mask=mask, other=0.0).to(tl.float32), axis=1)
+                if N_SRC > 7:
+                    dp7 += tl.sum(dy1 * tl.load(s7_ptr + off_c1, mask=mask, other=0.0).to(tl.float32), axis=1)
+            else:
+                off_c1 = off_c0
+                dy1 = dy0
+
+            p0 = tl.load(probs_ptr + 0 * n_rows + rm64, mask=row_mask, other=0.0)
+            p1 = tl.load(probs_ptr + 1 * n_rows + rm64, mask=row_mask, other=0.0)
+            dot = p0 * dp0 + p1 * dp1
+            p2 = tl.load(probs_ptr + 2 * n_rows + rm64, mask=row_mask, other=0.0) if N_SRC > 2 else tl.zeros([BLOCK_M], dtype=tl.float32)
+            if N_SRC > 2:
+                dot += p2 * dp2
+            p3 = tl.load(probs_ptr + 3 * n_rows + rm64, mask=row_mask, other=0.0) if N_SRC > 3 else tl.zeros([BLOCK_M], dtype=tl.float32)
+            if N_SRC > 3:
+                dot += p3 * dp3
+            p4 = tl.load(probs_ptr + 4 * n_rows + rm64, mask=row_mask, other=0.0) if N_SRC > 4 else tl.zeros([BLOCK_M], dtype=tl.float32)
+            if N_SRC > 4:
+                dot += p4 * dp4
+            p5 = tl.load(probs_ptr + 5 * n_rows + rm64, mask=row_mask, other=0.0) if N_SRC > 5 else tl.zeros([BLOCK_M], dtype=tl.float32)
+            if N_SRC > 5:
+                dot += p5 * dp5
+            p6 = tl.load(probs_ptr + 6 * n_rows + rm64, mask=row_mask, other=0.0) if N_SRC > 6 else tl.zeros([BLOCK_M], dtype=tl.float32)
+            if N_SRC > 6:
+                dot += p6 * dp6
+            p7 = tl.load(probs_ptr + 7 * n_rows + rm64, mask=row_mask, other=0.0) if N_SRC > 7 else tl.zeros([BLOCK_M], dtype=tl.float32)
+            if N_SRC > 7:
+                dot += p7 * dp7
+
+            dl0 = p0 * (dp0 - dot)
+            dl1 = p1 * (dp1 - dot)
+            dl2 = p2 * (dp2 - dot)
+            dl3 = p3 * (dp3 - dot)
+            dl4 = p4 * (dp4 - dot)
+            dl5 = p5 * (dp5 - dot)
+            dl6 = p6 * (dp6 - dot)
+            dl7 = p7 * (dp7 - dot)
+
+            for s in tl.static_range(N_SRC):
+                sp = _select_ptr_8(s, s0_ptr, s1_ptr, s2_ptr, s3_ptr, s4_ptr, s5_ptr, s6_ptr, s7_ptr)
+                dsp = _select_ptr_8(s, ds0_ptr, ds1_ptr, ds2_ptr, ds3_ptr, ds4_ptr, ds5_ptr, ds6_ptr, ds7_ptr)
+                ps = _select_ptr_8(s, p0, p1, p2, p3, p4, p5, p6, p7)
+                dls = _select_ptr_8(s, dl0, dl1, dl2, dl3, dl4, dl5, dl6, dl7)
+
+                rstd0 = tl.load(rstd_ptr + (s * n_rows + rm64) * C_RINGS + 0, mask=row_mask, other=0.0)
+                v0 = tl.load(sp + off_c0, mask=mask, other=0.0).to(tl.float32)
+                vhat0 = v0 * rstd0[:, None]
+                acc_a0 += tl.sum(dls[:, None] * vhat0, axis=0)
+                md0 = tl.sum(we0[None, :] * vhat0, axis=1) * inv_d_ring
+                dv0 = ps[:, None] * dy0 + (dls * rstd0)[:, None] * (we0[None, :] - vhat0 * md0[:, None])
+                tl.store(dsp + off_c0, dv0, mask=mask)
+
+                if C_RINGS == 2:
+                    rstd1 = tl.load(rstd_ptr + (s * n_rows + rm64) * C_RINGS + 1, mask=row_mask, other=0.0)
+                    v1 = tl.load(sp + off_c1, mask=mask, other=0.0).to(tl.float32)
+                    vhat1 = v1 * rstd1[:, None]
+                    acc_a1 += tl.sum(dls[:, None] * vhat1, axis=0)
+                    md1 = tl.sum(we1[None, :] * vhat1, axis=1) * inv_d_ring
+                    dv1 = ps[:, None] * dy1 + (dls * rstd1)[:, None] * (we1[None, :] - vhat1 * md1[:, None])
+                    tl.store(dsp + off_c1, dv1, mask=mask)
+
+        tl.store(acc_a_part_ptr + (split_id * C_RINGS + 0) * d_ring + offs_d, acc_a0, mask=d_mask)
+        if C_RINGS == 2:
+            tl.store(acc_a_part_ptr + (split_id * C_RINGS + 1) * d_ring + offs_d, acc_a1, mask=d_mask)
+
     @torch.library.custom_op("model1::block_attn_res_fwd", mutates_args=())
     def _block_attn_res_fwd_op(
         sources: list[torch.Tensor],
@@ -534,72 +706,108 @@ if HAS_TRITON:
         probs_c = probs.contiguous()
         rstd_c = rstd.contiguous()
         dy = grad_out.reshape(n_rows, c_rings * d_ring).contiguous()
-        dlogit = torch.empty((n_src, n_rows), device=device, dtype=torch.float32)
 
         block_d = triton.next_power_of_2(d_ring)
         block_m, num_warps = _pick_bar_block_m(d_ring)
         pad_srcs = [src_flat[i] if i < n_src else src_flat[0] for i in range(_MAX_DIRECT_SOURCES)]
-        _bar_bwd_dlogit_kernel[(triton.cdiv(n_rows, block_m),)](
-            dy,
-            pad_srcs[0],
-            pad_srcs[1],
-            pad_srcs[2],
-            pad_srcs[3],
-            pad_srcs[4],
-            pad_srcs[5],
-            pad_srcs[6],
-            pad_srcs[7],
-            probs_c,
-            dlogit,
-            n_rows,
-            d_ring,
-            N_SRC=n_src,
-            C_RINGS=c_rings,
-            BLOCK_M=block_m,
-            BLOCK_D=block_d,
-            num_warps=num_warps,
-        )
-
         d_srcs = [torch.empty_like(s) for s in src_flat]
         pad_dsrcs = [d_srcs[i] if i < n_src else d_srcs[0] for i in range(_MAX_DIRECT_SOURCES)]
 
         num_sms = get_num_sms(device)
-        n_splits = min(triton.cdiv(n_rows, block_m), max(16, (num_sms * 4) // max(1, c_rings)))
-        acc_a_part = torch.empty((n_splits, c_rings, d_ring), device=device, dtype=torch.float32)
+        if c_rings <= 2 and d_ring <= 512:
+            n_splits = min(triton.cdiv(n_rows, block_m), max(16, num_sms * 2))
+            acc_a_part = torch.empty((n_splits, c_rings, d_ring), device=device, dtype=torch.float32)
+            _bar_bwd_fused_2ring_kernel[(n_splits,)](
+                dy,
+                pad_srcs[0],
+                pad_srcs[1],
+                pad_srcs[2],
+                pad_srcs[3],
+                pad_srcs[4],
+                pad_srcs[5],
+                pad_srcs[6],
+                pad_srcs[7],
+                pad_dsrcs[0],
+                pad_dsrcs[1],
+                pad_dsrcs[2],
+                pad_dsrcs[3],
+                pad_dsrcs[4],
+                pad_dsrcs[5],
+                pad_dsrcs[6],
+                pad_dsrcs[7],
+                we_c,
+                probs_c,
+                rstd_c,
+                acc_a_part,
+                n_rows,
+                d_ring,
+                1.0 / float(d_ring),
+                n_splits,
+                N_SRC=n_src,
+                C_RINGS=c_rings,
+                BLOCK_M=block_m,
+                BLOCK_D=block_d,
+                num_warps=num_warps,
+            )
+        else:
+            dlogit = torch.empty((n_src, n_rows), device=device, dtype=torch.float32)
+            _bar_bwd_dlogit_kernel[(triton.cdiv(n_rows, block_m),)](
+                dy,
+                pad_srcs[0],
+                pad_srcs[1],
+                pad_srcs[2],
+                pad_srcs[3],
+                pad_srcs[4],
+                pad_srcs[5],
+                pad_srcs[6],
+                pad_srcs[7],
+                probs_c,
+                dlogit,
+                n_rows,
+                d_ring,
+                N_SRC=n_src,
+                C_RINGS=c_rings,
+                BLOCK_M=block_m,
+                BLOCK_D=block_d,
+                num_warps=num_warps,
+            )
 
-        _bar_bwd_dv_da_kernel[(n_splits, c_rings)](
-            dy,
-            pad_srcs[0],
-            pad_srcs[1],
-            pad_srcs[2],
-            pad_srcs[3],
-            pad_srcs[4],
-            pad_srcs[5],
-            pad_srcs[6],
-            pad_srcs[7],
-            pad_dsrcs[0],
-            pad_dsrcs[1],
-            pad_dsrcs[2],
-            pad_dsrcs[3],
-            pad_dsrcs[4],
-            pad_dsrcs[5],
-            pad_dsrcs[6],
-            pad_dsrcs[7],
-            we_c,
-            probs_c,
-            dlogit,
-            rstd_c,
-            acc_a_part,
-            n_rows,
-            d_ring,
-            1.0 / float(d_ring),
-            n_splits,
-            N_SRC=n_src,
-            C_RINGS=c_rings,
-            BLOCK_M=block_m,
-            BLOCK_D=block_d,
-            num_warps=num_warps,
-        )
+            n_splits = min(triton.cdiv(n_rows, block_m), max(16, (num_sms * 4) // max(1, c_rings)))
+            acc_a_part = torch.empty((n_splits, c_rings, d_ring), device=device, dtype=torch.float32)
+
+            _bar_bwd_dv_da_kernel[(n_splits, c_rings)](
+                dy,
+                pad_srcs[0],
+                pad_srcs[1],
+                pad_srcs[2],
+                pad_srcs[3],
+                pad_srcs[4],
+                pad_srcs[5],
+                pad_srcs[6],
+                pad_srcs[7],
+                pad_dsrcs[0],
+                pad_dsrcs[1],
+                pad_dsrcs[2],
+                pad_dsrcs[3],
+                pad_dsrcs[4],
+                pad_dsrcs[5],
+                pad_dsrcs[6],
+                pad_dsrcs[7],
+                we_c,
+                probs_c,
+                dlogit,
+                rstd_c,
+                acc_a_part,
+                n_rows,
+                d_ring,
+                1.0 / float(d_ring),
+                n_splits,
+                N_SRC=n_src,
+                C_RINGS=c_rings,
+                BLOCK_M=block_m,
+                BLOCK_D=block_d,
+                num_warps=num_warps,
+            )
 
         acc_a = acc_a_part.sum(dim=0)
         inv_sqrt_d = 1.0 / math.sqrt(float(d_ring))
