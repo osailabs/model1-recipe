@@ -1284,7 +1284,7 @@ def main() -> int:
         engram_specs = (
             EngramBankSpec(
                 name="hot_bigram",
-                ngrams=(2,),
+                ngrams=((0, 1),),
                 n_heads=4,
                 n_buckets=65536,
                 d_head=16,
@@ -1296,7 +1296,7 @@ def main() -> int:
             ),
             EngramBankSpec(
                 name="gen_trigram",
-                ngrams=(3,),
+                ngrams=((0, 1, 2),),
                 n_heads=4,
                 n_buckets=131072,
                 d_head=16,
