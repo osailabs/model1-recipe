@@ -592,8 +592,8 @@ def parse_args() -> argparse.Namespace:
         "--tier1-multipliers",
         action="store_true",
         help=(
-            "Enable the full Tier-1 Compute Multiplier Bundle: NorMuon + Cautious WD + Qwen3 Attn Gate + "
-            "Canon-A/C + X0 + Backout + mHC + Best-Fit Doc Packing + Doc-Mask + MTP-2 + Teleport + Eigen-SWA"
+            "Enable the proven Tier-1 Compute Multiplier Bundle (Arm C winner): NorMuon + Cautious WD + "
+            "Qwen3 Attn Gate + Canon-A/C + X0 + Backout + mHC + Teleport-250 + Eigen-SWA"
         ),
     )
     p.add_argument(
@@ -720,12 +720,7 @@ def main() -> int:
         args.attach_x0_res = True
         args.attach_backout = True
         args.attach_mhc = True
-        args.pack_docs = True
-        args.mask_eod_cross_doc = True
-        args.doc_mask = True
         args.use_eigen_swa = True
-        if args.mtp_depth <= 0:
-            args.mtp_depth = 2
         if args.teleport_every <= 0:
             args.teleport_every = 250
     torch.manual_seed(args.seed)
