@@ -2630,8 +2630,17 @@ class SeedV0Model(nn.Module):
 
         x = self._embed_tokens(idx)
         if visual_embeds is not None and visual_mask is not None:
-            x = x.clone()
-            x[visual_mask] = visual_embeds.reshape(-1, x.shape[-1]).to(x.dtype)
+            # Static-shape, zero-nonzero scatter so torch.compile Inductor traces with 0 graph breaks
+            v_emb = visual_embeds.to(x.dtype)
+            if v_emb.ndim == 3:
+                v_pos = (visual_mask.to(torch.long).cumsum(dim=1) - 1).clamp(0, v_emb.shape[1] - 1)
+                v_gathered = v_emb.gather(1, v_pos.unsqueeze(-1).expand(-1, -1, x.shape[-1]))
+                x = torch.where(visual_mask.unsqueeze(-1), v_gathered, x)
+            else:
+                flat_mask = visual_mask.reshape(-1)
+                v_pos = (flat_mask.to(torch.long).cumsum(dim=0) - 1).clamp(0, v_emb.shape[0] - 1)
+                v_gathered = v_emb.index_select(0, v_pos).view_as(x)
+                x = torch.where(visual_mask.unsqueeze(-1), v_gathered, x)
 
         # Canonicalize dummy token IDs on visual slots before causal n-gram hashing
         hash_idx = idx.masked_fill(visual_mask, 0) if visual_mask is not None else idx
