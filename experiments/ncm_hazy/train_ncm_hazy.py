@@ -554,7 +554,7 @@ def _measure_ncm_mflops_per_tok(
             8, ncm.cfg.scales, ncm.cfg.block_len, n_clean_tokens=h_clean.shape[1], device=device
         )
         h_out, _ = ncm.run_recurrent_trunk(h_in, mask, pos, n_loops=n_loops)
-        h_blk = h_out[:, h_clean.shape[1] :, :].view(8, ncm.cfg.tokens_per_block, ncm.cfg.d_model)
+        h_blk = h_out[:, h_clean.shape[1] :, :].reshape(8, ncm.cfg.tokens_per_block, ncm.cfg.d_model)
         off = 0
         for s_i, s_len in enumerate(ncm.cfg.scales):
             _ = ncm.scale_heads[s_i](h_blk[:, off : off + s_len, :])

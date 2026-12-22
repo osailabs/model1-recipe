@@ -522,7 +522,7 @@ class RecurrentBlockNCM(nn.Module):
             device=x_blocks.device,
         )
         h_out, _ = self.run_recurrent_trunk(h_in, mask, pos_ids, n_loops=n_loops)
-        h_blk = h_out[:, n_pref + n_clean :, :].view(b_sz * n_blk, self.cfg.tokens_per_block, self.cfg.d_model)
+        h_blk = h_out[:, n_pref + n_clean :, :].reshape(b_sz * n_blk, self.cfg.tokens_per_block, self.cfg.d_model)
 
         offset = 0
         scale_losses: list[torch.Tensor] = []
