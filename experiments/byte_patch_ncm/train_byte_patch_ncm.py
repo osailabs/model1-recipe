@@ -463,6 +463,11 @@ def main() -> None:
             flush=True,
         )
         if args.grow_2x:
+            prev_tf32_mm = torch.backends.cuda.matmul.allow_tf32
+            prev_tf32_cn = torch.backends.cudnn.allow_tf32
+            if device.type == "cuda":
+                torch.backends.cuda.matmul.allow_tf32 = False
+                torch.backends.cudnn.allow_tf32 = False
             probe_x = torch.randint(32, 122, (2, 128), device=device, dtype=torch.long)
             model.eval()
             with torch.no_grad():
@@ -471,11 +476,14 @@ def main() -> None:
             grown.eval()
             with torch.no_grad():
                 lg_post, _, st_post = grown.forward_bytes(probe_x, n_loops=grown.cfg.n_loops, return_logits=True)
+            if device.type == "cuda":
+                torch.backends.cuda.matmul.allow_tf32 = prev_tf32_mm
+                torch.backends.cudnn.allow_tf32 = prev_tf32_cn
             assert lg_pre is not None and lg_post is not None
             max_drift = float((lg_pre - lg_post).abs().max().item())
             bnd_drift = float((st_pre["bnd_probs"] - st_post["bnd_probs"]).abs().max().item())
             print(
-                f"[ZERO-SHOCK GROW 2X] d_local {model.cfg.d_local}->{grown.cfg.d_local} | "
+                f"[ZERO-SHOCK GROW 2X (FP32 exact)] d_local {model.cfg.d_local}->{grown.cfg.d_local} | "
                 f"d_model {model.cfg.d_model}->{grown.cfg.d_model} | d_ff {model.cfg.d_ff}->{grown.cfg.d_ff} | "
                 f"max_logit_drift={max_drift:.3e} | bnd_drift={bnd_drift:.3e}",
                 flush=True,
