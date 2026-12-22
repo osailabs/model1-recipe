@@ -733,7 +733,7 @@ def main() -> None:
                 assert ts_loader is not None and world_primer is not None
                 # 55% HF Vision TinyStories (ImageNet-VL + CLEVR + CLEVR-Math + COCO-Colors) / 45% Programmatic Vision-World STEM!
                 if rng_mix.random() < 0.55:
-                    raw_vis = ts_loader.next_batch()
+                    vb = ts_loader.next_batch(device)
                     src_lbl = "vis_ts"
                 else:
                     raw_vis = _pack_static_primer_batch(
@@ -742,13 +742,12 @@ def main() -> None:
                         n_vis_tokens=n_vis_tokens,
                         max_text_len=args.max_text_len,
                     )
+                    vb = _to_torch_batch(raw_vis, device)
                     src_lbl = "world_st"
             else:
                 assert real_loader is not None
-                raw_vis = real_loader.next_batch()
+                vb = real_loader.next_batch(device)
                 src_lbl = "real"
-
-            vb = _to_torch_batch(raw_vis, device)
             imgs = vb["images"]
             mm_ids = vb["mm_ids"]
             mm_tgt = vb["mm_targets"]
