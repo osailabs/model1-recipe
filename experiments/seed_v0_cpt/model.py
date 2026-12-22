@@ -578,6 +578,9 @@ def _gaussian_lens_sdpa(
     alpha_time: torch.Tensor,
     max_seq_len: int,
     block_mask: Any = None,
+    *,
+    is_causal: bool = True,
+    attn_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Exact Joint Content-RBF + Dynamic Time-Window Gaussian Attention via 3-coord FlashAttention.
 
@@ -599,7 +602,11 @@ def _gaussian_lens_sdpa(
     z_sig, z_mu, z_tau = lr.unbind(dim=-1)
     gamma_c = (2.0 * torch.sigmoid(z_sig)).unsqueeze(-1)  # [B, H_q, T, 1], init ~1.0
     mu_t = torch.sigmoid(z_mu).unsqueeze(-1)  # [B, H_q, T, 1], dynamic lookback offset in (0, 1)
-    t_scale = torch.tanh(alpha_time.float()).clamp_min(0.0).view(1, h_q, 1, 1)
+    if is_causal:
+        t_scale = torch.tanh(alpha_time.float()).clamp_min(0.0).view(1, h_q, 1, 1)
+    else:
+        # Pure 2D bidirectional visual pass: disable 1D causal lookback bias while keeping Content-RBF
+        t_scale = alpha_time.new_zeros((1, h_q, 1, 1), dtype=torch.float32)
     tau_t = (48.0 * torch.sigmoid(z_tau)).unsqueeze(-1) * t_scale  # [B, H_q, T, 1]
     lam_rbf = torch.sigmoid(alpha_rbf.float()).view(1, h_q, 1, 1)
 
@@ -628,7 +635,9 @@ def _gaussian_lens_sdpa(
     k_aug = torch.cat((k, k_norm2, u_kv, u2_kv, k_pad), dim=-1)
 
     v_aug = F.pad(v, (0, 8))
-    y_aug = fast_sdpa(q_aug, k_aug, v_aug, is_causal=True, block_mask=block_mask)
+    y_aug = fast_sdpa(
+        q_aug, k_aug, v_aug, is_causal=is_causal, block_mask=block_mask, attn_mask=attn_mask
+    )
     return y_aug[..., :d_head]
 
 
@@ -1116,6 +1125,9 @@ class _RingGQAGroup(nn.Module):
         k0: torch.Tensor | None = None,
         prev_qk: tuple[torch.Tensor, torch.Tensor] | None = None,
         c_plan: torch.Tensor | None = None,
+        rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+        is_causal: bool = True,
+        attn_mask: torch.Tensor | None = None,
         return_aux: bool = False,
     ) -> Any:
         b_size, t_len, _ = x.shape
@@ -1163,7 +1175,9 @@ class _RingGQAGroup(nn.Module):
         cur_qk = (q_v, k_v)
 
         if self.n_spin4_heads == 0:
-            cos, sin = self._get_rope_cos_sin(t_len, x.device)
+            cos, sin = (
+                rope_cos_sin if rope_cos_sin is not None else self._get_rope_cos_sin(t_len, x.device)
+            )
             q, k = rope_qk_interleaved(q_v, k_v, cos, sin)
             if self.use_gaussian_lens:
                 w_l = (
@@ -1180,18 +1194,30 @@ class _RingGQAGroup(nn.Module):
                     self.alpha_lens_time,
                     self.max_seq_len,
                     block_mask=block_mask,
+                    is_causal=is_causal,
+                    attn_mask=attn_mask,
                 )
             else:
-                y_h = fast_sdpa(q, k, v, is_causal=True, block_mask=block_mask)
+                y_h = fast_sdpa(
+                    q, k, v, is_causal=is_causal, block_mask=block_mask, attn_mask=attn_mask
+                )
         else:
             if self.spin4_pos_mode == "hybrid_rope":
-                cos, sin = self._get_rope_cos_sin(t_len, x.device)
+                cos, sin = (
+                    rope_cos_sin
+                    if rope_cos_sin is not None
+                    else self._get_rope_cos_sin(t_len, x.device)
+                )
                 q, k = rope_qk_interleaved(q_v, k_v, cos, sin)
             else:
                 h_rope = self.n_heads - self.n_spin4_heads
                 kv_rope = self.n_kv_heads - self.n_spin4_kv
                 if h_rope > 0:
-                    cos, sin = self._get_rope_cos_sin(t_len, x.device)
+                    cos, sin = (
+                        rope_cos_sin
+                        if rope_cos_sin is not None
+                        else self._get_rope_cos_sin(t_len, x.device)
+                    )
                     qr, kr = rope_qk_interleaved(q_v[:, :h_rope], k_v[:, :kv_rope], cos, sin)
                     q = torch.cat((qr, q_v[:, h_rope:]), dim=1)
                     k = torch.cat((kr, k_v[:, kv_rope:]), dim=1)
@@ -1214,9 +1240,13 @@ class _RingGQAGroup(nn.Module):
                     self.alpha_lens_time,
                     self.max_seq_len,
                     block_mask=block_mask,
+                    is_causal=is_causal,
+                    attn_mask=attn_mask,
                 )
             else:
-                y_h = fast_sdpa(q, k, v, is_causal=True, block_mask=block_mask)
+                y_h = fast_sdpa(
+                    q, k, v, is_causal=is_causal, block_mask=block_mask, attn_mask=attn_mask
+                )
             y_h = self._unwind_spin4_out(y_h, q_dyn_l, q_dyn_r)
 
         if self.use_diff_attn:
@@ -1486,6 +1516,9 @@ class RingGQA(nn.Module):
         k0_list: list[torch.Tensor] | None = None,
         prev_qk: tuple[torch.Tensor, torch.Tensor] | None = None,
         c_plan: torch.Tensor | None = None,
+        rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+        is_causal: bool = True,
+        attn_mask: torch.Tensor | None = None,
         return_aux: bool = False,
     ) -> Any:
         """Single-GEMM / single-SDPA fused path across all `G = n_head_groups` groups."""
@@ -1569,7 +1602,9 @@ class RingGQA(nn.Module):
 
         def _fused_sdpa_call(qf_in: torch.Tensor, kf_in: torch.Tensor, vf_in: torch.Tensor) -> torch.Tensor:
             if not grp0.use_gaussian_lens:
-                return fast_sdpa(qf_in, kf_in, vf_in, is_causal=True, block_mask=block_mask)
+                return fast_sdpa(
+                    qf_in, kf_in, vf_in, is_causal=is_causal, block_mask=block_mask, attn_mask=attn_mask
+                )
             w_lens_list: list[torch.Tensor] = []
             for grp in self.head_groups:
                 assert isinstance(grp, _RingGQAGroup)
@@ -1596,6 +1631,8 @@ class RingGQA(nn.Module):
                 a_time,
                 grp0.max_seq_len,
                 block_mask=block_mask,
+                is_causal=is_causal,
+                attn_mask=attn_mask,
             )
 
         # 3. Single-launch RoPE + vectorized Spin(4) rotors + single-launch Flash/Flex/Gaussian SDPA
@@ -1603,7 +1640,9 @@ class RingGQA(nn.Module):
             q_flat = q_g.reshape(b_size, g_cnt * n_heads, t_len, d_head)
             k_flat = k_g.reshape(b_size, g_cnt * n_kv, t_len, d_head)
             v_flat = v_g.reshape(b_size, g_cnt * n_kv, t_len, d_head)
-            cos, sin = grp0._get_rope_cos_sin(t_len, x.device)
+            cos, sin = (
+                rope_cos_sin if rope_cos_sin is not None else grp0._get_rope_cos_sin(t_len, x.device)
+            )
             q_flat, k_flat = rope_qk_interleaved(q_flat, k_flat, cos, sin)
             y_flat = _fused_sdpa_call(q_flat, k_flat, v_flat)
             y_g = y_flat.view(b_size, g_cnt, n_heads, t_len, d_head)
@@ -1616,7 +1655,11 @@ class RingGQA(nn.Module):
             kv_rope = n_kv - n_sp_kv
 
             if grp0.spin4_pos_mode == "hybrid_rope":
-                cos, sin = grp0._get_rope_cos_sin(t_len, x.device)
+                cos, sin = (
+                    rope_cos_sin
+                    if rope_cos_sin is not None
+                    else grp0._get_rope_cos_sin(t_len, x.device)
+                )
                 qf, kf = rope_qk_interleaved(
                     q_g.reshape(b_size, g_cnt * n_heads, t_len, d_head),
                     k_g.reshape(b_size, g_cnt * n_kv, t_len, d_head),
@@ -1626,7 +1669,11 @@ class RingGQA(nn.Module):
                 q_g = qf.view(b_size, g_cnt, n_heads, t_len, d_head)
                 k_g = kf.view(b_size, g_cnt, n_kv, t_len, d_head)
             elif h_rope > 0:
-                cos, sin = grp0._get_rope_cos_sin(t_len, x.device)
+                cos, sin = (
+                    rope_cos_sin
+                    if rope_cos_sin is not None
+                    else grp0._get_rope_cos_sin(t_len, x.device)
+                )
                 qr, kr = rope_qk_interleaved(
                     q_g[:, :, :h_rope].reshape(b_size, g_cnt * h_rope, t_len, d_head),
                     k_g[:, :, :kv_rope].reshape(b_size, g_cnt * kv_rope, t_len, d_head),
@@ -1784,6 +1831,9 @@ class RingGQA(nn.Module):
         k0_list: list[torch.Tensor] | None = None,
         prev_qk: tuple[torch.Tensor, torch.Tensor] | None = None,
         c_plan: torch.Tensor | None = None,
+        rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+        is_causal: bool = True,
+        attn_mask: torch.Tensor | None = None,
         return_aux: bool = False,
     ) -> Any:
         if len(self.head_groups) == 1:
@@ -1797,11 +1847,22 @@ class RingGQA(nn.Module):
                     k0=k0,
                     prev_qk=prev_qk,
                     c_plan=c_plan,
+                    rope_cos_sin=rope_cos_sin,
+                    is_causal=is_causal,
+                    attn_mask=attn_mask,
                     return_aux=True,
                 )
                 return out * self.group_alphas[0].to(out.dtype), [v_raw], [k_raw], cur_qk
             out, v_raw = self.head_groups[0](
-                x, v0=v0, block_mask=block_mask, k0=k0, prev_qk=prev_qk, c_plan=c_plan
+                x,
+                v0=v0,
+                block_mask=block_mask,
+                k0=k0,
+                prev_qk=prev_qk,
+                c_plan=c_plan,
+                rope_cos_sin=rope_cos_sin,
+                is_causal=is_causal,
+                attn_mask=attn_mask,
             )
             return out * self.group_alphas[0].to(out.dtype), [v_raw]
         return self._forward_fused_groups(
@@ -1811,6 +1872,9 @@ class RingGQA(nn.Module):
             k0_list=k0_list,
             prev_qk=prev_qk,
             c_plan=c_plan,
+            rope_cos_sin=rope_cos_sin,
+            is_causal=is_causal,
+            attn_mask=attn_mask,
             return_aux=return_aux,
         )
 
@@ -2398,6 +2462,9 @@ class RingNCMAttn(nn.Module):
         k0_list: list[torch.Tensor] | None = None,
         prev_qk: tuple[torch.Tensor, torch.Tensor] | None = None,
         c_plan: torch.Tensor | None = None,
+        rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+        is_causal: bool = True,
+        attn_mask: torch.Tensor | None = None,
         return_aux: bool = False,
         return_ncm_loss: bool = False,
         return_c_plan: bool = False,
@@ -3448,6 +3515,9 @@ class SeedV0Layer(nn.Module):
         k0_list: list[torch.Tensor] | None = None,
         prev_qk: tuple[torch.Tensor, torch.Tensor] | None = None,
         c_plan: torch.Tensor | None = None,
+        rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+        is_causal: bool = True,
+        attn_mask: torch.Tensor | None = None,
         return_aux: bool = False,
         return_ncm_loss: bool = False,
         return_c_plan: bool = False,
@@ -3500,6 +3570,11 @@ class SeedV0Layer(nn.Module):
             if return_c_plan:
                 cur_c_plan = attn_res[idx_r]
         elif return_aux:
+            extra_kw: dict[str, Any] = {}
+            if isinstance(self.attn, RingGQA):
+                extra_kw["rope_cos_sin"] = rope_cos_sin
+                extra_kw["is_causal"] = is_causal
+                extra_kw["attn_mask"] = attn_mask
             attn_y, v_raws, k_raws, cur_qk = self.attn(
                 x_ln1,
                 v0_list=v0_list,
@@ -3508,8 +3583,14 @@ class SeedV0Layer(nn.Module):
                 prev_qk=prev_qk,
                 c_plan=c_plan,
                 return_aux=True,
+                **extra_kw,
             )
         else:
+            extra_kw = {}
+            if isinstance(self.attn, RingGQA):
+                extra_kw["rope_cos_sin"] = rope_cos_sin
+                extra_kw["is_causal"] = is_causal
+                extra_kw["attn_mask"] = attn_mask
             attn_y, v_raws = self.attn(
                 x_ln1,
                 v0_list=v0_list,
@@ -3517,6 +3598,7 @@ class SeedV0Layer(nn.Module):
                 k0_list=k0_list,
                 prev_qk=prev_qk,
                 c_plan=c_plan,
+                **extra_kw,
             )
         a_mult = self.alpha_attn.to(partial.dtype)
         if attn_scale_ov is not None:
@@ -4533,8 +4615,9 @@ class SeedV0Model(nn.Module):
 
     def run_trunk(
         self,
-        idx: torch.Tensor,
+        idx: torch.Tensor | None,
         *,
+        input_embeds: torch.Tensor | None = None,
         n_loops: int | None = None,
         bank_gates: torch.Tensor | None = None,
         active_engrams: Sequence[str] | None = None,
@@ -4542,6 +4625,9 @@ class SeedV0Model(nn.Module):
         visual_mask: torch.Tensor | None = None,
         enable_ple: bool = True,
         block_mask: Any = None,
+        rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+        is_causal: bool = True,
+        attn_mask: torch.Tensor | None = None,
         loop_plan_fn: Any = None,
         return_early_vocab: bool = False,
         early_batch_size: int | None = None,
@@ -4556,6 +4642,8 @@ class SeedV0Model(nn.Module):
         When `visual_embeds` (`[B, N_v, d_model]`) and `visual_mask` (`[B, T]` bool) are given,
         visual positions receive `visual_embeds` while PLE and Engram injections are strictly
         masked out on visual slots (leaving pure-text passes bit-exact `0.000e+00` unchanged).
+        When `input_embeds` is provided (`idx=None`), runs pure continuous patch/latent sequences
+        directly through the 100% shared trunk weights (bypassing tok_emb/Engrams/PLE cleanly).
         """
         cur_loops = self.cfg.n_loops if n_loops is None else int(n_loops)
         if self.is_looped and self.training and len(self.loop_adapters) > 0:
@@ -4563,37 +4651,44 @@ class SeedV0Model(nn.Module):
             if target_mtl > self._max_trained_loops and not torch.compiler.is_compiling():
                 self._max_trained_loops = target_mtl
 
-        x = self._embed_tokens(idx)
-        if visual_embeds is not None and visual_mask is not None:
-            # Static-shape, zero-nonzero scatter so torch.compile Inductor traces with 0 graph breaks
-            v_emb = visual_embeds.to(x.dtype)
-            if v_emb.ndim == 3:
-                v_pos = (visual_mask.to(torch.long).cumsum(dim=1) - 1).clamp(0, v_emb.shape[1] - 1)
-                v_gathered = v_emb.gather(1, v_pos.unsqueeze(-1).expand(-1, -1, x.shape[-1]))
-                x = torch.where(visual_mask.unsqueeze(-1), v_gathered, x)
-            else:
-                flat_mask = visual_mask.reshape(-1)
-                v_pos = (flat_mask.to(torch.long).cumsum(dim=0) - 1).clamp(0, v_emb.shape[0] - 1)
-                v_gathered = v_emb.index_select(0, v_pos).view_as(x)
-                x = torch.where(visual_mask.unsqueeze(-1), v_gathered, x)
+        if input_embeds is not None:
+            x = input_embeds
+            bank_embs: list[torch.Tensor] = []
+            ple_all: torch.Tensor | None = None
+            ple_drop_scale: float | torch.Tensor = 1.0
+        else:
+            assert idx is not None, "Either `idx` or `input_embeds` must be provided to `run_trunk`."
+            x = self._embed_tokens(idx)
+            if visual_embeds is not None and visual_mask is not None:
+                # Static-shape, zero-nonzero scatter so torch.compile Inductor traces with 0 graph breaks
+                v_emb = visual_embeds.to(x.dtype)
+                if v_emb.ndim == 3:
+                    v_pos = (visual_mask.to(torch.long).cumsum(dim=1) - 1).clamp(0, v_emb.shape[1] - 1)
+                    v_gathered = v_emb.gather(1, v_pos.unsqueeze(-1).expand(-1, -1, x.shape[-1]))
+                    x = torch.where(visual_mask.unsqueeze(-1), v_gathered, x)
+                else:
+                    flat_mask = visual_mask.reshape(-1)
+                    v_pos = (flat_mask.to(torch.long).cumsum(dim=0) - 1).clamp(0, v_emb.shape[0] - 1)
+                    v_gathered = v_emb.index_select(0, v_pos).view_as(x)
+                    x = torch.where(visual_mask.unsqueeze(-1), v_gathered, x)
 
-        # Canonicalize dummy token IDs on visual slots before causal n-gram hashing
-        hash_idx = idx.masked_fill(visual_mask, 0) if visual_mask is not None else idx
-        bank_embs = [bank.lookup(hash_idx) for bank in self.engram_banks]
-        if bank_embs and bank_gates is None:
-            bank_gates = self.make_bank_gates(
-                x.device,
-                active_names=active_engrams,
-                apply_dropout=(self.training and active_engrams is None),
-            )
+            # Canonicalize dummy token IDs on visual slots before causal n-gram hashing
+            hash_idx = idx.masked_fill(visual_mask, 0) if visual_mask is not None else idx
+            bank_embs = [bank.lookup(hash_idx) for bank in self.engram_banks]
+            if bank_embs and bank_gates is None:
+                bank_gates = self.make_bank_gates(
+                    x.device,
+                    active_names=active_engrams,
+                    apply_dropout=(self.training and active_engrams is None),
+                )
 
-        ple_all: torch.Tensor | None = None
-        ple_drop_scale: float | torch.Tensor = 1.0
-        if enable_ple and self.ple_bank is not None:
-            ple_all = self.ple_bank.lookup_all(idx, visual_mask=visual_mask)
-            ple_drop_scale = self.ple_bank.sample_dropout_scale(
-                x.device, apply_dropout=self.training
-            )
+            ple_all = None
+            ple_drop_scale = 1.0
+            if enable_ple and self.ple_bank is not None:
+                ple_all = self.ple_bank.lookup_all(idx, visual_mask=visual_mask)
+                ple_drop_scale = self.ple_bank.sample_dropout_scale(
+                    x.device, apply_dropout=self.training
+                )
 
         block_hist: list[torch.Tensor] = [x]
         x0 = x
@@ -4658,6 +4753,9 @@ class SeedV0Model(nn.Module):
                 k0_list=k0_list,
                 prev_qk=prev_qk,
                 c_plan=cp_in,
+                rope_cos_sin=rope_cos_sin,
+                is_causal=is_causal,
+                attn_mask=attn_mask,
                 return_aux=want_aux,
                 return_ncm_loss=r_ncm,
                 return_c_plan=r_cp,

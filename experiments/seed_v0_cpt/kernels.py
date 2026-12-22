@@ -140,6 +140,7 @@ def fast_sdpa(
     v: torch.Tensor,
     is_causal: bool = True,
     block_mask: Any = None,
+    attn_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Scaled dot-product attention with native GQA, Flash/cuDNN SDPA, and optional FlexAttention."""
     use_gqa = q.size(1) != k.size(1)
@@ -147,7 +148,14 @@ def fast_sdpa(
         from torch.nn.attention.flex_attention import flex_attention
 
         return flex_attention(q, k, v, block_mask=block_mask, enable_gqa=use_gqa)
-    return F.scaled_dot_product_attention(q, k, v, is_causal=is_causal, enable_gqa=use_gqa)
+    return F.scaled_dot_product_attention(
+        q,
+        k,
+        v,
+        attn_mask=attn_mask,
+        is_causal=(is_causal and attn_mask is None),
+        enable_gqa=use_gqa,
+    )
 
 
 class _ChunkedLinearCEFn(torch.autograd.Function):

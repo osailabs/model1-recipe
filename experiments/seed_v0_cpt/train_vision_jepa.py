@@ -85,6 +85,7 @@ class VisionSourceSpec:
     min_corr_rating: int = 4
     min_vis_dep: int = 3
     label_prefix: str = "Label"
+    min_target_len: int = 8
 
 
 DEFAULT_VISION_SOURCES: tuple[VisionSourceSpec, ...] = (
@@ -371,7 +372,7 @@ def _parse_vision_row(
         and "?" not in prompt
     ):
         prompt = ""
-    if len(target) >= 8:
+    if len(target) >= int(spec.min_target_len):
         return (img_bytes, prompt, target)
     return None
 
