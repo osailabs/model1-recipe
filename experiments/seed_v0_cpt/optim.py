@@ -163,6 +163,9 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
                 or "c_norm" in nm
                 or "c_pred_norm" in nm
                 or "c_kv_norm" in nm
+                or "c_h2_norm" in nm
+                or "plan_q_norm" in nm
+                or "ncm_router_norm" in nm
             ):
                 adam_nodecay.append(p)
             elif any(tok in nm for tok in gate_tokens):
@@ -175,10 +178,11 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
                 nm.startswith("block_layers.")
                 and p.ndim == 2
                 and "router_rings" not in nm
+                and "w_ncm_router" not in nm
                 and ".mhc." not in nm
             ):
                 muon_2d.append(p)
-            elif "router_rings" in nm:
+            elif "router_rings" in nm or "w_ncm_router" in nm:
                 adam_router.append(p)
             elif p.ndim >= 2:
                 adam_decay.append(p)

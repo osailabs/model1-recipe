@@ -2145,6 +2145,120 @@ def test_ncm_attention_and_gaussian_lens_exact_math_causality_and_roundtrip(tmp_
         assert float((lg_post_g - lg_rel).abs().max().item()) < 1e-5
 
 
+def test_true_ncm_full_backbone_moc_sharp_loss_causality_and_roundtrip(tmp_path: Path) -> None:
+    """Verify Full-Backbone True-NCM (loop-refined c_plan steering Attention Q, MoE routing &
+    Coda FiLM) + K=4 Mixture-of-Concepts + Contrastive/Multi-Horizon/SIGReg sharp NCM loss."""
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+
+    from experiments.seed_v0_cpt.model import (
+        RingGQA,
+        RingNCMAttn,
+        RingSpinDeltaAttn,
+        SeedV0Config,
+        SeedV0Model,
+        SparseQuatMoE,
+    )
+    from experiments.seed_v0_cpt.optim import BatchedMuonAdamW
+
+    torch.manual_seed(909)
+    x = torch.randint(0, 128, (3, 19))
+    y = torch.randint(0, 128, (3, 19))
+
+    for pat in ("ncm_3_1", "ncm_spin_211", "all_ncm"):
+        cfg = SeedV0Config(
+            vocab_size=128,
+            d_vocab=32,
+            n_vocab_rings=1,
+            n_rings=2,
+            d_ring=64,
+            n_heads=4,
+            n_kv_heads=2,
+            n_head_groups=2,
+            k_hub=1,
+            d_hub=32,
+            n_experts=4,
+            active_k=1,
+            d_exp=32,
+            n_preamble=1,
+            n_core=4,
+            n_coda=1,
+            n_loops=2,
+            n_spin4_heads=2,
+            attn_gate_mode="headwise",
+            use_canon_conv=True,
+            use_mhc=True,
+            attn_pattern=pat,
+            delta_rank=1,
+            spin_delta_rotors=2,
+            use_canon_b=True,
+            use_key_residual=True,
+            use_diff_attn=True,
+            use_cross_loop_attn=True,
+            use_gaussian_lens=True,
+            ncm_chunk_size=4,
+            ncm_local_window=8,
+            use_ncm_plan_steer=True,
+            ncm_hypotheses=4,
+            use_ncm_sharp_loss=True,
+        )
+        m = SeedV0Model(cfg)
+        m.activate_all_rings_()
+        assert m.ncm_head_film is not None
+        if pat == "ncm_spin_211":
+            assert isinstance(m.block_layers[1][0].attn, RingNCMAttn)
+            assert isinstance(m.block_layers[1][1].attn, RingSpinDeltaAttn)
+            assert isinstance(m.block_layers[1][2].attn, RingNCMAttn)
+            assert isinstance(m.block_layers[1][3].attn, RingGQA)
+
+        # 1. Strict autoregressive causality across non-divisible T=19 boundaries (R=3 loops!)
+        m.eval()
+        with torch.no_grad():
+            lg1, _ = m(x, return_logits=True, n_loops=3)
+            x_fut = x.clone()
+            x_fut[:, 10:] = (x_fut[:, 10:] + 17) % 128
+            lg2, _ = m(x_fut, return_logits=True, n_loops=3)
+        assert lg1 is not None and lg2 is not None
+        assert float((lg1[:, :10] - lg2[:, :10]).abs().max().item()) < 1e-5
+
+        # 2. Full train step verifying gradients reach EVERY True-NCM component
+        m.train()
+        opt = BatchedMuonAdamW(m, use_normuon=True, cautious_wd=True)
+        opt.zero_grad(set_to_none=True)
+        h_v, _, ncm_aux = m.run_trunk(x, n_loops=2, return_attn_aux=True)
+        assert torch.isfinite(ncm_aux) and float(ncm_aux.item()) > 0.0
+        ce = F.cross_entropy(F.linear(h_v, m._lm_head_weight()).reshape(-1, 128), y.reshape(-1))
+        (ce + 0.05 * ncm_aux).backward()
+        ncm_ly = next(ly.attn for ly in m.all_layers() if isinstance(ly.attn, RingNCMAttn))
+        assert ncm_ly.w_pred_pi.weight.grad is not None and float(ncm_ly.w_pred_pi.weight.grad.abs().max()) > 0.0
+        assert ncm_ly.w_h2_o.weight.grad is not None and float(ncm_ly.w_h2_o.weight.grad.abs().max()) > 0.0
+        assert ncm_ly.alpha_q_ncm.grad is not None and float(ncm_ly.alpha_q_ncm.grad.abs().max()) > 0.0
+        assert m.ncm_head_film.alpha_film_b.grad is not None and float(m.ncm_head_film.alpha_film_b.grad.abs().max()) > 0.0
+        core_moe = m.block_layers[1][0].moe
+        assert isinstance(core_moe, SparseQuatMoE)
+        assert core_moe.alpha_ncm_router.grad is not None and float(core_moe.alpha_ncm_router.grad.abs().max()) > 0.0
+        opt.step()
+
+        # 3. Zero-shock width growth + exact SafeTensors save/load roundtrip
+        m.eval()
+        with torch.no_grad():
+            lg_pre, _ = m(x, return_logits=True, n_loops=2)
+        assert m.grow_width_(1, optimizer=opt)
+        with torch.no_grad():
+            lg_post, _ = m(x, return_logits=True, n_loops=2)
+        assert lg_pre is not None and lg_post is not None
+        assert float((lg_pre - lg_post).abs().max().item()) < 1e-5
+
+        out_dir = tmp_path / f"true_ncm_{pat}"
+        m.save_safetensors_dir(out_dir, tag="tncm", stage="test", tokens_seen=1, step=1)
+        m_rel, _ = SeedV0Model.load_safetensors_dir(out_dir, load_engrams=False)
+        m_rel.eval()
+        with torch.no_grad():
+            lg_rel, _ = m_rel(x, return_logits=True, n_loops=2)
+        assert lg_rel is not None
+        assert float((lg_post - lg_rel).abs().max().item()) < 1e-5
+
+
 
 
 

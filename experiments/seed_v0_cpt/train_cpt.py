@@ -1061,7 +1061,15 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--attn-pattern",
         type=str,
-        choices=["gqa", "hybrid_3_1", "all_spin_delta", "ncm_3_1", "all_ncm", "ncm_spin_delta"],
+        choices=[
+            "gqa",
+            "hybrid_3_1",
+            "all_spin_delta",
+            "ncm_3_1",
+            "all_ncm",
+            "ncm_spin_delta",
+            "ncm_spin_211",
+        ],
         default="gqa",
         help="Attention pattern for --from-scratch models",
     )
@@ -1074,13 +1082,29 @@ def parse_args() -> argparse.Namespace:
         "--ncm-chunk-size",
         type=int,
         default=4,
-        help="Concept compression stride R_c for NCM-Attention (default 4 -> M=T/4 concepts, 16x fewer pairs)",
+        help="Concept stride R_c for NCM-Attention (default 4)",
     )
     p.add_argument(
         "--ncm-local-window",
         type=int,
         default=32,
         help="Bottom-up local causal sliding window size W for NCM-Attention",
+    )
+    p.add_argument(
+        "--ncm-plan-steer",
+        action="store_true",
+        help="Enable Full-Backbone True-NCM: persistent loop-refined Next-Concept Plan steering Attention queries, MoE routing & Coda LM-head FiLM",
+    )
+    p.add_argument(
+        "--ncm-hypotheses",
+        type=int,
+        default=1,
+        help="Number of Mixture-of-Concepts (MoC) Next-Concept hypotheses K (1=single, 4=multi-modal winner-takes-all)",
+    )
+    p.add_argument(
+        "--ncm-sharp-loss",
+        action="store_true",
+        help="Enable sharp multi-modal NCM objective (Contrastive InfoNCE + Multi-Horizon +2 lookahead + Blackwell Triton SIGReg)",
     )
     p.add_argument(
         "--ncm-loss-weight",
@@ -1306,6 +1330,9 @@ def main() -> int:
             use_gaussian_lens=args.use_gaussian_lens,
             ncm_chunk_size=args.ncm_chunk_size,
             ncm_local_window=args.ncm_local_window,
+            use_ncm_plan_steer=args.ncm_plan_steer,
+            ncm_hypotheses=args.ncm_hypotheses,
+            use_ncm_sharp_loss=args.ncm_sharp_loss,
         )
         engram_specs = (
             EngramBankSpec(
@@ -1353,7 +1380,9 @@ def main() -> int:
             f"delta_rank={scratch_cfg.delta_rank}, spin_delta_rotors={scratch_cfg.spin_delta_rotors}, "
             f"canon_b={scratch_cfg.use_canon_b}, k_res={scratch_cfg.use_key_residual}, "
             f"diff_attn={scratch_cfg.use_diff_attn}, cross_loop={scratch_cfg.use_cross_loop_attn}, "
-            f"gaussian_lens={scratch_cfg.use_gaussian_lens}, ncm_chunk={scratch_cfg.ncm_chunk_size}"
+            f"gaussian_lens={scratch_cfg.use_gaussian_lens}, ncm_chunk={scratch_cfg.ncm_chunk_size}, "
+            f"ncm_steer={scratch_cfg.use_ncm_plan_steer}, ncm_K={scratch_cfg.ncm_hypotheses}, "
+            f"ncm_sharp={scratch_cfg.use_ncm_sharp_loss}"
         )
     else:
         model, seed_meta = SeedV0Model.load_safetensors_dir(ckpt_dir, device=device, load_engrams=True)
