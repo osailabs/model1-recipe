@@ -190,3 +190,52 @@ def test_zero_shock_rung_growth_exact_parity_jacobian_and_wakeup() -> None:
     assert float(m1.down_proj.weight[dl:, dm:].abs().max().item()) > 0.0
     assert float(m1.core[0].w_o.weight[dm:, dm:].abs().max().item()) > 0.0
     assert float(m1.core[0].w_ffo.weight[dm:, cfg0.d_ff :].abs().max().item()) > 0.0
+
+
+def test_primer_taper_schedule_and_local_loader(tmp_path: Path) -> None:
+    """Verify cosine primer taper math and local Parquet primer eval/streaming."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from experiments.byte_patch_ncm.train_byte_patch_ncm import (
+        StreamingPrimerByteLoader,
+        build_primer_eval_bytes,
+        primer_taper_ratio,
+    )
+
+    assert abs(primer_taper_ratio(0, 100, 0.35, 0.05) - 0.35) < 1e-6
+    assert abs(primer_taper_ratio(50, 100, 0.35, 0.05) - 0.20) < 1e-6
+    assert abs(primer_taper_ratio(100, 100, 0.35, 0.05) - 0.05) < 1e-6
+    assert primer_taper_ratio(10, 100, 0.0, 0.0) == 0.0
+
+    # Write synthetic local train/val primer shards
+    tr_dir = tmp_path / "data" / "train"
+    va_dir = tmp_path / "data" / "val"
+    tr_dir.mkdir(parents=True)
+    va_dir.mkdir(parents=True)
+    sample_txt = "Maya measured four cups of flour and two cups of warm water in the wooden bowl. " * 6
+    rows = {
+        "text": [sample_txt] * 24,
+        "pillar": ["prose", "math", "code", "science", "logic", "prose"] * 4,
+        "difficulty_tier": ["T0", "T1", "T2"] * 8,
+    }
+    pq.write_table(pa.table(rows), tr_dir / "shard_00000.parquet")
+    pq.write_table(pa.table(rows), va_dir / "shard_00000.parquet")
+
+    ev = build_primer_eval_bytes(seq_bytes=64, eval_bytes=2048, primer_dir=tmp_path, by_pillar=True)
+    assert set(ev.keys()) == {"prose", "math", "code", "science", "logic"}
+    assert ev["math"]["byte_ids"].shape[1] == 65
+
+    loader = StreamingPrimerByteLoader(
+        seq_bytes=64,
+        batch_size=4,
+        seed=7,
+        primer_dir=tmp_path,
+        curriculum_tiers=True,
+        total_batches_hint=10,
+    )
+    try:
+        b = loader.next_bytes(torch.device("cpu"))
+        assert b.shape == (4, 65)
+    finally:
+        loader.close()
