@@ -785,9 +785,11 @@ def evaluate_byte_vision_jepa(
             pref, z_pyr, pred_c = bridge.encode_visual_prefix(imgs)
             _, st_r = ncm.forward_blocks(x_blk, byte_rvq, prefix_embeds=pref, n_loops=n_loops)
             _, st_s = ncm.forward_blocks(x_blk, byte_rvq, prefix_embeds=pref[perm], n_loops=n_loops)
-            _, b_st = bridge.compute_bridge_losses(imgs, st_r["h_blk_concepts"], pref, z_pyr, pred_c)
+            # Leak-free pure-text pass (prefix_embeds=None!) so V<->C JEPA & retrieval CANNOT echo the visual prefix!
+            _, st_txt_only = ncm.forward_blocks(x_blk, byte_rvq, prefix_embeds=None, n_loops=n_loops)
+            _, b_st = bridge.compute_bridge_losses(imgs, st_txt_only["h_blk_concepts"], pref, z_pyr, pred_c)
 
-            z_txt = bridge.txt_to_jepa(st_r["h_blk_concepts"])
+            z_txt = bridge.txt_to_jepa(st_txt_only["h_blk_concepts"])
             z_c = 0.5 * (z_txt[:, 0, :] + z_txt.mean(dim=1))
             sim = F.normalize(pred_c.float(), dim=-1) @ F.normalize(z_c.float(), dim=-1).t()
             lbl = torch.arange(imgs.shape[0], device=device)
@@ -898,7 +900,12 @@ def run_stage_byte_vision_jepa(args: argparse.Namespace, tokenizer: Model1Tokeni
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                 pref, z_pyr, pred_c = bridge.encode_visual_prefix(imgs)
                 ncm_loss, st = ncm.forward_blocks(x_blk, byte_rvq, prefix_embeds=pref, n_loops=ncm.cfg.n_loops)
-                br_loss, b_st = bridge.compute_bridge_losses(imgs, st["h_blk_concepts"], pref, z_pyr, pred_c)
+                # Leak-free pure-text concepts (prefix_embeds=None) prevent visual self-echo in V<->C JEPA!
+                with torch.no_grad():
+                    _, st_txt_only = ncm.forward_blocks(x_blk, byte_rvq, prefix_embeds=None, n_loops=ncm.cfg.n_loops)
+                br_loss, b_st = bridge.compute_bridge_losses(
+                    imgs, st_txt_only["h_blk_concepts"].detach(), pref, z_pyr, pred_c
+                )
                 (ncm_loss + br_loss).backward()
 
             torch.nn.utils.clip_grad_norm_(bridge.parameters(), args.grad_clip)

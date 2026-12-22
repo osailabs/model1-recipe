@@ -76,10 +76,13 @@ class BpeToByteAligner:
 
     def __init__(self, tokenizer: Model1Tokenizer64K) -> None:
         self.eod_id = int(tokenizer.eod_id)
+        self.pad_id = int(tokenizer.pad_id)
         self._byte_pieces: list[list[int]] = []
         for tid, raw in enumerate(tokenizer._pieces):
             if tid == self.eod_id:
                 self._byte_pieces.append([BYTE_EOD_ID])
+            elif tid == self.pad_id:
+                self._byte_pieces.append([])
             elif raw:
                 self._byte_pieces.append(list(raw))
             else:
