@@ -110,8 +110,8 @@ def test_pure_text_zero_drift_and_prefix_lm_causality_proof() -> None:
         captured["tok"] = out
         return out
 
-    # Hook tok_emb to inspect exact d(h_vocab[probe_t]) / d(tok_emb[0..T-1])
-    h_tok = model.tok_emb.register_forward_hook(_hook)
+    # Hook tok_emb_rings[0] to inspect exact d(h_vocab[probe_t]) / d(tok_emb[0..T-1])
+    h_tok = model.tok_emb_rings[0].register_forward_hook(_hook)
     try:
         hv, _ = model.run_trunk(
             mm_ids,
