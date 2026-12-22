@@ -76,7 +76,7 @@ class BytePatchNCMConfig:
     # Dynamic Boundary Routing (H-Net / Teacher-Taught)
     fixed_stride: int = 0  # 0 = dynamic H-Net routing; >0 = fixed stride-N baseline (e.g. 4)
     target_compression: float = 4.0  # target bytes per concept (p_target = 0.25)
-    w_ratio_loss: float = 0.05
+    w_ratio_loss: float = 0.25
     # Teacher-Taught Distillation (training-only, 0 FLOPs at eval/inference!)
     d_teacher: int = 512
     w_teacher_boundary: float = 0.25
@@ -178,13 +178,11 @@ class _TeacherTaughtBoundaryRouter(nn.Module):
         self.w_k = nn.Linear(d_local, d_local, bias=False)
         self.w_lin = nn.Linear(d_local, 1, bias=True)
         self.cos_scale = nn.Parameter(torch.full((1,), 2.0, dtype=torch.float32))
-        # Initialize bias so initial boundary rate matches `1 / target_compression` (~0.25)!
-        p0 = 1.0 / max(1.5, float(target_compression))
-        init_b = math.log(p0 / max(1e-4, 1.0 - p0))
-        nn.init.normal_(self.w_q.weight, std=0.02)
-        nn.init.normal_(self.w_k.weight, std=0.02)
-        nn.init.normal_(self.w_lin.weight, std=0.02)
-        nn.init.constant_(self.w_lin.bias, init_b)
+        # Scale linear init so logits start with std ~ 1.0 around negative bias -> immediate ~30-35% boundary rate!
+        nn.init.normal_(self.w_q.weight, std=0.04)
+        nn.init.normal_(self.w_k.weight, std=0.04)
+        nn.init.normal_(self.w_lin.weight, std=1.0 / math.sqrt(float(d_local)))
+        nn.init.constant_(self.w_lin.bias, -0.55)
 
     def forward(
         self,
