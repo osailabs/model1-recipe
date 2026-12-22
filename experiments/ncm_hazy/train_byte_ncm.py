@@ -65,11 +65,14 @@ def evaluate_byte_rvq_domains(
     device: torch.device,
     blocks_per_seq: int = 4,
     batch_size: int = 32,
-    nested_check_scales: tuple[int, ...] = (1, 3, 5, 7),
+    nested_check_scales: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     was_train = rvq.training
     rvq.eval()
     rvq.reset_utilization_()
+    if nested_check_scales is None:
+        ns_tot = rvq.n_scales
+        nested_check_scales = tuple(sorted({1, max(1, ns_tot // 2), max(1, ns_tot - 1), ns_tot}))
     l_b = rvq.cfg.block_len
     tot_b = blocks_per_seq * l_b
     use_bf16 = device.type == "cuda"

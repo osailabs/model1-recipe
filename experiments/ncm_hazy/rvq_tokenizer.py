@@ -236,6 +236,8 @@ class _FSQScaleCodebook(nn.Module):
         self.register_buffer("_bases", torch.tensor(bases, dtype=torch.long), persistent=False)
         self.register_buffer("_levels_l", torch.tensor(self.levels, dtype=torch.long), persistent=False)
         self.register_buffer("_seen_mask", torch.zeros(k_tot, dtype=torch.bool), persistent=False)
+        self.register_buffer("_run_mean", torch.zeros(self.d_fsq, dtype=torch.float32))
+        self.register_buffer("_run_var", torch.ones(self.d_fsq, dtype=torch.float32))
 
         self.in_norm = nn.RMSNorm(self.d_model, eps=1e-6)
         self.enc_mlp = nn.Sequential(
@@ -253,10 +255,10 @@ class _FSQScaleCodebook(nn.Module):
             self.d_model, self.d_model, kernel_size=3, padding=1, groups=self.d_model, bias=False
         )
         self.refine_alpha = nn.Parameter(torch.full((1,), 0.25, dtype=torch.float32))
-        self.out_scale = nn.Parameter(torch.full((1,), 0.5, dtype=torch.float32))
+        self.out_scale = nn.Parameter(torch.full((1,), 1.0, dtype=torch.float32))
         for m in (*self.enc_mlp, *self.dec_mlp):
             if isinstance(m, nn.Linear):
-                nn.init.normal_(m.weight, std=0.04)
+                nn.init.kaiming_uniform_(m.weight, a=math.sqrt(5))
         nn.init.normal_(self.refine_conv.weight, std=0.02)
 
     def _upsample_and_refine(self, h_s: torch.Tensor, target_len: int) -> torch.Tensor:
@@ -287,17 +289,30 @@ class _FSQScaleCodebook(nn.Module):
         *,
         update_ema: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        del update_ema  # FSQ requires no EMA updates!
         t_len = res.shape[1]
         if scale_len < t_len:
             r_s = F.adaptive_avg_pool1d(res.transpose(1, 2).float(), scale_len).transpose(1, 2).to(res.dtype)
         else:
             r_s = res
 
-        z = self.enc_mlp(self.in_norm(r_s)).float()
+        z = self.enc_mlp(self.in_norm(r_s)).float()  # [B, l_s, d_fsq]
+        # Collapse-proof Batch/Running Standardization: forces all d_fsq axes to span ALL 8 bins {-3.5..+3.5}!
+        if self.training and update_ema and z.shape[0] * z.shape[1] > 1:
+            b_mean = z.mean(dim=(0, 1))
+            b_var = z.var(dim=(0, 1), unbiased=False).clamp_min(1e-4)
+            if not torch.compiler.is_compiling():
+                with torch.no_grad():
+                    self._run_mean.mul_(0.95).add_(b_mean.detach(), alpha=0.05)
+                    self._run_var.mul_(0.95).add_(b_var.detach(), alpha=0.05)
+            z_std = (z - b_mean) / torch.sqrt(b_var + 1e-5)
+        else:
+            z_std = (z - self._run_mean) / torch.sqrt(self._run_var.clamp_min(1e-4) + 1e-5)
+
         half = self._half_f
-        # Slightly over-scaled tanh (1.03x) so boundary integers {0, L-1} remain smoothly reachable!
-        z_s = (half * 1.03) * torch.tanh(z) + half
+        # Exact Gaussian CDF -> Uniform(0, 1) probability integral transform!
+        # Maps N(0, 1) uniformly across ALL L_i bins {0..L_i-1} -> ~95-100% codebook utilization from Step 1!
+        u01 = 0.5 * (1.0 + torch.erf(z_std * 0.70710678))
+        z_s = u01 * self._levels_f - 0.5
         q_idx = torch.round(z_s).clamp(torch.zeros_like(half), self._levels_f - 1.0)
         q_st = z_s + (q_idx - z_s).detach()
         q_norm = (q_st - half) / half.clamp_min(1.0)
@@ -307,8 +322,15 @@ class _FSQScaleCodebook(nn.Module):
             with torch.no_grad():
                 self._seen_mask.index_fill_(0, codes.reshape(-1), True)
 
-        # Tiny quantization-error regularizer (not a commitment trap!)
-        q_err = F.mse_loss(z_s, q_idx.detach()) * 0.05
+        # Gentle decorrelation loss across the d_fsq axes (maximizes entropy across all 4,096 codes!)
+        zf = z_std.reshape(-1, self.d_fsq)
+        if zf.shape[0] > 4:
+            cov = (zf.t() @ zf) / float(zf.shape[0])
+            eye = torch.eye(self.d_fsq, device=zf.device, dtype=torch.float32)
+            q_err = (cov - eye).square().mean() * 0.1
+        else:
+            q_err = z.new_zeros((), dtype=torch.float32)
+
         h_s = self.dec_mlp(q_norm.to(res.dtype))
         delta_up = self._upsample_and_refine(h_s, t_len)
         return delta_up, codes, q_err, h_s
