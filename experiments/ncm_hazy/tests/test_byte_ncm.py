@@ -32,6 +32,8 @@ def _tiny_byte_rvq_cfg() -> ByteMultiscaleRVQConfig:
         enc_loops=2,
         dec_loops=2,
         scales=(1, 2, 4, 8),
+        quant_mode="fsq",
+        fsq_levels=(4, 4, 2),
         codebook_size=32,
         code_dim=16,
         d_teacher=48,
@@ -45,6 +47,8 @@ def _tiny_byte_ncm_cfg(*, n_loops: int = 3) -> RecurrentBlockByteNCMConfig:
         block_bytes=32,
         patch_size=4,  # 8 clean patches per 32-byte block
         scales=(1, 2, 4, 8),
+        quant_mode="fsq",
+        fsq_levels=(4, 4, 2),
         codebook_size=32,
         d_model=64,
         d_local=32,
@@ -84,9 +88,11 @@ def test_teacher_taught_byte_rvq_forward_backward_and_roundtrip(tmp_path: Path) 
     assert rvq.teacher_sem_proj.weight.grad is not None
     assert rvq.boundary_head.weight.grad is not None
 
-    # SafeTensors save/load exact code parity
+    # SafeTensors save/load exact code parity + FSQ lookup == quantize parity!
     rvq.eval()
-    c1, _ = rvq.encode_to_codes(xb)
+    c1, p1 = rvq.encode_to_codes(xb)
+    d0 = rvq.codebooks[0].lookup_and_upsample(c1[0], 32)
+    assert torch.allclose(d0, p1[1], atol=1e-5)
     sd = rvq.save_safetensors_dir(tmp_path / "byte_rvq")
     rvq2, _ = ByteMultiscaleRVQTokenizer.load_safetensors_dir(sd)
     rvq2.eval()

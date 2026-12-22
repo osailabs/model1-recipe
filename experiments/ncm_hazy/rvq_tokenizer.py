@@ -206,6 +206,120 @@ class _ScaleCodebook(nn.Module):
         return delta_up, codes, commit_loss, h_s
 
 
+class _FSQScaleCodebook(nn.Module):
+    """Finite Scalar Quantization (`FSQ`, levels=(8,8,8,8) -> K=4096) with zero codebook collapse.
+
+    Maps each scale residual nonlinearly into a 4D hypercube `{-3.5..+3.5}^4` (`8^4 = 4,096` exact
+    discrete codes), then projects nonlinearly (`4 -> 256 -> D`) so all 4,096 vertices span full
+    `d_model` dimensions. Zero EMA drift, zero dead-code resets, 100% `torch.compile`-friendly!
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        levels: tuple[int, ...] = (8, 8, 8, 8),
+        hidden_dim: int = 256,
+    ) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.levels = tuple(int(v) for v in levels)
+        self.d_fsq = len(self.levels)
+        k_tot = 1
+        bases: list[int] = []
+        for lv in reversed(self.levels):
+            bases.append(k_tot)
+            k_tot *= lv
+        bases.reverse()
+        self.codebook_size = k_tot
+        self.register_buffer("_levels_f", torch.tensor(self.levels, dtype=torch.float32), persistent=False)
+        self.register_buffer("_half_f", (self._levels_f - 1.0) * 0.5, persistent=False)
+        self.register_buffer("_bases", torch.tensor(bases, dtype=torch.long), persistent=False)
+        self.register_buffer("_levels_l", torch.tensor(self.levels, dtype=torch.long), persistent=False)
+        self.register_buffer("_seen_mask", torch.zeros(k_tot, dtype=torch.bool), persistent=False)
+
+        self.in_norm = nn.RMSNorm(self.d_model, eps=1e-6)
+        self.enc_mlp = nn.Sequential(
+            nn.Linear(self.d_model, hidden_dim, bias=False),
+            nn.GELU(),
+            nn.Linear(hidden_dim, self.d_fsq, bias=False),
+        )
+        # Nonlinear decoder MLP unlocks full d_model rank from the 4D FSQ hypercube!
+        self.dec_mlp = nn.Sequential(
+            nn.Linear(self.d_fsq, hidden_dim, bias=True),
+            nn.GELU(),
+            nn.Linear(hidden_dim, self.d_model, bias=False),
+        )
+        self.refine_conv = nn.Conv1d(
+            self.d_model, self.d_model, kernel_size=3, padding=1, groups=self.d_model, bias=False
+        )
+        self.refine_alpha = nn.Parameter(torch.full((1,), 0.25, dtype=torch.float32))
+        self.out_scale = nn.Parameter(torch.full((1,), 0.5, dtype=torch.float32))
+        for m in (*self.enc_mlp, *self.dec_mlp):
+            if isinstance(m, nn.Linear):
+                nn.init.normal_(m.weight, std=0.04)
+        nn.init.normal_(self.refine_conv.weight, std=0.02)
+
+    def _upsample_and_refine(self, h_s: torch.Tensor, target_len: int) -> torch.Tensor:
+        if h_s.size(1) != target_len:
+            h_up = F.interpolate(
+                h_s.transpose(1, 2).float(),
+                size=target_len,
+                mode="linear" if h_s.size(1) > 1 else "nearest",
+                align_corners=False if h_s.size(1) > 1 else None,
+            ).to(h_s.dtype)
+        else:
+            h_up = h_s.transpose(1, 2)
+        h_ref = (h_up + self.refine_alpha.to(h_up.dtype) * self.refine_conv(h_up)) * self.out_scale.to(h_up.dtype)
+        return h_ref.transpose(1, 2).contiguous()
+
+    def lookup_and_upsample(self, codes: torch.Tensor, target_len: int) -> torch.Tensor:
+        """Exact deterministic unpack of discrete integer codes `[B, l_s]` -> `[B, target_len, D]`."""
+        coords = [(codes // self._bases[i]) % self._levels_l[i] for i in range(self.d_fsq)]
+        q_idx = torch.stack(coords, dim=-1).float()
+        q_norm = (q_idx - self._half_f) / self._half_f.clamp_min(1.0)
+        h_s = self.dec_mlp(q_norm.to(self.dec_mlp[0].weight.dtype))
+        return self._upsample_and_refine(h_s, target_len)
+
+    def quantize_residual(
+        self,
+        res: torch.Tensor,
+        scale_len: int,
+        *,
+        update_ema: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        del update_ema  # FSQ requires no EMA updates!
+        t_len = res.shape[1]
+        if scale_len < t_len:
+            r_s = F.adaptive_avg_pool1d(res.transpose(1, 2).float(), scale_len).transpose(1, 2).to(res.dtype)
+        else:
+            r_s = res
+
+        z = self.enc_mlp(self.in_norm(r_s)).float()
+        half = self._half_f
+        # Slightly over-scaled tanh (1.03x) so boundary integers {0, L-1} remain smoothly reachable!
+        z_s = (half * 1.03) * torch.tanh(z) + half
+        q_idx = torch.round(z_s).clamp(torch.zeros_like(half), self._levels_f - 1.0)
+        q_st = z_s + (q_idx - z_s).detach()
+        q_norm = (q_st - half) / half.clamp_min(1.0)
+
+        codes = (q_idx.long() * self._bases).sum(dim=-1)
+        if not torch.compiler.is_compiling():
+            with torch.no_grad():
+                self._seen_mask.index_fill_(0, codes.reshape(-1), True)
+
+        # Tiny quantization-error regularizer (not a commitment trap!)
+        q_err = F.mse_loss(z_s, q_idx.detach()) * 0.05
+        h_s = self.dec_mlp(q_norm.to(res.dtype))
+        delta_up = self._upsample_and_refine(h_s, t_len)
+        return delta_up, codes, q_err, h_s
+
+    def reset_seen_(self) -> None:
+        self._seen_mask.zero_()
+
+    def utilization_pct(self) -> float:
+        return round(float(self._seen_mask.float().mean().item()) * 100.0, 1)
+
+
 class MultiscaleRVQTokenizer(nn.Module):
     """Stage-1 Hazy-Research Multiscale Residual VQ-VAE Tokenizer with Recurrent Depth."""
 

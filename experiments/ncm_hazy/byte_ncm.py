@@ -38,7 +38,7 @@ from experiments.ncm_hazy.ncm_model import (
     _RecurrentNCMBlock,
     build_clean_ncm_mask_and_pos,
 )
-from experiments.ncm_hazy.rvq_tokenizer import _BiDirBlock, _ScaleCodebook
+from experiments.ncm_hazy.rvq_tokenizer import _BiDirBlock, _FSQScaleCodebook, _ScaleCodebook
 from experiments.seed_v0_cpt.tokenizer import Model1Tokenizer64K
 
 BYTE_VOCAB_SIZE = 260
@@ -214,6 +214,8 @@ class ByteMultiscaleRVQConfig:
     enc_loops: int = 2
     dec_loops: int = 2
     scales: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
+    quant_mode: str = "fsq"  # "fsq" (collapse-free 8^4=4096 hypercube!) | "ema"
+    fsq_levels: tuple[int, ...] = (8, 8, 8, 8)
     codebook_size: int = 4096
     code_dim: int = 64
     ema_decay: float = 0.99
@@ -231,6 +233,8 @@ class ByteMultiscaleRVQConfig:
         d = dict(raw)
         if "scales" in d:
             d["scales"] = tuple(int(x) for x in d["scales"])
+        if "fsq_levels" in d:
+            d["fsq_levels"] = tuple(int(x) for x in d["fsq_levels"])
         valid = set(cls.__dataclass_fields__)
         return cls(**{k: v for k, v in d.items() if k in valid})
 
@@ -269,18 +273,24 @@ class ByteMultiscaleRVQTokenizer(nn.Module):
         )
         self.enc_step_emb = nn.Parameter(torch.randn(max(1, cfg.enc_loops), 1, 1, cfg.d_model) * 0.01)
 
-        self.codebooks = nn.ModuleList(
-            [
-                _ScaleCodebook(
-                    cfg.d_model,
-                    cfg.codebook_size,
-                    cfg.code_dim,
-                    ema_decay=cfg.ema_decay,
-                    dead_code_threshold=cfg.dead_code_threshold,
-                )
-                for _ in cfg.scales
-            ]
-        )
+        if cfg.quant_mode == "fsq":
+            self.codebooks = nn.ModuleList(
+                [_FSQScaleCodebook(cfg.d_model, levels=cfg.fsq_levels) for _ in cfg.scales]
+            )
+            cfg.codebook_size = int(self.codebooks[0].codebook_size)
+        else:
+            self.codebooks = nn.ModuleList(
+                [
+                    _ScaleCodebook(
+                        cfg.d_model,
+                        cfg.codebook_size,
+                        cfg.code_dim,
+                        ema_decay=cfg.ema_decay,
+                        dead_code_threshold=cfg.dead_code_threshold,
+                    )
+                    for _ in cfg.scales
+                ]
+            )
 
         self.dec_layers = nn.ModuleList(
             [_BiDirBlock(cfg.d_model, cfg.n_heads, cfg.d_ff, cfg.n_dec_layers * cfg.dec_loops) for _ in range(cfg.n_dec_layers)]
@@ -339,7 +349,7 @@ class ByteMultiscaleRVQTokenizer(nn.Module):
         codes_list: list[torch.Tensor] = []
         prefix_feats: list[torch.Tensor] = []
         for cb, s_len in zip(self.codebooks, self.cfg.scales, strict=True):
-            assert isinstance(cb, _ScaleCodebook)
+            assert isinstance(cb, (_ScaleCodebook, _FSQScaleCodebook))
             prefix_feats.append(h_acc.clone())
             delta_up, codes, _, _ = cb.quantize_residual(res, s_len, update_ema=False)
             codes_list.append(codes)
@@ -358,7 +368,7 @@ class ByteMultiscaleRVQTokenizer(nn.Module):
         h_acc: torch.Tensor | None = None
         for s_i in range(n_use):
             cb = self.codebooks[s_i]
-            assert isinstance(cb, _ScaleCodebook)
+            assert isinstance(cb, (_ScaleCodebook, _FSQScaleCodebook))
             delta = cb.lookup_and_upsample(codes_list[s_i], self.cfg.block_len)
             h_acc = delta if h_acc is None else (h_acc + delta)
         assert h_acc is not None
@@ -395,7 +405,7 @@ class ByteMultiscaleRVQTokenizer(nn.Module):
 
         for s_i in range(n_use):
             cb = self.codebooks[s_i]
-            assert isinstance(cb, _ScaleCodebook)
+            assert isinstance(cb, (_ScaleCodebook, _FSQScaleCodebook))
             delta_up, _, c_loss, _ = cb.quantize_residual(res, self.cfg.scales[s_i], update_ema=update_ema)
             h_acc = h_acc + delta_up
             res = res - delta_up
@@ -460,10 +470,18 @@ class ByteMultiscaleRVQTokenizer(nn.Module):
     def codebook_utilization(self) -> list[float]:
         out: list[float] = []
         for cb in self.codebooks:
-            assert isinstance(cb, _ScaleCodebook)
-            alive = float((cb.ema_count >= self.cfg.dead_code_threshold).float().mean().item()) * 100.0
-            out.append(round(alive, 1))
+            if isinstance(cb, _FSQScaleCodebook):
+                out.append(cb.utilization_pct())
+            else:
+                assert isinstance(cb, _ScaleCodebook)
+                alive = float((cb.ema_count >= self.cfg.dead_code_threshold).float().mean().item()) * 100.0
+                out.append(round(alive, 1))
         return out
+
+    def reset_utilization_(self) -> None:
+        for cb in self.codebooks:
+            if isinstance(cb, _FSQScaleCodebook):
+                cb.reset_seen_()
 
     def save_safetensors_dir(self, out_dir: str | Path, *, extra: dict[str, Any] | None = None) -> Path:
         from safetensors.torch import save_file  # type: ignore[import-not-found]
@@ -820,7 +838,7 @@ class RecurrentBlockByteNCM(nn.Module):
         with torch.no_grad():
             codes_list, prefix_feats = byte_rvq.encode_to_codes(x_flat)
             last_cb = byte_rvq.codebooks[-1]
-            assert isinstance(last_cb, _ScaleCodebook)
+            assert isinstance(last_cb, (_ScaleCodebook, _FSQScaleCodebook))
             full_concept_feat = prefix_feats[-1] + last_cb.lookup_and_upsample(codes_list[-1], l_b)
             prefix_feats_all = [*prefix_feats, full_concept_feat]
 
@@ -990,7 +1008,7 @@ class RecurrentBlockByteNCM(nn.Module):
                         codes_s = logits_s.argmax(dim=-1)
                     gen_codes.append(codes_s)
                     cb = byte_rvq.codebooks[s_i]
-                    assert isinstance(cb, _ScaleCodebook)
+                    assert isinstance(cb, (_ScaleCodebook, _FSQScaleCodebook))
                     h_acc = h_acc + cb.lookup_and_upsample(codes_s, l_b).to(dt)
                 else:
                     byte_logits = self.byte_expander(h_s_out, h_acc).float()
@@ -1052,7 +1070,7 @@ class RecurrentBlockByteNCM(nn.Module):
                 codes_s = self.scale_heads[s_i](h_s).float().argmax(dim=-1)
                 gen_codes.append(codes_s)
                 cb = byte_rvq.codebooks[s_i]
-                assert isinstance(cb, _ScaleCodebook)
+                assert isinstance(cb, (_ScaleCodebook, _FSQScaleCodebook))
                 h_acc = h_acc + cb.lookup_and_upsample(codes_s, l_b).to(dt)
             else:
                 out_bytes = self.byte_expander(h_s, h_acc).float().argmax(dim=-1)

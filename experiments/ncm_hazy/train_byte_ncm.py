@@ -69,6 +69,7 @@ def evaluate_byte_rvq_domains(
 ) -> dict[str, Any]:
     was_train = rvq.training
     rvq.eval()
+    rvq.reset_utilization_()
     l_b = rvq.cfg.block_len
     tot_b = blocks_per_seq * l_b
     use_bf16 = device.type == "cuda"
@@ -103,11 +104,12 @@ def evaluate_byte_rvq_domains(
                 ).view_as(xb)
                 ce_sum += float((ce_raw * vm.float()).sum().item())
                 preds = logits.argmax(dim=-1)
+                non_empty = vm.any(dim=-1)
                 match = (preds == xb) | (~vm)
                 ok_bytes += int(((preds == xb) & vm).sum().item())
-                ok_blk += int(match.all(dim=-1).sum().item())
+                ok_blk += int((match.all(dim=-1) & non_empty).sum().item())
                 tot_valid += int(vm.sum().item())
-                tot_blk += int(xb.shape[0])
+                tot_blk += int(non_empty.sum().item())
 
                 if i == 0:
                     first_valid = max(1, int(vm.sum().item()))
@@ -218,6 +220,7 @@ def run_stage_byte_rvq(args: argparse.Namespace, tokenizer: Model1Tokenizer64K, 
         enc_loops=args.rvq_loops,
         dec_loops=args.rvq_loops,
         scales=scales,
+        quant_mode=args.quant_mode,
         codebook_size=args.codebook_size,
         code_dim=args.code_dim,
         nested_dropout_prob=args.nested_dropout,
@@ -227,10 +230,14 @@ def run_stage_byte_rvq(args: argparse.Namespace, tokenizer: Model1Tokenizer64K, 
         use_teacher_surprisal_weight=use_teacher,
     )
     rvq = ByteMultiscaleRVQTokenizer(cfg).to(device)
+    if args.compile and device.type == "cuda":
+        rvq._encode_dense = torch.compile(rvq._encode_dense)  # type: ignore[method-assign]
+        rvq._decode_from_h = torch.compile(rvq._decode_from_h)  # type: ignore[method-assign]
     aligner = BpeToByteAligner(tokenizer)
     tot_p, trn_p = _count_params(rvq)
     print(
-        f"[STAGE 1 BYTE-RVQ] run={args.run_tag} | teacher={'ON (' + str(args.teacher_ckpt) + ')' if use_teacher else 'OFF (raw-byte)'} | "
+        f"[STAGE 1 BYTE-RVQ] run={args.run_tag} | quant={cfg.quant_mode} | compile={args.compile} | "
+        f"teacher={'ON (' + str(args.teacher_ckpt) + ')' if use_teacher else 'OFF (raw-byte)'} | "
         f"params={tot_p / 1e6:.2f}M (train={trn_p / 1e6:.2f}M) | L_bytes={cfg.block_len} | scales={scales} | K={cfg.codebook_size}"
     )
 
@@ -958,6 +965,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--block-bytes", type=int, default=256)
     p.add_argument("--blocks-per-seq", type=int, default=6)
     p.add_argument("--scales", type=str, default="1,2,4,8,16,32,64")
+    p.add_argument("--quant-mode", type=str, choices=["fsq", "ema"], default="fsq")
+    p.add_argument("--compile", action="store_true", help="torch.compile enc/dec stacks for Blackwell speedup")
     p.add_argument("--codebook-size", type=int, default=4096)
     p.add_argument("--code-dim", type=int, default=64)
     p.add_argument("--nested-dropout", type=float, default=0.25)
