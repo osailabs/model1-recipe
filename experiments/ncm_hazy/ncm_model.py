@@ -623,6 +623,8 @@ class RecurrentBlockNCM(nn.Module):
             batch_size = int(context_tokens.shape[0])
         elif prefix_embeds is not None:
             batch_size = int(prefix_embeds.shape[0])
+        elif past_cache is not None:
+            batch_size = int(past_cache["pre"][0][0].shape[0])
 
         h_acc = torch.zeros((batch_size, l_len, d_m), device=dev, dtype=dt)
         gen_codes: list[torch.Tensor] = []
