@@ -532,6 +532,319 @@ def build_eval_batches(
 
 
 @torch.no_grad()
+def _primer_taper_ratio(step: int, total_steps: int, start: float, end: float) -> float:
+    if start <= 0.0 and end <= 0.0:
+        return 0.0
+    t = min(1.0, max(0.0, float(step) / float(max(1, total_steps))))
+    return float(end + 0.5 * (start - end) * (1.0 + math.cos(math.pi * t)))
+
+
+def _discover_dev_shards(
+    *,
+    dataset: str,
+    primer_dir: Path | None = None,
+    primer_repo: str = "OSAILABS/model1-primer-v1",
+) -> tuple[list[str], list[str], bool, str]:
+    """Return `(train_shards, val_shards, is_local, repo_id)` for `tinystories` or `primer`."""
+    if dataset == "tinystories":
+        from huggingface_hub import HfApi  # type: ignore[import-not-found]
+
+        repo_id = "roneneldan/TinyStories"
+        files = sorted(f for f in HfApi().list_repo_files(repo_id, repo_type="dataset") if f.endswith(".parquet"))
+        tr = [f for f in files if "train" in Path(f).name.lower()]
+        va = [f for f in files if "val" in Path(f).name.lower() or "test" in Path(f).name.lower()]
+        if not va and len(tr) > 1:
+            va = [tr.pop()]
+        return tr, va, False, repo_id
+
+    if primer_dir is not None and primer_dir.exists():
+        tr = sorted(str(p) for p in (primer_dir / "data" / "train").glob("*.parquet"))
+        va = sorted(str(p) for p in (primer_dir / "data" / "val").glob("*.parquet"))
+        if not tr:
+            tr = sorted(str(p) for p in primer_dir.glob("*.parquet"))
+        if not va and tr:
+            va = [tr[-1]]
+        if not tr:
+            raise FileNotFoundError(f"No primer parquet shards found under {primer_dir}")
+        return tr, va, True, str(primer_dir)
+
+    from huggingface_hub import HfApi  # type: ignore[import-not-found]
+
+    files = sorted(f for f in HfApi().list_repo_files(primer_repo, repo_type="dataset") if f.endswith(".parquet"))
+    tr = [f for f in files if "/train/" in f or "/mod_arith/" in f]
+    va = [f for f in files if "/val/" in f]
+    if not va and len(tr) > 1:
+        va = [tr.pop()]
+    return tr, va, False, primer_repo
+
+
+class StreamingParquetTokenLoader:
+    """Async 64K-BPE token streamer for developmental `tinystories` or `primer` corpora."""
+
+    def __init__(
+        self,
+        *,
+        dataset: str,
+        tokenizer: Model1Tokenizer64K,
+        seq_len: int = 512,
+        batch_size: int = 64,
+        seed: int = 42,
+        tok_threads: int = 16,
+        pack_docs: bool = True,
+        mask_eod_cross_doc: bool = True,
+        primer_dir: Path | None = None,
+        primer_repo: str = "OSAILABS/model1-primer-v1",
+        curriculum_tiers: bool = False,
+        total_batches_hint: int = 2000,
+        cache_dir: str | Path = "/content/osai_cpt/hf_cache",
+    ) -> None:
+        self.dataset = dataset
+        self.tokenizer = tokenizer
+        self.seq_len = int(seq_len)
+        self.batch_size = int(batch_size)
+        self.seed = int(seed)
+        self.tok_threads = int(tok_threads)
+        self.pack_docs = bool(pack_docs)
+        self.mask_eod_cross_doc = bool(mask_eod_cross_doc)
+        self.curriculum_tiers = bool(curriculum_tiers)
+        self.total_batches_hint = max(1, int(total_batches_hint))
+        self.cache_dir = Path(cache_dir)
+        self.train_shards, self.val_shards, self.is_local, self.repo_id = _discover_dev_shards(
+            dataset=dataset, primer_dir=primer_dir, primer_repo=primer_repo
+        )
+        self._queue: queue.Queue[tuple[np.ndarray, np.ndarray]] = queue.Queue(maxsize=16)
+        self._stop = threading.Event()
+        self._err: BaseException | None = None
+        self._thread = threading.Thread(target=self._worker, daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def _tier_keep_prob(tier: str, progress: float) -> float:
+        if progress < 0.25:
+            return {"T0": 1.0, "T1": 0.25, "T2": 0.05}.get(tier, 1.0)
+        if progress < 0.60:
+            return {"T0": 0.70, "T1": 1.0, "T2": 0.50}.get(tier, 1.0)
+        return {"T0": 0.50, "T1": 0.85, "T2": 1.0}.get(tier, 1.0)
+
+    def _worker(self) -> None:
+        try:
+            import pyarrow.parquet as pq  # type: ignore[import-not-found]
+            from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
+
+            rng = random.Random(self.seed)
+            eod = self.tokenizer.eod_id
+            chunk_len = self.seq_len + 1
+            pack_pool: list[list[int]] = []
+            tok_buf: list[int] = []
+            ready: list[list[int]] = []
+            emitted = 0
+
+            while not self._stop.is_set():
+                order = list(self.train_shards)
+                rng.shuffle(order)
+                for sh in order:
+                    if self._stop.is_set():
+                        return
+                    local_path = (
+                        sh
+                        if self.is_local
+                        else hf_hub_download(
+                            repo_id=self.repo_id,
+                            repo_type="dataset",
+                            filename=sh,
+                            cache_dir=str(self.cache_dir),
+                        )
+                    )
+                    pf = pq.ParquetFile(local_path)
+                    cols = pf.schema_arrow.names
+                    text_col = "text" if "text" in cols else cols[0]
+                    has_tier = self.curriculum_tiers and ("difficulty_tier" in cols)
+                    read_cols = [text_col, "difficulty_tier"] if has_tier else [text_col]
+                    for rg_i in range(pf.num_row_groups):
+                        if self._stop.is_set():
+                            return
+                        tbl = pf.read_row_group(rg_i, columns=read_cols)
+                        texts = tbl.column(0).to_pylist()
+                        tiers = tbl.column(1).to_pylist() if has_tier else None
+                        idxs = list(range(len(texts)))
+                        rng.shuffle(idxs)
+                        for b0 in range(0, len(idxs), 512):
+                            if self._stop.is_set():
+                                return
+                            docs: list[str] = []
+                            prog = min(1.0, float(emitted) / float(self.total_batches_hint))
+                            for i in idxs[b0 : b0 + 512]:
+                                txt = texts[i]
+                                if not isinstance(txt, str) or not txt:
+                                    continue
+                                if tiers is not None and rng.random() > self._tier_keep_prob(str(tiers[i]), prog):
+                                    continue
+                                docs.append(txt)
+                            if not docs:
+                                continue
+                            encoded = self.tokenizer.encode_ordinary_batch(docs, num_threads=self.tok_threads)
+                            if self.pack_docs:
+                                for ids in encoded:
+                                    if ids:
+                                        pack_pool.append(ids)
+                                packed, pack_pool = build_best_fit_packed_sequences(
+                                    pack_pool, seq_len=self.seq_len, eod_id=eod
+                                )
+                                if packed:
+                                    rng.shuffle(packed)
+                                    ready.extend(packed)
+                            else:
+                                for ids in encoded:
+                                    if ids:
+                                        tok_buf.extend(ids)
+                                        tok_buf.append(eod)
+                                n_full = len(tok_buf) // chunk_len
+                                if n_full > 0:
+                                    seqs = [tok_buf[k * chunk_len : (k + 1) * chunk_len] for k in range(n_full)]
+                                    del tok_buf[: n_full * chunk_len]
+                                    rng.shuffle(seqs)
+                                    ready.extend(seqs)
+                            while len(ready) >= self.batch_size:
+                                rows = ready[: self.batch_size]
+                                del ready[: self.batch_size]
+                                arr = np.asarray(rows, dtype=np.int64)
+                                xb = arr[:, :-1].copy()
+                                yb = arr[:, 1:].copy()
+                                if self.mask_eod_cross_doc:
+                                    yb[xb == eod] = -100
+                                emitted += 1
+                                while not self._stop.is_set():
+                                    try:
+                                        self._queue.put((xb, yb), timeout=0.5)
+                                        break
+                                    except queue.Full:
+                                        continue
+        except BaseException as exc:  # pragma: no cover
+            self._err = exc
+
+    def next_batch(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        while True:
+            if self._err is not None:
+                raise RuntimeError(f"StreamingParquetTokenLoader({self.dataset}) failed") from self._err
+            try:
+                xb, yb = self._queue.get(timeout=0.5)
+                tx = torch.from_numpy(xb)
+                ty = torch.from_numpy(yb)
+                if device.type == "cuda":
+                    tx = tx.pin_memory().to(device, non_blocking=True)
+                    ty = ty.pin_memory().to(device, non_blocking=True)
+                else:
+                    tx = tx.to(device)
+                    ty = ty.to(device)
+                return tx, ty
+            except queue.Empty:
+                continue
+
+    def domain_mix_summary(self) -> dict[str, float]:
+        return {self.dataset: 100.0}
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+
+
+def build_dev_eval_batch(
+    *,
+    dataset: str,
+    tokenizer: Model1Tokenizer64K,
+    seq_len: int = 512,
+    eval_tokens: int = 131072,
+    primer_dir: Path | None = None,
+    primer_repo: str = "OSAILABS/model1-primer-v1",
+    cache_dir: str | Path = "/content/osai_cpt/hf_cache",
+) -> dict[str, tuple[np.ndarray, float]]:
+    from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
+
+    _, val_shards, is_local, repo_id = _discover_dev_shards(
+        dataset=dataset, primer_dir=primer_dir, primer_repo=primer_repo
+    )
+    local_path = (
+        val_shards[0]
+        if is_local
+        else hf_hub_download(
+            repo_id=repo_id,
+            repo_type="dataset",
+            filename=val_shards[0],
+            cache_dir=str(cache_dir),
+        )
+    )
+    texts = _read_parquet_texts(local_path, max_rows=2000)
+    eod = tokenizer.eod_id
+    chunk_len = seq_len + 1
+    toks: list[int] = []
+    n_bytes = 0
+    for text, ids in zip(texts, tokenizer.encode_ordinary_batch(texts, num_threads=8), strict=False):
+        if not ids:
+            continue
+        toks.extend(ids)
+        toks.append(eod)
+        n_bytes += len(text.encode("utf-8")) + 2
+        if len(toks) >= eval_tokens + chunk_len:
+            break
+    n_seq = max(1, len(toks) // chunk_len)
+    mat = np.asarray(toks[: n_seq * chunk_len], dtype=np.int64).reshape(n_seq, chunk_len)
+    bpt = float(n_bytes) / max(1.0, float(len(toks)))
+    return {dataset: (mat, bpt)}
+
+
+@torch.no_grad()
+def sample_seed_generations(
+    model: SeedV0Model,
+    tokenizer: Model1Tokenizer64K,
+    *,
+    device: torch.device,
+    n_loops: int = 3,
+    max_new_tokens: int = 64,
+    temperature: float = 0.0,
+    loop_plan_fn: Any = None,
+) -> dict[str, str]:
+    """Generate 4 quick Story/Math/Code/Science completions to audit output fluency & non-repetition."""
+    prompts = {
+        "story": "Once upon a time, a little girl named Lily found a",
+        "math": "Problem: Solve for x: 3x + 7 = 22.\nSolution:",
+        "code": 'def fibonacci(n: int) -> list[int]:\n    """Return first n Fibonacci numbers."""\n',
+        "science": "Photosynthesis converts light energy into chemical energy by",
+    }
+    was_training = model.training
+    model.eval()
+    use_bf16 = device.type == "cuda"
+    out: dict[str, str] = {}
+    for k, text in prompts.items():
+        ids = [tokenizer.eod_id, *tokenizer.encode_ordinary(text)]
+        cur = torch.tensor([ids], dtype=torch.long, device=device)
+        gen_ids: list[int] = []
+        for _ in range(max_new_tokens):
+            x_in = cur[:, -model.cfg.max_seq_len :]
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                logits, _ = model(x_in, return_logits=True, n_loops=n_loops, loop_plan_fn=loop_plan_fn)
+            assert logits is not None
+            nxt_lg = logits[0, -1, :].float()
+            if temperature <= 0.0:
+                nxt = int(nxt_lg.argmax().item())
+            else:
+                probs = F.softmax(nxt_lg / temperature, dim=-1)
+                top_p_v, top_p_i = torch.sort(probs, descending=True)
+                csum = torch.cumsum(top_p_v, dim=-1)
+                keep = csum <= 0.92
+                keep[0] = True
+                filt = top_p_v * keep.float()
+                filt = filt / filt.sum().clamp_min(1e-8)
+                nxt = int(top_p_i[int(torch.multinomial(filt, 1).item())].item())
+            if nxt == tokenizer.eod_id:
+                break
+            gen_ids.append(nxt)
+            cur = torch.cat((cur, torch.tensor([[nxt]], dtype=torch.long, device=device)), dim=1)
+        out[k] = tokenizer.decode(gen_ids).replace("\n", "\\n")
+    if was_training:
+        model.train()
+    return out
+
+
 def evaluate_domains(
     model: SeedV0Model,
     eval_data: dict[str, tuple[np.ndarray, float]],
@@ -1056,8 +1369,20 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--from-scratch",
         action="store_true",
-        help="Initialize a fresh d=512 Tier-1 SeedV0Model from scratch (reusing tokenizer from --seed-tag) for clean iso-FLOP architecture bake-offs",
+        help="Initialize a fresh Tier-1 SeedV0Model from scratch (reusing tokenizer from --seed-tag) for clean iso-FLOP architecture bake-offs",
     )
+    p.add_argument("--init-ckpt-dir", type=Path, default=None, help="Load local SeedV0Model SafeTensors dir (e.g. Rung 0 -> Rung 1)")
+    p.add_argument("--scratch-rings", type=int, default=2, help="Initial trunk rings for --from-scratch (1=d256 Rung 0, 2=d512 Rung 1)")
+    p.add_argument("--scratch-head-groups", type=int, default=2, help="Initial attention head groups for --from-scratch")
+    p.add_argument("--scratch-k-hub", type=int, default=2, help="Initial shared QuatGP hub slices for --from-scratch")
+    p.add_argument("--dataset", type=str, default="osailabs", choices=["osailabs", "tinystories", "primer"])
+    p.add_argument("--primer-dir", type=Path, default=None, help="Local RFC-0001 primer dir (data/train, data/val)")
+    p.add_argument("--primer-repo", type=str, default="OSAILABS/model1-primer-v1")
+    p.add_argument("--curriculum-tiers", action="store_true", help="Ramp primer T0 -> T1 -> T2 during Rung 0")
+    p.add_argument("--primer-ratio-start", type=float, default=0.0, help="Initial primer replay ratio during osailabs runs")
+    p.add_argument("--primer-ratio-end", type=float, default=0.0, help="Final primer replay ratio during osailabs runs")
+    p.add_argument("--eval-primer", action="store_true", help="Also evaluate held-out Primer retention BPB during STEM runs")
+    p.add_argument("--sample-generations", action="store_true", help="Print Story/Math/Code/Science completions at end")
     p.add_argument(
         "--attn-pattern",
         type=str,
@@ -1274,29 +1599,32 @@ def main() -> int:
         print("Device: CPU")
 
     # 1. Load seed checkpoint + tokenizer (download from private HF if not already cached locally)
-    ckpt_dir = args.local_ckpt_root / "checkpoints" / args.seed_tag
+    ckpt_dir = args.init_ckpt_dir if args.init_ckpt_dir is not None else (args.local_ckpt_root / "checkpoints" / args.seed_tag)
     tok_dir = args.local_ckpt_root / "tokenizer"
-    if not (ckpt_dir / "model.safetensors").exists() or not (tok_dir / "tokenizer_config.json").exists():
+    need_seed_weights = (not args.from_scratch) and (args.init_ckpt_dir is None)
+    if (need_seed_weights and not (ckpt_dir / "model.safetensors").exists()) or not (tok_dir / "tokenizer_config.json").exists():
         print(f"Downloading private seed {args.hf_ckpt_repo} [{args.seed_tag}]...")
-        ckpt_dir, tok_dir = download_seed_bundle(
+        dl_ckpt, tok_dir = download_seed_bundle(
             repo_id=args.hf_ckpt_repo, tag=args.seed_tag, local_dir=args.local_ckpt_root
         )
+        if args.init_ckpt_dir is None:
+            ckpt_dir = dl_ckpt
 
     tokenizer = Model1Tokenizer64K(tok_dir)
     print(f"Tokenizer loaded: vocab={tokenizer.vocab_size}, eod={tokenizer.eod_id}, backend={tokenizer.backend}")
 
     if args.from_scratch:
-        # Fresh d=512 Tier-1 Model 1 architecture matching seed-v0-d512-tier1-cpt1b-v2 for clean iso-FLOP A/Bs
+        # Fresh Tier-1 Model 1 architecture (d=256 Rung-0 or d=512 Rung-1) for clean iso-FLOP A/Bs
         scratch_cfg = SeedV0Config(
             vocab_size=tokenizer.vocab_size,
             d_vocab=256,
             n_vocab_rings=1,
-            n_rings=2,
+            n_rings=int(args.scratch_rings),
             d_ring=256,
             n_heads=4,
             n_kv_heads=2,
-            n_head_groups=2,
-            k_hub=2,
+            n_head_groups=int(args.scratch_head_groups),
+            k_hub=int(args.scratch_k_hub),
             d_hub=128,
             n_experts=8,
             active_k=1,
@@ -1426,6 +1754,20 @@ def main() -> int:
             f"mode={args.spin4_pos_mode}) across {n_s4} attention head groups"
         )
 
+    do_growth = (args.grow_width > 0) or args.graft_experts or (args.grow_heads > 0) or (args.grow_hub > 0)
+    probe_x_grow: torch.Tensor | None = None
+    lg_pre_grow: torch.Tensor | None = None
+    if do_growth and (not args.from_scratch):
+        prev_tf32_mm = torch.backends.cuda.matmul.allow_tf32
+        prev_tf32_cn = torch.backends.cudnn.allow_tf32
+        if device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = False
+        probe_x_grow = torch.randint(10, min(5000, tokenizer.vocab_size), (2, 32), device=device, dtype=torch.long)
+        model.eval()
+        with torch.no_grad():
+            lg_pre_grow, _ = model(probe_x_grow, return_logits=True, n_loops=2)
+
     if args.grow_width > 0:
         ok_w = model.grow_width_(args.grow_width)
         print(
@@ -1447,6 +1789,18 @@ def main() -> int:
             f"Zero-shock grow_hub_(+{args.grow_hub}) -> ok={ok_k}, "
             f"k_hub={model.cfg.k_hub} (d_hub_eff={model.cfg.d_hub * model.cfg.k_hub})"
         )
+    if probe_x_grow is not None and lg_pre_grow is not None:
+        model.eval()
+        with torch.no_grad():
+            lg_post_grow, _ = model(probe_x_grow, return_logits=True, n_loops=2)
+        if device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = prev_tf32_mm
+            torch.backends.cudnn.allow_tf32 = prev_tf32_cn
+        assert lg_post_grow is not None
+        g_drift = float((lg_pre_grow - lg_post_grow).abs().max().item())
+        print(f"Zero-shock FP32 growth parity verified: max_logit_drift={g_drift:.3e}", flush=True)
+        assert g_drift < 1e-4, f"Zero-shock growth violated: drift={g_drift}"
+        model.train()
     if args.split_experts_factor > 1:
         n_sp = model.split_experts_(
             args.split_experts_factor, router_noise_std=args.split_router_noise
@@ -1707,6 +2061,20 @@ def main() -> int:
     eval_data = build_eval_batches(
         pools, tokenizer, seq_len=args.seq_len, cache_dir=args.work_dir / "hf_cache"
     )
+    primer_eval_data: dict[str, tuple[np.ndarray, float]] | None = None
+    use_primer_taper = (args.dataset == "osailabs") and (
+        args.primer_ratio_start > 0.0 or args.primer_ratio_end > 0.0
+    )
+    if args.dataset in ("tinystories", "primer") or args.eval_primer or use_primer_taper:
+        dev_ds = "tinystories" if args.dataset == "tinystories" else "primer"
+        primer_eval_data = build_dev_eval_batch(
+            dataset=dev_ds,
+            tokenizer=tokenizer,
+            seq_len=args.seq_len,
+            primer_dir=args.primer_dir,
+            primer_repo=args.primer_repo,
+            cache_dir=args.work_dir / "hf_cache",
+        )
     print("\n--- Baseline Held-Out Evaluation (R=2, R=3, R=4) ---")
     base_r2 = evaluate_domains(model, eval_data, device=device, n_loops=2, loop_plan_fn=loop_plan_fn)
     base_r3 = evaluate_domains(model, eval_data, device=device, n_loops=3, loop_plan_fn=loop_plan_fn)
@@ -1714,6 +2082,9 @@ def main() -> int:
     print("  Baseline R=2:", json.dumps(base_r2))
     print("  Baseline R=3:", json.dumps(base_r3))
     print("  Baseline R=4:", json.dumps(base_r4))
+    if primer_eval_data is not None:
+        base_dev = evaluate_domains(model, primer_eval_data, device=device, n_loops=3, loop_plan_fn=loop_plan_fn)
+        print("  Baseline Dev-Corpus R=3:", json.dumps(base_dev))
 
     reasoning_suite = (
         build_reasoning_probe_suite(tokenizer, per_family=32, seed=2026)
@@ -1736,20 +2107,54 @@ def main() -> int:
     loop_choices = tuple(int(x) for x in args.loop_choices.split(","))
     loop_probs = tuple(float(x) for x in args.loop_probs.split(","))
 
-    loader = StreamingHFMixLoader(
-        pools,
-        tokenizer,
-        seq_len=args.seq_len,
-        batch_size=args.batch_size,
-        seed=args.seed,
-        tok_threads=args.tok_threads,
-        pack_docs=args.pack_docs,
-        mask_eod_cross_doc=args.mask_eod_cross_doc,
-        min_cursors_per_domain=args.min_shard_cursors,
-        sluice_top_frac=args.sluice_top_frac,
-        sluice_exclude_incompressible=args.sluice_exclude_incompressible,
-        cache_dir=args.work_dir / "hf_cache",
-    )
+    primer_loader: StreamingParquetTokenLoader | None = None
+    loader: StreamingHFMixLoader | StreamingParquetTokenLoader
+    if args.dataset in ("tinystories", "primer"):
+        loader = StreamingParquetTokenLoader(
+            dataset=args.dataset,
+            tokenizer=tokenizer,
+            seq_len=args.seq_len,
+            batch_size=args.batch_size,
+            seed=args.seed,
+            tok_threads=args.tok_threads,
+            pack_docs=args.pack_docs,
+            mask_eod_cross_doc=args.mask_eod_cross_doc,
+            primer_dir=args.primer_dir,
+            primer_repo=args.primer_repo,
+            curriculum_tiers=args.curriculum_tiers,
+            total_batches_hint=total_steps * args.grad_accum,
+            cache_dir=args.work_dir / "hf_cache",
+        )
+    else:
+        loader = StreamingHFMixLoader(
+            pools,
+            tokenizer,
+            seq_len=args.seq_len,
+            batch_size=args.batch_size,
+            seed=args.seed,
+            tok_threads=args.tok_threads,
+            pack_docs=args.pack_docs,
+            mask_eod_cross_doc=args.mask_eod_cross_doc,
+            min_cursors_per_domain=args.min_shard_cursors,
+            sluice_top_frac=args.sluice_top_frac,
+            sluice_exclude_incompressible=args.sluice_exclude_incompressible,
+            cache_dir=args.work_dir / "hf_cache",
+        )
+        if use_primer_taper:
+            primer_loader = StreamingParquetTokenLoader(
+                dataset="primer",
+                tokenizer=tokenizer,
+                seq_len=args.seq_len,
+                batch_size=args.batch_size,
+                seed=args.seed + 1337,
+                tok_threads=args.tok_threads,
+                pack_docs=args.pack_docs,
+                mask_eod_cross_doc=args.mask_eod_cross_doc,
+                primer_dir=args.primer_dir,
+                primer_repo=args.primer_repo,
+                curriculum_tiers=False,
+                cache_dir=args.work_dir / "hf_cache",
+            )
     optimizer = BatchedMuonAdamW(
         model,
         lr_muon=args.lr_muon,
@@ -2034,6 +2439,7 @@ def main() -> int:
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
+    primer_credit = 0.0
     try:
         for step_i in range(1, total_steps + 1):
             if args.lr_schedule == "wsd":
@@ -2075,8 +2481,22 @@ def main() -> int:
             step_ce_t = torch.zeros((), device=device, dtype=torch.float32)
             step_jepa_t = torch.zeros((), device=device, dtype=torch.float32)
 
+            p_taper = (
+                _primer_taper_ratio(step_i - 1, total_steps, args.primer_ratio_start, args.primer_ratio_end)
+                if use_primer_taper
+                else 0.0
+            )
             for _ in range(args.grad_accum):
-                xb, yb = loader.next_batch(device)
+                take_primer = False
+                if use_primer_taper and primer_loader is not None:
+                    primer_credit += p_taper
+                    if primer_credit >= 1.0:
+                        primer_credit -= 1.0
+                        take_primer = True
+                if take_primer and primer_loader is not None:
+                    xb, yb = primer_loader.next_batch(device)
+                else:
+                    xb, yb = loader.next_batch(device)
                 bmask = build_doc_block_mask(xb, eod_id) if args.doc_mask else None
                 total_loss, ce_val, j_val = _run_train_microbatch(
                     xb, yb, cur_r, bmask, run_jepa=run_jepa_step
@@ -2222,10 +2642,17 @@ def main() -> int:
                     else 0.0
                 )
                 r4_str = f" | R4={val_r4.get('mean')}" if val_r4 is not None else ""
+                dev_ev = (
+                    evaluate_domains(model, primer_eval_data, device=device, n_loops=3, loop_plan_fn=loop_plan_fn)
+                    if primer_eval_data is not None
+                    else None
+                )
+                dev_str = f" | dev_R3={dev_ev.get('mean')}" if dev_ev is not None else ""
                 print(
                     f"  [EVAL step={step_i} t={eval_elapsed:.1f}s peak={peak_gb:.2f}GB] "
-                    f"R2={val_r2.get('mean')} | R3={val_r3.get('mean')}{r4_str} | "
-                    f"domains_R2={ {k: v['loss'] for k, v in val_r2.items() if k != 'mean'} }",
+                    f"R2={val_r2.get('mean')} | R3={val_r3.get('mean')}{r4_str}{dev_str} | "
+                    f"domains_R2={ {k: v['loss'] for k, v in val_r2.items() if k != 'mean'} } | "
+                    f"bpb_R3={ {k: v['bpb'] for k, v in val_r3.items() if k != 'mean'} }",
                     flush=True,
                 )
                 eval_rec: dict[str, Any] = {
@@ -2325,9 +2752,35 @@ def main() -> int:
             with log_path.open("a", encoding="utf-8") as lf:
                 lf.write(json.dumps(swa_rec) + "\n")
 
+        if reasoning_suite is not None and (eigen_swa is None or eigen_swa.weight_count == 0):
+            fin_reas = {
+                f"R{r_pr}": evaluate_reasoning_probes(
+                    model, reasoning_suite, device=device, n_loops=r_pr, loop_plan_fn=loop_plan_fn
+                )
+                for r_pr in (2, 3, 4)
+            }
+            print(
+                "  [FINAL REASONING 160-prompt] "
+                + " | ".join(f"{k}={v['mean']['acc']:.2f}%" for k, v in fin_reas.items())
+                + f" | R3_detail={fin_reas['R3']}",
+                flush=True,
+            )
+            with log_path.open("a", encoding="utf-8") as lf:
+                lf.write(json.dumps({"final_reasoning": fin_reas}) + "\n")
+
+        if args.sample_generations:
+            for temp in (0.0, 0.7):
+                samps = sample_seed_generations(
+                    model, tokenizer, device=device, n_loops=3, max_new_tokens=64, temperature=temp, loop_plan_fn=loop_plan_fn
+                )
+                for sk, sv in samps.items():
+                    print(f"  [SAMPLE t={temp:.1f} {sk:7s}] {sv}", flush=True)
+
         save_and_maybe_push(total_steps, new_tokens, last_val_r2)
     finally:
         loader.close()
+        if primer_loader is not None:
+            primer_loader.close()
 
     print(f"DONE CPT [{args.run_tag}]: +{new_tokens:,} tokens (total={seed_tokens + new_tokens:,})")
     return 0

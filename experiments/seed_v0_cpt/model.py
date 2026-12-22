@@ -3094,7 +3094,13 @@ class SparseQuatMoE(nn.Module):
 
         ids = torch.arange(e_b, device=se.device, dtype=torch.int32)
         offs = torch.searchsorted(se, ids, right=True, out_int32=True)
-        dt = x_s.dtype
+        dt = (
+            torch.get_autocast_dtype("cuda")
+            if (x_s.is_cuda and torch.is_autocast_enabled("cuda"))
+            else x_s.dtype
+        )
+        if x_s.dtype != dt:
+            x_s = x_s.to(dt)
         w_uv = torch.stack([lf.w_uv for lf in leaves], dim=0).to(dt)
         w_o = torch.stack([lf.w_o for lf in leaves], dim=0).to(dt)
         uv = grouped_expert_mm(x_s, w_uv, offs)
@@ -4445,9 +4451,11 @@ class SeedV0Model(nn.Module):
         if self.cfg.n_vocab_rings == 1:
             e0 = self.tok_emb_rings[0](idx)
             if self.cfg.n_rings == 1:
-                return self.emb_up_v[0][0](e0) * self.emb_v_alphas[0].to(e0.dtype)
-            w_eu = torch.cat([r.weight for r in self.emb_up_v[0]], dim=0)
-            return F.linear(e0, w_eu) * self.emb_v_alphas[0].to(e0.dtype)
+                x0 = self.emb_up_v[0][0](e0)
+            else:
+                w_eu = torch.cat([r.weight for r in self.emb_up_v[0]], dim=0)
+                x0 = F.linear(e0, w_eu)
+            return x0 * self.emb_v_alphas[0].to(x0.dtype)
 
         x_tot: torch.Tensor | None = None
         for v in range(self.cfg.n_vocab_rings):

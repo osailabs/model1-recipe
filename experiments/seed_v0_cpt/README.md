@@ -53,6 +53,40 @@ Key stack components:
 - **Direct-Source `BlockAttnRes` (`block_attn_res.py`)** (`11.85×`), **2D-Tiled `RingRMSNorm` (`ring_rmsnorm.py`)** (`5.97×`), **Zero-Expansion `SIGReg` (`sigreg.py`)** (`3.7×`, `-6.8 GB` VRAM), **Bit-Exact `Engram` Hash/Gate/DWConv1d (`engram.py`)**, **Coalesced `QuatSwiGLU`/`SwiGLU`/`RMSNormSiLU` (`activations.py`)**, **Single-Launch 1D/2D `RoPE` (`rope.py`)**, **Zero-Atomic MoE Scatter-Add (`moe.py`)**, and **Rowwise Blackwell FP8 Linear (`fp8_linear.py`, `1.24×` Fwd+Bwd @ `0.9993` cos)**.
 - **Algorithmic & Data Multipliers:** **Symmetric-Gram Polar Express Muon (`muon.py`)** + **Vectorized Cautious Weight Decay (`optim.py`)**, **Best-Fit Decreasing Document Packing + EOD-Boundary Loss Masking + FlexAttention Document-Isolated Causal Attention (`--pack-docs --mask-eod-cross-doc --doc-mask`)**, and **Zero-Shock Multi-Token Prediction (`mtp.py`)**.
 
+### 3. Non-NCM Attention Bake-Off (`SeedV0Model`, `d=512`, `50M` BPE tok ≈ `200M` B, Cold-Start)
+
+Controlled 4-arm comparison from scratch (`n_rings=2, n_head_groups=2, k_hub=2`, `60.3M` backbone + `12.9M` Engrams + `25.6M` PLE, `64K` BPE, `PolarExpress NorMuon + CautiousWD + BestFit + EOD-Mask`, `torch.compile(fullgraph=True)`, zero NCM) on `OSAILABS/model1-pretrain-{math,code,web,science}`:
+
+| Arm (`50M` BPE tok cold-start) | `R3` Loss (`R2 / R3 / R4`) | **`R3` BPB** (`Δ vs A0`) | Math / Code / Web / Sci BPB | `R2→R3` Loop Gain | **160-Prompt OOD (`R3` Acc / NLL)** | Train Peak VRAM | `25M`-tok Speed (`380→760`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **A0:** Baseline `RingGQA + Spin(4) + Qwen3Gate` | `2.4095 / 2.4061 / 2.4138` | `1.1294` *(base)* | `1.330 / 0.495 / 1.449 / 1.243` | `-0.0016` | `4.37%` / `2.6226` | `21.9 GB` | `147.1s` |
+| **A1:** `OSAI-Softmax` *(Canon-B + `k_0` + DiffAttn + Cross-Loop)* | `2.3848 / 2.3815 / 2.3888` | `1.1183` (`-11.1 mBPB`) | `1.319 / 0.487 / 1.443 / 1.224` | `-0.0016` | **`6.25%`** / `2.5909` | `24.3 GB` | `155.2s` |
+| **A2:** **`OSAI-Softmax + Gaussian-Lens FlashAttn`** *(Winner)* | `2.3486 / 2.3445 / 2.3511` | **`1.1011`** (**`-28.3 mBPB`, `-61.6 mnat`**) | `1.310 / `**`0.473`**` / 1.410 / `**`1.211`** | **`-0.0019`** (`2.1×` A3) | `3.12%` / **`2.4814`** (`-141 mnat`) | **`25.4 GB`** | **`170.6s`** |
+| **A3:** `3:1 Spin(4)-DeltaNet Hybrid + OSAI-Softmax` | `2.3460 / 2.3438 / 2.3503` | **`1.1005`** (**`-28.9 mBPB`, `-62.3 mnat`**) | **`1.307`**` / 0.476 / `**`1.405`**` / 1.215` | `-0.0009` | `1.87%` / `2.7863` | `40.5 GB` | `215.0s` |
+
+**Winner: Arm A2 (`OSAI-Softmax + Gaussian-Lens FlashAttention`).** Matches `3:1 Spin(4)-DeltaNet` (`A3`) on 4-domain BPB (`-61.6 mnat` vs Baseline) while winning OOD reasoning NLL by **`-305 mnat`** (`2.4814` vs `2.7863`), **`2.1×` stronger `R2→R3` loop gain**, **`15.1 GB` less training VRAM**, **`26%` faster step time**, and full exact zero-shock Rung-0 → Rung-1 growth across all 4 operators (`grow_width_ + graft_experts_ + grow_heads_ + grow_hub_`).
+
+### 4. Front-Loaded Developmental Primer + Mod-Arith + Zero-Shock Rung Ladder (Winning Arm A2)
+
+Taking **Arm A2 (`OSAI-Softmax + Gaussian-Lens`)** through the front-loaded developmental ladder:
+1. **Rung 0 (`d=256`, `45.1M` backbone):** `135M` BPE tok (`~540M B` = `2×` primer size) `TinyStories` (`dev BPB 0.5286`) → `268M` BPE tok (`~1.07B B` = `4` epochs) [`OSAILABS/model1-primer-v1`](https://huggingface.co/datasets/OSAILABS/model1-primer-v1) + plain-English UTF-8 modular arithmetic (`T0→T1→T2`, `primer val BPB 0.5093`, zero-shot OOD reasoning **`R2 7.50% → R3 8.12% → R4 10.00%`** before ever seeing `OSAILABS` pretrain!).
+2. **Exact Zero-Shock Growth (`d=256 → 512`, `max_logit_drift = 1.979e-05` FP32):** `--grow-width 1 --graft-experts --grow-heads 1 --grow-hub 1` → exact `60.3M`-param Arm A2 topology → **`50M` BPE tok** `OSAILABS` STEM (`4.3 min` post-compile!).
+
+| Model (`d=512` Rung-1, `50M` BPE tok OSAI STEM) | `R3` Loss (`R2 / R3 / R4`) | **`R3` BPB** (`Δ vs A0 / A2`) | Math / Code / Web / Sci BPB | **160-Prompt OOD (`R3` Acc / NLL)** | Primer Retention (`dev_R3` BPB) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **A0:** Cold-Start Baseline `RingGQA` | `2.4095 / 2.4061 / 2.4138` | `1.1294` *(base)* | `1.330 / 0.495 / 1.449 / 1.243` | `4.37%` / `2.6226` | — |
+| **A2:** Cold-Start `OSAI-Softmax + Gaussian-Lens` | `2.3486 / 2.3445 / 2.3511` | `1.1011` (`-28.3 mBPB`) | `1.310 / 0.473 / 1.410 / 1.211` | `3.12%` / `2.4814` | — |
+| **S1t:** Grown A2 + Developmental Primer (`15%→2%` Taper) | `2.2768 / 2.2752 / 2.2768` | **`1.0669`** (`-62.5 / -34.2 mBPB`) | `1.284 / 0.467 / 1.330 / 1.186` | `6.87%` / **`2.3365`** (`-286 mnat`) | **`0.6314`** |
+| **S1:** Grown A2 + Developmental Primer (`0%` Taper) | **`2.2427 / 2.2416 / 2.2442`** | **`1.0515`** (**`-77.9 / -49.6 mBPB`**) | **`1.265 / 0.457 / 1.316 / 1.168`** | **`8.75%`** (`2.8×` A2) / `2.4062` | `1.3256` |
+
+- **Stacking Compute Multipliers:** `OSAI-Softmax + Gaussian-Lens` (`-61.6 mnat`) and the front-loaded developmental rung ladder (`-102.9 mnat`) stack cleanly for **`-164.5 mnat` (`-77.9 mBPB`)**, **`2.8×` higher zero-shot OOD reasoning accuracy (`3.12% → 8.75%`)**, **`-286 mnat` lower OOD NLL (`S1t`)**, and `3×–5×` tighter `R3→R4` loop stability.
+- **Private Backup:** All 5 milestone checkpoints (`seedv0-a2-gaussian-lens`, `seedv0-a2-rung0-ts`, `seedv0-a2-rung0-ts2-pm4ep`, `seedv0-a2-rung1-s1-raw`, `seedv0-a2-rung1-s1t-taper`) archived privately under `OSAILABS/model1-seed-ckpt/checkpoints/seedv0_non_ncm_primer/`.
+
+## Future Research Specs
+- [`COMPUTE_MULTIPLIERS_ANALYSIS.md`](COMPUTE_MULTIPLIERS_ANALYSIS.md) — Live component FLOP/wall-clock/ΔCE attribution and micro-FLOP/attention compute-multiplier roadmap.
+- [`ORBITAL_COVALENT_ATTENTION.md`](ORBITAL_COVALENT_ATTENTION.md) — $\mathrm{Cl}_{4,0}$-native Hamiltonian energy-resonance + $O(T)$ distributive geometric-product covalent bond attention spec (`OCA-v1 → v3`).
+- [`GROKKING_RADAR_SPEC.md`](GROKKING_RADAR_SPEC.md) — Width- and symmetry-invariant analytical phase-transition radar + surgical CPT steering spec.
+
 ## Quickstart (Blackwell GPU)
 
 ```bash

@@ -2259,6 +2259,68 @@ def test_true_ncm_full_backbone_moc_sharp_loss_causality_and_roundtrip(tmp_path:
         assert float((lg_post - lg_rel).abs().max().item()) < 1e-5
 
 
+def test_single_vocab_ring_preserves_bf16_autocast() -> None:
+    """Single vocab-ring `_embed_tokens` must not upcast BF16 autocast activations to FP32."""
+    import torch
+
+    from experiments.seed_v0_cpt.model import SeedV0Config, SeedV0Model
+
+    cfg = SeedV0Config(
+        vocab_size=128,
+        d_vocab=32,
+        n_vocab_rings=1,
+        n_rings=2,
+        d_ring=32,
+        n_heads=2,
+        n_kv_heads=1,
+        n_head_groups=1,
+        k_hub=1,
+        d_hub=32,
+        n_experts=4,
+        active_k=1,
+        d_exp=32,
+        n_preamble=1,
+        n_core=2,
+        n_coda=1,
+        n_loops=2,
+        use_pin4_norm=True,
+        use_canon_conv=True,
+        use_mhc=True,
+    )
+    m = SeedV0Model(cfg)
+    m.activate_all_rings_()
+    x = torch.randint(0, 128, (2, 16))
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        emb = m._embed_tokens(x)
+        h_v, partial = m.run_trunk(x, n_loops=2)
+    assert emb.dtype == torch.bfloat16
+    assert partial.dtype == torch.bfloat16
+    assert h_v.dtype == torch.bfloat16
+
+
+def test_best_fit_packing_bounded_and_fast_on_short_docs() -> None:
+    """Short uniform docs (e.g. TinyStories ~200 tok) must pack in O(N log L) with bounded leftovers."""
+    import time
+
+    from experiments.seed_v0_cpt.mtp import build_best_fit_packed_sequences
+
+    t0 = time.perf_counter()
+    leftovers: list[list[int]] = []
+    total_packed = 0
+    for b in range(20):
+        batch = [[(i + b) % 1000] * (180 + (i % 40)) for i in range(512)]
+        leftovers.extend(batch)
+        packed, leftovers = build_best_fit_packed_sequences(leftovers, seq_len=512, eod_id=65504)
+        total_packed += len(packed)
+        assert len(leftovers) <= 17
+        assert all(len(ch) == 513 for ch in packed)
+    elapsed = time.perf_counter() - t0
+    assert total_packed > 3800
+    assert elapsed < 2.0
+
+
+
+
 
 
 

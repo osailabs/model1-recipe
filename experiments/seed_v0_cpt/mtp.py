@@ -186,17 +186,18 @@ def build_best_fit_packed_sequences(
     *,
     seq_len: int,
     eod_id: int,
+    max_leftovers: int = 16,
 ) -> tuple[list[list[int]], list[list[int]]]:
-    """Greedy best-fit document bin packing (returns `(packed_chunks_of_len_seq_len+1, leftover_docs)`).
+    """O(N log L) best-fit decreasing document bin packing with bounded leftovers.
 
-    Minimizes cross-document truncation compared to naive linear concatenation while maintaining
-    >99% token packing density. Documents longer than `chunk_len` are sliced cleanly into full
-    chunks with their tail returned into the best-fit pool.
+    Returns `(packed_chunks_of_len_seq_len+1, leftover_docs)`. Minimizes cross-document
+    truncation compared to naive linear concatenation while maintaining >99% token packing
+    density and O(1) bounded leftover state even on uniform short-doc corpora (e.g. TinyStories).
     """
+    import bisect
+
     chunk_len = seq_len + 1
     packed: list[list[int]] = []
-    # Open bins storing `(remaining_capacity, token_list)`
-    bins: list[list[int]] = []
 
     pool: list[list[int]] = []
     for doc in doc_token_lists:
@@ -211,42 +212,76 @@ def build_best_fit_packed_sequences(
         if pos < n:
             pool.append(with_eod[pos:])
 
-    # Sort descending by length (Best-Fit Decreasing heuristic)
+    # Sort descending by length (Best-Fit Decreasing heuristic) and index open bins by remaining capacity
     pool.sort(key=len, reverse=True)
+    rem_keys: list[int] = []
+    rem_buckets: dict[int, list[list[int]]] = {}
+
     for seg in pool:
         seg_len = len(seg)
-        best_i = -1
-        best_rem = chunk_len + 1
-        for i, b in enumerate(bins):
-            rem = chunk_len - len(b)
-            if seg_len <= rem < best_rem:
-                best_rem = rem
-                best_i = i
-                if rem == seg_len:
-                    break
-        if best_i >= 0:
-            bins[best_i].extend(seg)
-            if len(bins[best_i]) == chunk_len:
-                packed.append(bins.pop(best_i))
+        idx = bisect.bisect_left(rem_keys, seg_len)
+        if idx < len(rem_keys):
+            best_rem = rem_keys[idx]
+            bucket = rem_buckets[best_rem]
+            b = bucket.pop()
+            if not bucket:
+                del rem_buckets[best_rem]
+                rem_keys.pop(idx)
+            b.extend(seg)
+            new_rem = chunk_len - len(b)
+            if new_rem == 0:
+                packed.append(b)
+            else:
+                nb = rem_buckets.get(new_rem)
+                if nb is None:
+                    rem_buckets[new_rem] = [b]
+                    bisect.insort(rem_keys, new_rem)
+                else:
+                    nb.append(b)
         else:
-            bins.append(list(seg))
+            new_rem = chunk_len - seg_len
+            nb = rem_buckets.get(new_rem)
+            if nb is None:
+                rem_buckets[new_rem] = [list(seg)]
+                bisect.insort(rem_keys, new_rem)
+            else:
+                nb.append(list(seg))
 
-    # Flush nearly-full bins (>= 92% full) by packing shortest tails cleanly; keep sparse bins as leftovers
-    bins.sort(key=len, reverse=True)
+    # Collect remaining open bins (fullest first): flush >=85%-full bins AND any excess beyond `max_leftovers`
+    bins: list[list[int]] = []
+    for r in rem_keys:
+        bins.extend(rem_buckets[r])
+
     leftovers: list[list[int]] = []
     carry: list[int] = []
-    for b in bins:
+    keep_limit = max(0, int(max_leftovers))
+    thresh = int(0.85 * chunk_len)
+
+    # Flush fullest bins first; stop keeping bins in leftovers once `keep_limit` sparse bins are retained
+    n_bins = len(bins)
+    for bi, b in enumerate(bins):
         if len(b) == chunk_len:
             packed.append(b)
-        elif carry and len(carry) + len(b) >= chunk_len:
-            need = chunk_len - len(carry)
-            carry.extend(b[:need])
-            packed.append(carry)
-            carry = b[need:]
-        elif not carry and len(b) >= int(0.85 * chunk_len):
+            continue
+        remaining_after = n_bins - bi
+        must_flush = (len(b) >= thresh) or (remaining_after > keep_limit) or bool(carry)
+        if not must_flush:
+            leftovers.append(b)
+            continue
+        if not carry:
             carry = b
         else:
-            leftovers.append(b)
+            need = chunk_len - len(carry)
+            if len(b) >= need:
+                carry.extend(b[:need])
+                packed.append(carry)
+                carry = b[need:]
+            else:
+                carry.extend(b)
+        while len(carry) >= chunk_len:
+            packed.append(carry[:chunk_len])
+            carry = carry[chunk_len:]
+
     if carry:
         leftovers.append(carry)
     return packed, leftovers
