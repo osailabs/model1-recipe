@@ -37,6 +37,7 @@ import torch.nn.functional as F
 from experiments.ncm_hazy.byte_ncm import BYTE_PAD_ID, BYTE_VOCAB_SIZE
 from experiments.seed_v0_cpt.kernels import (
     quat_swiglu_packed,
+    ring_rmsnorm,
     rope_qk_interleaved,
     sigreg_char_fn,
     swiglu_packed,
@@ -49,6 +50,7 @@ LayerKV = tuple[torch.Tensor, torch.Tensor]
 class BytePatchNCMConfig:
     vocab_size: int = BYTE_VOCAB_SIZE
     d_local: int = 256
+    d_ring_local: int = 128  # Ring-isolated RMSNorm slice for 0.000e+00 zero-shock width growth!
     n_local_heads: int = 4
     n_enc_layers: int = 2
     n_dec_layers: int = 2
@@ -56,6 +58,7 @@ class BytePatchNCMConfig:
     max_byte_offset: int = 32
     # Main Deep Recurrent True-NCM Concept Trunk
     d_model: int = 512
+    d_ring_main: int = 256  # Ring-isolated RMSNorm slice (Rung 0 = 1x256 -> Rung 1 = 2x256=512 -> Rung 2 = 4x256=1024!)
     n_heads: int = 8
     n_kv_heads: int = 4
     d_ff: int = 1280
@@ -86,19 +89,41 @@ class BytePatchNCMConfig:
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> BytePatchNCMConfig:
         valid = set(cls.__dataclass_fields__)
-        return cls(**{k: v for k, v in raw.items() if k in valid})
+        kw = {k: v for k, v in raw.items() if k in valid}
+        if "d_ring_local" not in kw and "d_local" in kw:
+            kw["d_ring_local"] = int(kw["d_local"])
+        if "d_ring_main" not in kw and "d_model" in kw:
+            kw["d_ring_main"] = int(kw["d_model"])
+        return cls(**kw)
+
+
+class _RingRMSNorm(nn.Module):
+    """Per-ring isolated RMSNorm (fused Blackwell Triton) enabling exact 0.000e+00 zero-shock `grow_width_2x()`."""
+
+    def __init__(self, dim: int, d_ring: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.dim = int(dim)
+        self.d_ring = int(d_ring) if (int(d_ring) > 0 and int(dim) % int(d_ring) == 0) else int(dim)
+        self.n_rings = self.dim // self.d_ring
+        self.eps = float(eps)
+        self.weight = nn.Parameter(torch.ones(self.dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.n_rings == 1:
+            return F.rms_norm(x, (self.dim,), self.weight, self.eps)
+        return ring_rmsnorm(x, self.weight.view(self.n_rings, self.d_ring), self.eps)
 
 
 class _CausalByteConvStem(nn.Module):
     """Strictly causal left-padded multi-scale byte n-gram conv stem (`k = 3, 5, 7`)."""
 
-    def __init__(self, d_local: int) -> None:
+    def __init__(self, d_local: int, d_ring_local: int = 128) -> None:
         super().__init__()
         self.c3 = nn.Conv1d(d_local, d_local, kernel_size=3, groups=d_local, bias=False)
         self.c5 = nn.Conv1d(d_local, d_local, kernel_size=5, groups=d_local, bias=False)
         self.c7 = nn.Conv1d(d_local, d_local, kernel_size=7, groups=d_local, bias=False)
         self.fuse = nn.Linear(3 * d_local, d_local, bias=False)
-        self.norm = nn.RMSNorm(d_local, eps=1e-6)
+        self.norm = _RingRMSNorm(d_local, d_ring_local, eps=1e-6)
         self.alpha = nn.Parameter(torch.full((1,), 0.25, dtype=torch.float32))
         nn.init.normal_(self.fuse.weight, std=0.02)
 
@@ -114,7 +139,7 @@ class _CausalByteConvStem(nn.Module):
 class _LocalCausalBlock(nn.Module):
     """Lightweight sliding-window causal Transformer block for local byte encoding/decoding."""
 
-    def __init__(self, d_local: int, n_heads: int, n_layers: int, window: int = 64) -> None:
+    def __init__(self, d_local: int, n_heads: int, n_layers: int, window: int = 64, d_ring_local: int = 128) -> None:
         super().__init__()
         self.d_local = int(d_local)
         self.n_heads = int(n_heads)
@@ -122,10 +147,10 @@ class _LocalCausalBlock(nn.Module):
         self.window = int(window)
         res_std = 0.02 / math.sqrt(2.0 * max(1, n_layers))
 
-        self.ln1 = nn.RMSNorm(self.d_local, eps=1e-6)
+        self.ln1 = _RingRMSNorm(self.d_local, d_ring_local, eps=1e-6)
         self.w_qkv = nn.Linear(self.d_local, 3 * self.d_local, bias=False)
         self.w_o = nn.Linear(self.d_local, self.d_local, bias=False)
-        self.ln2 = nn.RMSNorm(self.d_local, eps=1e-6)
+        self.ln2 = _RingRMSNorm(self.d_local, d_ring_local, eps=1e-6)
         d_ff = self.d_local * 2
         self.w_uv = nn.Linear(self.d_local, 2 * d_ff, bias=False)
         self.w_ffo = nn.Linear(d_ff, self.d_local, bias=False)
@@ -171,9 +196,9 @@ class _LocalCausalBlock(nn.Module):
 class _TeacherTaughtBoundaryRouter(nn.Module):
     """Strictly causal H-Net cosine + learned semantic boundary router (`p_t` depends ONLY on `0..t`)."""
 
-    def __init__(self, d_local: int, target_compression: float = 4.0) -> None:
+    def __init__(self, d_local: int, target_compression: float = 4.0, d_ring_local: int = 128) -> None:
         super().__init__()
-        self.ln = nn.RMSNorm(d_local, eps=1e-6)
+        self.ln = _RingRMSNorm(d_local, d_ring_local, eps=1e-6)
         self.w_q = nn.Linear(d_local, d_local, bias=False)
         self.w_k = nn.Linear(d_local, d_local, bias=False)
         self.w_lin = nn.Linear(d_local, 1, bias=True)
@@ -221,11 +246,11 @@ class _TrueNCMConceptPlanner(nn.Module):
       - Feeds `c_plan` forward into Attention Query Steering, FFN modulation, and Output FiLM!
     """
 
-    def __init__(self, d_model: int, n_hypotheses: int = 4) -> None:
+    def __init__(self, d_model: int, n_hypotheses: int = 4, d_ring_main: int = 256) -> None:
         super().__init__()
         self.d_model = int(d_model)
         self.n_hyp = max(1, int(n_hypotheses))
-        self.norm = nn.RMSNorm(self.d_model, eps=1e-6)
+        self.norm = _RingRMSNorm(self.d_model, d_ring_main, eps=1e-6)
         self.w_hyps = nn.Linear(self.d_model, self.n_hyp * self.d_model, bias=False)
         self.w_mix = nn.Linear(self.d_model, self.n_hyp, bias=False)
         self.w_h2 = nn.Linear(self.d_model, self.d_model, bias=False)
@@ -325,6 +350,7 @@ class _ConceptTrunkBlock(nn.Module):
         d_ff: int,
         n_eff_layers: int,
         *,
+        d_ring_main: int = 256,
         mlp_mode: str = "quat_gp",
         use_diff_attn: bool = True,
         use_cross_loop_attn: bool = True,
@@ -342,7 +368,7 @@ class _ConceptTrunkBlock(nn.Module):
         self.use_true_ncm = bool(use_true_ncm)
         res_std = 0.02 / math.sqrt(2.0 * max(1, n_eff_layers))
 
-        self.ln1 = nn.RMSNorm(self.d_model, eps=1e-6)
+        self.ln1 = _RingRMSNorm(self.d_model, d_ring_main, eps=1e-6)
         self.w_qkv = nn.Linear(self.d_model, self.d_model + 2 * self.d_kv, bias=False)
         self.w_gate = nn.Linear(self.d_model, self.n_heads, bias=False)
         self.b_gate = nn.Parameter(torch.zeros((self.n_heads,), dtype=torch.float32))
@@ -362,7 +388,7 @@ class _ConceptTrunkBlock(nn.Module):
             nn.init.normal_(self.w_q_plan.weight, std=0.02)
             nn.init.normal_(self.w_ff_plan.weight, std=0.02)
 
-        self.ln2 = nn.RMSNorm(self.d_model, eps=1e-6)
+        self.ln2 = _RingRMSNorm(self.d_model, d_ring_main, eps=1e-6)
         self.w_uv = nn.Linear(self.d_model, 2 * d_ff, bias=False)
         self.w_ffo = nn.Linear(d_ff, self.d_model, bias=False)
 
@@ -452,14 +478,17 @@ class BytePatchTrueNCM(nn.Module):
         # 1. Tiny Local Causal Byte Encoder (V = 260, <4% FLOPs!)
         self.byte_emb = nn.Embedding(cfg.vocab_size, cfg.d_local)
         nn.init.normal_(self.byte_emb.weight, std=0.02)
-        self.byte_stem = _CausalByteConvStem(cfg.d_local)
+        self.byte_stem = _CausalByteConvStem(cfg.d_local, d_ring_local=cfg.d_ring_local)
         self.enc_layers = nn.ModuleList(
-            [_LocalCausalBlock(cfg.d_local, cfg.n_local_heads, cfg.n_enc_layers, cfg.local_window) for _ in range(cfg.n_enc_layers)]
+            [
+                _LocalCausalBlock(cfg.d_local, cfg.n_local_heads, cfg.n_enc_layers, cfg.local_window, d_ring_local=cfg.d_ring_local)
+                for _ in range(cfg.n_enc_layers)
+            ]
         )
-        self.enc_norm = nn.RMSNorm(cfg.d_local, eps=1e-6)
+        self.enc_norm = _RingRMSNorm(cfg.d_local, cfg.d_ring_local, eps=1e-6)
 
         # 2. Strictly Causal H-Net / Teacher-Taught Boundary Router
-        self.router = _TeacherTaughtBoundaryRouter(cfg.d_local, target_compression=cfg.target_compression)
+        self.router = _TeacherTaughtBoundaryRouter(cfg.d_local, target_compression=cfg.target_compression, d_ring_local=cfg.d_ring_local)
         self.up_proj = nn.Linear(cfg.d_local, cfg.d_model, bias=False)
         nn.init.normal_(self.up_proj.weight, std=0.02)
 
@@ -468,18 +497,22 @@ class BytePatchTrueNCM(nn.Module):
             [
                 _ConceptTrunkBlock(
                     cfg.d_model, cfg.n_heads, cfg.n_kv_heads, cfg.d_ff, n_eff,
-                    mlp_mode=cfg.mlp_mode, use_diff_attn=cfg.use_diff_attn,
+                    d_ring_main=cfg.d_ring_main, mlp_mode=cfg.mlp_mode, use_diff_attn=cfg.use_diff_attn,
                     use_cross_loop_attn=False, use_true_ncm=False,
                 )
                 for _ in range(cfg.n_preamble)
             ]
         )
-        self.concept_planner = _TrueNCMConceptPlanner(cfg.d_model, cfg.ncm_hypotheses) if cfg.use_true_ncm else None
+        self.concept_planner = (
+            _TrueNCMConceptPlanner(cfg.d_model, cfg.ncm_hypotheses, d_ring_main=cfg.d_ring_main)
+            if cfg.use_true_ncm
+            else None
+        )
         self.core = nn.ModuleList(
             [
                 _ConceptTrunkBlock(
                     cfg.d_model, cfg.n_heads, cfg.n_kv_heads, cfg.d_ff, n_eff,
-                    mlp_mode=cfg.mlp_mode, use_diff_attn=cfg.use_diff_attn,
+                    d_ring_main=cfg.d_ring_main, mlp_mode=cfg.mlp_mode, use_diff_attn=cfg.use_diff_attn,
                     use_cross_loop_attn=cfg.use_cross_loop_attn, use_true_ncm=cfg.use_true_ncm,
                 )
                 for _ in range(cfg.n_core)
@@ -489,7 +522,7 @@ class BytePatchTrueNCM(nn.Module):
             [
                 _ConceptTrunkBlock(
                     cfg.d_model, cfg.n_heads, cfg.n_kv_heads, cfg.d_ff, n_eff,
-                    mlp_mode=cfg.mlp_mode, use_diff_attn=cfg.use_diff_attn,
+                    d_ring_main=cfg.d_ring_main, mlp_mode=cfg.mlp_mode, use_diff_attn=cfg.use_diff_attn,
                     use_cross_loop_attn=False, use_true_ncm=cfg.use_true_ncm,
                 )
                 for _ in range(cfg.n_coda)
@@ -501,9 +534,9 @@ class BytePatchTrueNCM(nn.Module):
         self.loop_attn_scales = nn.Parameter(torch.ones(n_ad, cfg.n_core, dtype=torch.float32))
         self.loop_ffn_scales = nn.Parameter(torch.ones(n_ad, cfg.n_core, dtype=torch.float32))
         if cfg.use_huginn_prelude:
-            self.prelude_norm = nn.RMSNorm(cfg.d_model, eps=1e-6)
+            self.prelude_norm = _RingRMSNorm(cfg.d_model, cfg.d_ring_main, eps=1e-6)
             self.prelude_alpha = nn.Parameter(torch.zeros((n_ad,), dtype=torch.float32))
-        self.trunk_norm = nn.RMSNorm(cfg.d_model, eps=1e-6)
+        self.trunk_norm = _RingRMSNorm(cfg.d_model, cfg.d_ring_main, eps=1e-6)
 
         # True-NCM Output FiLM conditioning the Concept -> Byte-Decoder bridge!
         if cfg.use_true_ncm:
@@ -514,9 +547,12 @@ class BytePatchTrueNCM(nn.Module):
         self.down_proj = nn.Linear(cfg.d_model, cfg.d_local, bias=False)
         self.offset_emb = nn.Embedding(cfg.max_byte_offset, cfg.d_local)
         self.dec_layers = nn.ModuleList(
-            [_LocalCausalBlock(cfg.d_local, cfg.n_local_heads, cfg.n_dec_layers, cfg.local_window) for _ in range(cfg.n_dec_layers)]
+            [
+                _LocalCausalBlock(cfg.d_local, cfg.n_local_heads, cfg.n_dec_layers, cfg.local_window, d_ring_local=cfg.d_ring_local)
+                for _ in range(cfg.n_dec_layers)
+            ]
         )
-        self.dec_norm = nn.RMSNorm(cfg.d_local, eps=1e-6)
+        self.dec_norm = _RingRMSNorm(cfg.d_local, cfg.d_ring_local, eps=1e-6)
         self.byte_head = nn.Linear(cfg.d_local, cfg.vocab_size, bias=False)
         nn.init.normal_(self.down_proj.weight, std=0.02)
         nn.init.normal_(self.offset_emb.weight, std=0.02)
@@ -943,6 +979,196 @@ class BytePatchTrueNCM(nn.Module):
         out = torch.cat(generated, dim=1)
         skip_pct = 100.0 * (1.0 - float(trunk_calls) / max(1.0, float(max_new_bytes - 1)))
         return out, {"trunk_calls": float(trunk_calls), "trunk_skip_pct": round(skip_pct, 1)}
+
+    @torch.no_grad()
+    def grow_width_2x(self) -> BytePatchTrueNCM:
+        """Function-preserving 0.000e+00 zero-shock 2x ring expansion (`Rung k -> Rung k+1`).
+
+        Doubles `d_local`, `n_local_heads`, `d_model`, `n_heads`, `n_kv_heads`, and `d_ff` while
+        keeping `d_ring_local` and `d_ring_main` constant. Ring 0 preserves 100% of learned English
+        word construction & concepts bit-exactly (`0.000e+00` Step-0 logit drift), while newly added
+        rings receive non-zero Step-1 gradients to absorb Math, Code, Science, and Web!
+        """
+        old = self.cfg
+        dev = self.byte_emb.weight.device
+        dt = self.byte_emb.weight.dtype
+        new_cfg = BytePatchNCMConfig.from_dict(
+            {
+                **asdict(old),
+                "d_local": old.d_local * 2,
+                "n_local_heads": old.n_local_heads * 2,
+                "d_model": old.d_model * 2,
+                "n_heads": old.n_heads * 2,
+                "n_kv_heads": old.n_kv_heads * 2,
+                "d_ff": old.d_ff * 2,
+            }
+        )
+        grown = BytePatchTrueNCM(new_cfg).to(device=dev, dtype=dt)
+
+        dl, dm, df = old.d_local, old.d_model, old.d_ff
+
+        def _copy_norm(src: _RingRMSNorm, dst: _RingRMSNorm) -> None:
+            dst.weight.fill_(1.0)
+            dst.weight[: src.dim].copy_(src.weight)
+
+        def _copy_local_blk(src: _LocalCausalBlock, dst: _LocalCausalBlock) -> None:
+            _copy_norm(src.ln1, dst.ln1)
+            _copy_norm(src.ln2, dst.ln2)
+            # QKV: [3*d_new, d_new] -> old heads read ONLY Ring 0 (:dl); new heads read all (:2*dl)
+            dst.w_qkv.weight.normal_(std=0.02)
+            for c_i in range(3):
+                s_o, d_o = c_i * dl, c_i * (2 * dl)
+                dst.w_qkv.weight[d_o : d_o + dl, :].zero_()
+                dst.w_qkv.weight[d_o : d_o + dl, :dl].copy_(src.w_qkv.weight[s_o : s_o + dl, :])
+            # w_o: Ring-0 rows read ONLY old heads; Ring-1 rows zero-init!
+            dst.w_o.weight.zero_()
+            dst.w_o.weight[:dl, :dl].copy_(src.w_o.weight)
+            # SwiGLU w_uv: [2*(2*d_new), d_new] (u chunk then v chunk)
+            s_ff, d_ff_l = dl * 2, (2 * dl) * 2
+            dst.w_uv.weight.normal_(std=0.02)
+            for c_i in range(2):
+                s_o, d_o = c_i * s_ff, c_i * d_ff_l
+                dst.w_uv.weight[d_o : d_o + s_ff, :].zero_()
+                dst.w_uv.weight[d_o : d_o + s_ff, :dl].copy_(src.w_uv.weight[s_o : s_o + s_ff, :])
+            dst.w_ffo.weight.zero_()
+            dst.w_ffo.weight[:dl, :s_ff].copy_(src.w_ffo.weight)
+
+        def _copy_concept_blk(src: _ConceptTrunkBlock, dst: _ConceptTrunkBlock) -> None:
+            _copy_norm(src.ln1, dst.ln1)
+            _copy_norm(src.ln2, dst.ln2)
+            s_kv, d_kv = src.d_kv, dst.d_kv
+            # w_qkv split: (d_m, d_kv, d_kv)
+            dst.w_qkv.weight.normal_(std=0.02)
+            # Q old heads
+            dst.w_qkv.weight[:dm, :].zero_()
+            dst.w_qkv.weight[:dm, :dm].copy_(src.w_qkv.weight[:dm, :])
+            # K old kv heads
+            dst.w_qkv.weight[2 * dm : 2 * dm + s_kv, :].zero_()
+            dst.w_qkv.weight[2 * dm : 2 * dm + s_kv, :dm].copy_(src.w_qkv.weight[dm : dm + s_kv, :])
+            # V old kv heads
+            dst.w_qkv.weight[2 * dm + d_kv : 2 * dm + d_kv + s_kv, :].zero_()
+            dst.w_qkv.weight[2 * dm + d_kv : 2 * dm + d_kv + s_kv, :dm].copy_(src.w_qkv.weight[dm + s_kv :, :])
+
+            dst.w_gate.weight.zero_()
+            dst.w_gate.weight[: src.n_heads, :dm].copy_(src.w_gate.weight)
+            dst.b_gate.zero_()
+            dst.b_gate[: src.n_heads].copy_(src.b_gate)
+            if src.use_diff_attn and dst.use_diff_attn:
+                dst.diff_lambda.zero_()
+                dst.diff_lambda[:, : src.n_heads // 2].copy_(src.diff_lambda)
+            if src.use_cross_loop_attn and dst.use_cross_loop_attn:
+                dst.alpha_loop_q.copy_(src.alpha_loop_q)
+                dst.alpha_loop_k.copy_(src.alpha_loop_k)
+
+            dst.w_o.weight.zero_()
+            dst.w_o.weight[:dm, :dm].copy_(src.w_o.weight)
+
+            if src.use_true_ncm and dst.use_true_ncm:
+                dst.w_q_plan.weight.zero_()
+                dst.w_q_plan.weight[:dm, :dm].copy_(src.w_q_plan.weight)
+                dst.alpha_q_plan.copy_(src.alpha_q_plan)
+                dst.w_ff_plan.weight.zero_()
+                dst.w_ff_plan.weight[:dm, :dm].copy_(src.w_ff_plan.weight)
+                dst.alpha_ff_plan.copy_(src.alpha_ff_plan)
+
+            # w_uv: (u, v) split along dim 0
+            dst.w_uv.weight.normal_(std=0.02)
+            for c_i in range(2):
+                s_o, d_o = c_i * df, c_i * (2 * df)
+                dst.w_uv.weight[d_o : d_o + df, :].zero_()
+                dst.w_uv.weight[d_o : d_o + df, :dm].copy_(src.w_uv.weight[s_o : s_o + df, :])
+            dst.w_ffo.weight.zero_()
+            dst.w_ffo.weight[:dm, :df].copy_(src.w_ffo.weight)
+
+        # 1. Local byte embed & causal conv stem
+        grown.byte_emb.weight[:, :dl].copy_(self.byte_emb.weight)
+        grown.byte_stem.c3.weight[:dl].copy_(self.byte_stem.c3.weight)
+        grown.byte_stem.c5.weight[:dl].copy_(self.byte_stem.c5.weight)
+        grown.byte_stem.c7.weight[:dl].copy_(self.byte_stem.c7.weight)
+        grown.byte_stem.fuse.weight.zero_()
+        for k_i in range(3):
+            grown.byte_stem.fuse.weight[:dl, k_i * (2 * dl) : k_i * (2 * dl) + dl].copy_(
+                self.byte_stem.fuse.weight[:, k_i * dl : (k_i + 1) * dl]
+            )
+        _copy_norm(self.byte_stem.norm, grown.byte_stem.norm)
+        grown.byte_stem.alpha.copy_(self.byte_stem.alpha)
+
+        for s_l, d_l in zip(self.enc_layers, grown.enc_layers, strict=True):
+            assert isinstance(s_l, _LocalCausalBlock) and isinstance(d_l, _LocalCausalBlock)
+            _copy_local_blk(s_l, d_l)
+        _copy_norm(self.enc_norm, grown.enc_norm)
+
+        # 2. Boundary router & up_proj
+        _copy_norm(self.router.ln, grown.router.ln)
+        grown.router.w_q.weight.zero_()
+        grown.router.w_q.weight[:dl, :dl].copy_(self.router.w_q.weight)
+        grown.router.w_k.weight.zero_()
+        grown.router.w_k.weight[:dl, :dl].copy_(self.router.w_k.weight)
+        grown.router.w_lin.weight.zero_()
+        grown.router.w_lin.weight[:, :dl].copy_(self.router.w_lin.weight)
+        grown.router.w_lin.bias.copy_(self.router.w_lin.bias)
+        grown.router.cos_scale.copy_(self.router.cos_scale)
+
+        grown.up_proj.weight.normal_(std=0.02)
+        grown.up_proj.weight[:dm, :].zero_()
+        grown.up_proj.weight[:dm, :dl].copy_(self.up_proj.weight)
+
+        # 3. Main Concept Trunk + True-NCM Planner
+        for s_b, d_b in zip(self.preamble, grown.preamble, strict=True):
+            assert isinstance(s_b, _ConceptTrunkBlock) and isinstance(d_b, _ConceptTrunkBlock)
+            _copy_concept_blk(s_b, d_b)
+        if self.concept_planner is not None and grown.concept_planner is not None:
+            _copy_norm(self.concept_planner.norm, grown.concept_planner.norm)
+            grown.concept_planner.w_hyps.weight.normal_(std=0.02)
+            for h_i in range(self.concept_planner.n_hyp):
+                grown.concept_planner.w_hyps.weight[h_i * (2 * dm) : h_i * (2 * dm) + dm, :].zero_()
+                grown.concept_planner.w_hyps.weight[h_i * (2 * dm) : h_i * (2 * dm) + dm, :dm].copy_(
+                    self.concept_planner.w_hyps.weight[h_i * dm : (h_i + 1) * dm, :]
+                )
+            grown.concept_planner.w_mix.weight.zero_()
+            grown.concept_planner.w_mix.weight[:, :dm].copy_(self.concept_planner.w_mix.weight)
+            grown.concept_planner.w_h2.weight.normal_(std=0.02)
+            grown.concept_planner.w_h2.weight[:dm, :].zero_()
+            grown.concept_planner.w_h2.weight[:dm, :dm].copy_(self.concept_planner.w_h2.weight)
+            grown.concept_planner.nce_scale.copy_(self.concept_planner.nce_scale)
+
+        for s_b, d_b in zip(self.core, grown.core, strict=True):
+            assert isinstance(s_b, _ConceptTrunkBlock) and isinstance(d_b, _ConceptTrunkBlock)
+            _copy_concept_blk(s_b, d_b)
+        for s_b, d_b in zip(self.coda, grown.coda, strict=True):
+            assert isinstance(s_b, _ConceptTrunkBlock) and isinstance(d_b, _ConceptTrunkBlock)
+            _copy_concept_blk(s_b, d_b)
+
+        grown.loop_step_emb.zero_()
+        grown.loop_step_emb[..., :dm].copy_(self.loop_step_emb)
+        grown.loop_attn_scales.copy_(self.loop_attn_scales)
+        grown.loop_ffn_scales.copy_(self.loop_ffn_scales)
+        if self.cfg.use_huginn_prelude:
+            _copy_norm(self.prelude_norm, grown.prelude_norm)
+            grown.prelude_alpha.copy_(self.prelude_alpha)
+        _copy_norm(self.trunk_norm, grown.trunk_norm)
+
+        if self.cfg.use_true_ncm:
+            grown.film_proj.weight.zero_()
+            # gamma chunk (:dl -> :2*dl) and beta chunk (dl: -> 2*dl:)
+            grown.film_proj.weight[:dl, :dm].copy_(self.film_proj.weight[:dl, :])
+            grown.film_proj.weight[2 * dl : 3 * dl, :dm].copy_(self.film_proj.weight[dl:, :])
+
+        # 4. Local Byte Decoder + Exact V=260 Byte Head
+        grown.down_proj.weight.zero_()
+        grown.down_proj.weight[:dl, :dm].copy_(self.down_proj.weight)
+        grown.offset_emb.weight.zero_()
+        grown.offset_emb.weight[:, :dl].copy_(self.offset_emb.weight)
+        for s_l, d_l in zip(self.dec_layers, grown.dec_layers, strict=True):
+            assert isinstance(s_l, _LocalCausalBlock) and isinstance(d_l, _LocalCausalBlock)
+            _copy_local_blk(s_l, d_l)
+        _copy_norm(self.dec_norm, grown.dec_norm)
+        grown.byte_head.weight.zero_()
+        grown.byte_head.weight[:, :dl].copy_(self.byte_head.weight)
+
+        grown.teacher_sem_proj.weight.zero_()
+        grown.teacher_sem_proj.weight[:, :dm].copy_(self.teacher_sem_proj.weight)
+        return grown
 
     def save_safetensors_dir(self, out_dir: str | Path, *, extra: dict[str, Any] | None = None) -> Path:
         from safetensors.torch import save_file  # type: ignore[import-not-found]

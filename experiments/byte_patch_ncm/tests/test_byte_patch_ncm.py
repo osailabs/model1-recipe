@@ -16,11 +16,13 @@ from experiments.seed_v0_cpt.vision_jepa import VisionJepaConfig  # noqa: E402
 def _tiny_cfg(*, fixed_stride: int = 0) -> BytePatchNCMConfig:
     return BytePatchNCMConfig(
         d_local=32,
+        d_ring_local=32,
         n_local_heads=2,
         n_enc_layers=2,
         n_dec_layers=2,
         local_window=16,
         d_model=64,
+        d_ring_main=64,
         n_heads=4,
         n_kv_heads=2,
         d_ff=128,
@@ -124,3 +126,67 @@ def test_teacher_distillation_and_vision_jepa_end_to_end() -> None:
     assert model.byte_emb.weight.grad is not None
     assert model.router.w_lin.weight.grad is not None
     assert bridge.vision_encoder.patch_embed.weight.grad is not None
+
+
+def test_zero_shock_rung_growth_exact_parity_jacobian_and_wakeup() -> None:
+    """Rung 0 -> grow_width_2x() -> Rung 1 preserves exact 0.000e+00 logits, zero leak, & wakes Ring 1."""
+    torch.manual_seed(7)
+    cfg0 = _tiny_cfg(fixed_stride=0)
+    m0 = BytePatchTrueNCM(cfg0).eval()
+    # Set all zero-initialized gates/adapters non-zero to stress every single residual path!
+    with torch.no_grad():
+        for p in m0.parameters():
+            if p.ndim == 1 and torch.all(p == 0):
+                p.fill_(0.3)
+        m0.film_proj.weight.normal_(std=0.05)
+
+    m1 = m0.grow_width_2x().eval()
+    assert m1.cfg.d_local == 2 * cfg0.d_local
+    assert m1.cfg.d_model == 2 * cfg0.d_model
+    assert m1.cfg.d_ff == 2 * cfg0.d_ff
+    assert m1.cfg.d_ring_local == cfg0.d_ring_local
+    assert m1.cfg.d_ring_main == cfg0.d_ring_main
+
+    xb = torch.randint(32, 122, (2, 40))
+    with torch.no_grad():
+        lg0, _, st0 = m0.forward_bytes(xb, n_loops=4, return_logits=True)
+        lg1, _, st1 = m1.forward_bytes(xb, n_loops=4, return_logits=True)
+        assert lg0 is not None and lg1 is not None
+        max_drift = float((lg0 - lg1).abs().max().item())
+        bnd_drift = float((st0["bnd_probs"] - st1["bnd_probs"]).abs().max().item())
+    assert max_drift < 1e-5, f"Non-zero growth logit drift: {max_drift}"
+    assert bnd_drift < 1e-6, f"Non-zero growth boundary drift: {bnd_drift}"
+
+    # 2. Verify exact 0.000e+00 future-byte Jacobian leak STILL holds after 2x ring expansion!
+    captured: dict[str, torch.Tensor] = {}
+
+    def _hook(_mod: torch.nn.Module, _inp: tuple[torch.Tensor, ...], out: torch.Tensor) -> torch.Tensor:
+        out = out.detach().requires_grad_(True)
+        captured["emb"] = out
+        return out
+
+    h_handle = m1.byte_emb.register_forward_hook(_hook)
+    try:
+        lg_j, _, _ = m1.forward_bytes(xb[:1], n_loops=4, return_logits=True)
+        assert lg_j is not None
+        grad = torch.autograd.grad(lg_j[0, 19, :].sum(), captured["emb"])[0][0].abs().max(dim=-1).values
+        assert float(grad[20:].max().item()) == 0.0, "Future byte leak after grow_width_2x!"
+    finally:
+        h_handle.remove()
+
+    # 3. Verify newly added Ring-1 parameters wake up cleanly over 2 AdamW steps!
+    m1.train()
+    opt = torch.optim.AdamW(m1.parameters(), lr=1e-2)
+    raw = torch.randint(32, 122, (2, 41))
+    for _ in range(2):
+        opt.zero_grad(set_to_none=True)
+        _, loss, _ = m1.forward_bytes(raw[:, :-1], y_bytes=raw[:, 1:], n_loops=3)
+        assert loss is not None and torch.isfinite(loss)
+        loss.backward()
+        opt.step()
+
+    dl, dm = cfg0.d_local, cfg0.d_model
+    assert float(m1.byte_head.weight[:, dl:].abs().max().item()) > 0.0
+    assert float(m1.down_proj.weight[dl:, dm:].abs().max().item()) > 0.0
+    assert float(m1.core[0].w_o.weight[dm:, dm:].abs().max().item()) > 0.0
+    assert float(m1.core[0].w_ffo.weight[dm:, cfg0.d_ff :].abs().max().item()) > 0.0

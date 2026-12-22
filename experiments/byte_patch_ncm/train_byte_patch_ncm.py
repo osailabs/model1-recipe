@@ -10,7 +10,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import queue
 import random
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -37,6 +39,142 @@ from experiments.seed_v0_cpt.train_cpt import (
     cosine_warmup_scale,
     discover_domain_pools,
 )
+
+TINYSTORIES_REPO = "roneneldan/TinyStories"
+
+
+def _discover_tinystories_shards(repo_id: str = TINYSTORIES_REPO) -> tuple[list[str], list[str]]:
+    from huggingface_hub import HfApi  # type: ignore[import-not-found]
+
+    files = sorted(f for f in HfApi().list_repo_files(repo_id, repo_type="dataset") if f.endswith(".parquet"))
+    train_f = [f for f in files if "train" in Path(f).name.lower()]
+    val_f = [f for f in files if "val" in Path(f).name.lower() or "test" in Path(f).name.lower()]
+    if not val_f and len(train_f) > 1:
+        val_f = [train_f.pop()]
+    return train_f, val_f
+
+
+def build_tinystories_eval_bytes(
+    *,
+    seq_bytes: int,
+    eval_bytes: int = 262_144,
+    cache_dir: Path | None = None,
+    repo_id: str = TINYSTORIES_REPO,
+) -> dict[str, dict[str, np.ndarray]]:
+    """Build deterministic held-out raw UTF-8 byte eval batches from TinyStories validation parquet."""
+    import pyarrow.parquet as pq  # type: ignore[import-not-found]
+    from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
+
+    _, val_shards = _discover_tinystories_shards(repo_id)
+    local = hf_hub_download(
+        repo_id=repo_id,
+        filename=val_shards[0],
+        repo_type="dataset",
+        cache_dir=str(cache_dir) if cache_dir else None,
+    )
+    pf = pq.ParquetFile(local)
+    target_n = max(seq_bytes + 1, int(eval_bytes))
+    n_seqs = max(8, target_n // (seq_bytes + 1))
+    need_len = n_seqs * (seq_bytes + 1)
+    ids: list[int] = []
+    for batch in pf.iter_batches(batch_size=512, columns=["text"]):
+        for txt in batch.column(0).to_pylist():
+            if not txt:
+                continue
+            ids.append(BYTE_EOD_ID)
+            ids.extend(txt.encode("utf-8", errors="ignore"))
+            if len(ids) >= need_len:
+                break
+        if len(ids) >= need_len:
+            break
+    arr = np.asarray(ids[:need_len], dtype=np.int64).reshape(n_seqs, seq_bytes + 1)
+    return {
+        "tinystories": {
+            "byte_ids": arr,
+            "is_tok_start": np.zeros_like(arr, dtype=np.float32),
+        }
+    }
+
+
+class StreamingTinyStoriesByteLoader:
+    """Zero-BPE async raw UTF-8 byte streamer over `roneneldan/TinyStories` train parquets."""
+
+    def __init__(
+        self,
+        *,
+        seq_bytes: int,
+        batch_size: int,
+        seed: int = 42,
+        cache_dir: Path | None = None,
+        repo_id: str = TINYSTORIES_REPO,
+    ) -> None:
+        self.seq_bytes = int(seq_bytes)
+        self.batch_size = int(batch_size)
+        self.seed = int(seed)
+        self.cache_dir = cache_dir
+        self.repo_id = repo_id
+        self.train_shards, _ = _discover_tinystories_shards(repo_id)
+        self._q: queue.Queue[np.ndarray | BaseException] = queue.Queue(maxsize=4)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._worker, daemon=True)
+        self._thread.start()
+
+    def _worker(self) -> None:
+        try:
+            import pyarrow.parquet as pq  # type: ignore[import-not-found]
+            from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
+
+            rng = random.Random(self.seed)
+            stride = self.seq_bytes + 1
+            chunk_n = self.batch_size * stride
+            buf: list[int] = []
+            epoch = 0
+            while not self._stop.is_set():
+                order = list(self.train_shards)
+                rng.shuffle(order)
+                epoch += 1
+                for shard in order:
+                    if self._stop.is_set():
+                        return
+                    local = hf_hub_download(
+                        repo_id=self.repo_id,
+                        filename=shard,
+                        repo_type="dataset",
+                        cache_dir=str(self.cache_dir) if self.cache_dir else None,
+                    )
+                    pf = pq.ParquetFile(local)
+                    for rg_i in range(pf.num_row_groups):
+                        if self._stop.is_set():
+                            return
+                        col = pf.read_row_group(rg_i, columns=["text"]).column(0).to_pylist()
+                        rng.shuffle(col)
+                        for txt in col:
+                            if not txt:
+                                continue
+                            buf.append(BYTE_EOD_ID)
+                            buf.extend(txt.encode("utf-8", errors="ignore"))
+                            while len(buf) >= chunk_n:
+                                mat = np.asarray(buf[:chunk_n], dtype=np.int64).reshape(self.batch_size, stride)
+                                del buf[:chunk_n]
+                                while not self._stop.is_set():
+                                    try:
+                                        self._q.put(mat, timeout=0.5)
+                                        break
+                                    except queue.Full:
+                                        continue
+        except BaseException as exc:  # pragma: no cover
+            self._q.put(exc)
+
+    def next_bytes(self, device: torch.device) -> torch.Tensor:
+        item = self._q.get()
+        if isinstance(item, BaseException):
+            raise item
+        return torch.from_numpy(item).to(device, non_blocking=True)
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
 
 
 @torch.no_grad()
@@ -231,6 +369,7 @@ def _measure_mflops_per_byte(model: BytePatchTrueNCM, device: torch.device, n_lo
 @torch.no_grad()
 def sample_byte_patch_generations(model: BytePatchTrueNCM, device: torch.device, n_loops: int) -> dict[str, str]:
     prompts = {
+        "story": "Once upon a time, a little girl named Lily found a",
         "math": "Problem: Solve for x: 3x + 7 = 22.\nSolution:",
         "code": "def fibonacci(n: int) -> list[int]:\n    \"\"\"Return first n Fibonacci numbers.\"\"\"\n",
         "science": "Photosynthesis converts light energy into chemical energy by",
@@ -251,8 +390,13 @@ def sample_byte_patch_generations(model: BytePatchTrueNCM, device: torch.device,
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="End-to-End Teacher-Taught Continuous Byte-Patch True-NCM")
+    p = argparse.ArgumentParser(description="End-to-End Developmental & Teacher-Taught Byte-Patch True-NCM")
     p.add_argument("--run-tag", type=str, required=True)
+    p.add_argument("--dataset", type=str, default="osailabs", choices=["osailabs", "tinystories"])
+    p.add_argument("--init-ckpt", type=Path, default=None, help="Optional BytePatchTrueNCM SafeTensors checkpoint")
+    p.add_argument("--grow-2x", action="store_true", help="Apply 0.000e+00 zero-shock grow_width_2x() to --init-ckpt")
+    p.add_argument("--eval-tinystories", action="store_true", help="Also evaluate TinyStories BPB during STEM runs")
+    p.add_argument("--eval-at-step0", action="store_true", help="Run Step-0 held-out eval before training begins")
     p.add_argument("--tokenizer-dir", type=Path, default=Path("/content/checkpoints/model1-seed-ckpt/tokenizer"))
     p.add_argument(
         "--teacher-ckpt",
@@ -271,7 +415,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seq-len", type=int, default=512, help="BPE loader seq_len")
     p.add_argument("--seq-bytes", type=int, default=1536, help="Raw byte sequence length per sample (~384-450 BPE tok)")
     p.add_argument("--d-local", type=int, default=256)
+    p.add_argument("--d-ring-local", type=int, default=128)
+    p.add_argument("--n-local-heads", type=int, default=4)
     p.add_argument("--d-model", type=int, default=512)
+    p.add_argument("--d-ring-main", type=int, default=256)
+    p.add_argument("--n-heads", type=int, default=8)
+    p.add_argument("--n-kv-heads", type=int, default=4)
     p.add_argument("--d-ff", type=int, default=1280)
     p.add_argument("--n-core", type=int, default=4)
     p.add_argument("--n-loops", type=int, default=3)
@@ -300,47 +449,102 @@ def main() -> None:
     else:
         device = torch.device("cpu")
 
-    tokenizer = Model1Tokenizer64K(args.tokenizer_dir)
-    aligner = BpeToByteAligner(tokenizer)
-    use_teacher = args.teacher_ckpt is not None and not args.no_teacher
+    is_tiny = args.dataset == "tinystories"
+    use_teacher = (not is_tiny) and args.teacher_ckpt is not None and not args.no_teacher
+    tokenizer = None if is_tiny else Model1Tokenizer64K(args.tokenizer_dir)
+    aligner = None if tokenizer is None else BpeToByteAligner(tokenizer)
     teacher = FrozenBpeTeacher(args.teacher_ckpt, device=device, n_loops=2) if use_teacher else None
 
-    cfg = BytePatchNCMConfig(
-        d_local=args.d_local,
-        d_model=args.d_model,
-        d_ff=args.d_ff,
-        n_core=args.n_core,
-        n_loops=args.n_loops,
-        fixed_stride=args.fixed_stride,
-        use_true_ncm=not args.no_true_ncm,
-        target_compression=args.target_compression,
-        d_teacher=teacher.d_teacher if teacher is not None else 512,
-        w_teacher_boundary=args.w_teacher_boundary if use_teacher else 0.0,
-        w_teacher_sem=args.w_teacher_sem if use_teacher else 0.0,
-        use_teacher_surprisal_weight=use_teacher,
-    )
-    model = BytePatchTrueNCM(cfg).to(device)
+    if args.init_ckpt is not None:
+        model, init_meta = BytePatchTrueNCM.load_safetensors_dir(args.init_ckpt, device=device)
+        print(
+            f"[INIT CKPT] loaded {args.init_ckpt} | d_local={model.cfg.d_local} d_model={model.cfg.d_model} "
+            f"d_ff={model.cfg.d_ff} | extra={init_meta.get('extra', {})}",
+            flush=True,
+        )
+        if args.grow_2x:
+            probe_x = torch.randint(32, 122, (2, 128), device=device, dtype=torch.long)
+            model.eval()
+            with torch.no_grad():
+                lg_pre, _, st_pre = model.forward_bytes(probe_x, n_loops=model.cfg.n_loops, return_logits=True)
+            grown = model.grow_width_2x()
+            grown.eval()
+            with torch.no_grad():
+                lg_post, _, st_post = grown.forward_bytes(probe_x, n_loops=grown.cfg.n_loops, return_logits=True)
+            assert lg_pre is not None and lg_post is not None
+            max_drift = float((lg_pre - lg_post).abs().max().item())
+            bnd_drift = float((st_pre["bnd_probs"] - st_post["bnd_probs"]).abs().max().item())
+            print(
+                f"[ZERO-SHOCK GROW 2X] d_local {model.cfg.d_local}->{grown.cfg.d_local} | "
+                f"d_model {model.cfg.d_model}->{grown.cfg.d_model} | d_ff {model.cfg.d_ff}->{grown.cfg.d_ff} | "
+                f"max_logit_drift={max_drift:.3e} | bnd_drift={bnd_drift:.3e}",
+                flush=True,
+            )
+            assert max_drift < 1e-4, f"Zero-shock growth violated: drift={max_drift}"
+            model = grown.train()
+        # Update training-only weights/targets for this stage
+        model.cfg.n_loops = int(args.n_loops)
+        model.cfg.w_teacher_boundary = float(args.w_teacher_boundary) if use_teacher else 0.0
+        model.cfg.w_teacher_sem = float(args.w_teacher_sem) if use_teacher else 0.0
+        model.cfg.use_teacher_surprisal_weight = bool(use_teacher)
+        cfg = model.cfg
+    else:
+        cfg = BytePatchNCMConfig(
+            d_local=args.d_local,
+            d_ring_local=args.d_ring_local,
+            n_local_heads=args.n_local_heads,
+            d_model=args.d_model,
+            d_ring_main=args.d_ring_main,
+            n_heads=args.n_heads,
+            n_kv_heads=args.n_kv_heads,
+            d_ff=args.d_ff,
+            n_core=args.n_core,
+            n_loops=args.n_loops,
+            fixed_stride=args.fixed_stride,
+            use_true_ncm=not args.no_true_ncm,
+            target_compression=args.target_compression,
+            d_teacher=teacher.d_teacher if teacher is not None else 512,
+            w_teacher_boundary=args.w_teacher_boundary if use_teacher else 0.0,
+            w_teacher_sem=args.w_teacher_sem if use_teacher else 0.0,
+            use_teacher_surprisal_weight=use_teacher,
+        )
+        model = BytePatchTrueNCM(cfg).to(device)
+
     tot_p, trn_p = _count_params(model)
     mf_b, mf_4b = _measure_mflops_per_byte(model, device, cfg.n_loops, seq_bytes=args.seq_bytes)
     print(
-        f"[BYTE-PATCH TRUE-NCM] run={args.run_tag} | params={tot_p / 1e6:.2f}M (train={trn_p / 1e6:.2f}M) | "
+        f"[BYTE-PATCH TRUE-NCM] run={args.run_tag} | dataset={args.dataset} | "
+        f"params={tot_p / 1e6:.2f}M (train={trn_p / 1e6:.2f}M) | "
+        f"d_local={cfg.d_local}(r={cfg.d_ring_local}) d_model={cfg.d_model}(r={cfg.d_ring_main}) d_ff={cfg.d_ff} | "
         f"R={cfg.n_loops} | stride={cfg.fixed_stride or 'dynamic'} | true_ncm={cfg.use_true_ncm} | "
-        f"teacher={'ON' if use_teacher else 'OFF'} | fwd_MFLOPs/B={mf_b} ({mf_4b} MFLOPs/4B-tok-eq)"
+        f"teacher={'ON' if use_teacher else 'OFF'} | fwd_MFLOPs/B={mf_b} ({mf_4b} MFLOPs/4B-tok-eq)",
+        flush=True,
     )
 
-    pools = discover_domain_pools(DEFAULT_DOMAIN_REPOS)
-    eval_raw = build_eval_batches(
-        pools, tokenizer, seq_len=args.seq_len, eval_tokens_per_domain=args.eval_tokens_per_domain, cache_dir=args.cache_dir
-    )
-    # Pre-align eval batches once (0ms eval CPU overhead!)
-    aligned_eval = {
-        dom: aligner.align_batch(mat[:, :-1], total_bytes=args.seq_bytes + 1)
-        for dom, (mat, _bpt) in eval_raw.items()
-    }
+    tiny_eval: dict[str, dict[str, np.ndarray]] | None = None
+    if is_tiny:
+        aligned_eval = build_tinystories_eval_bytes(seq_bytes=args.seq_bytes, cache_dir=args.cache_dir)
+        tiny_loader: StreamingTinyStoriesByteLoader | None = StreamingTinyStoriesByteLoader(
+            seq_bytes=args.seq_bytes, batch_size=args.batch_size, seed=args.seed, cache_dir=args.cache_dir
+        )
+        hf_loader: StreamingHFMixLoader | None = None
+    else:
+        assert tokenizer is not None and aligner is not None
+        pools = discover_domain_pools(DEFAULT_DOMAIN_REPOS)
+        eval_raw = build_eval_batches(
+            pools, tokenizer, seq_len=args.seq_len, eval_tokens_per_domain=args.eval_tokens_per_domain, cache_dir=args.cache_dir
+        )
+        aligned_eval = {
+            dom: aligner.align_batch(mat[:, :-1], total_bytes=args.seq_bytes + 1)
+            for dom, (mat, _bpt) in eval_raw.items()
+        }
+        if args.eval_tinystories:
+            tiny_eval = build_tinystories_eval_bytes(seq_bytes=args.seq_bytes, cache_dir=args.cache_dir)
+        hf_loader = StreamingHFMixLoader(
+            pools, tokenizer, seq_len=args.seq_len, batch_size=args.batch_size, seed=args.seed, tok_threads=12, cache_dir=args.cache_dir
+        )
+        tiny_loader = None
 
-    loader = StreamingHFMixLoader(
-        pools, tokenizer, seq_len=args.seq_len, batch_size=args.batch_size, seed=args.seed, tok_threads=12, cache_dir=args.cache_dir
-    )
     opt = _build_adamw([model], lr=args.lr, weight_decay=args.weight_decay, device=device)
 
     bytes_per_step = args.batch_size * args.grad_accum * args.seq_bytes
@@ -352,12 +556,19 @@ def main() -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     print(
         f"[BYTE-PATCH TRUE-NCM] target_bytes={args.target_bytes:,} | steps={total_steps} | "
-        f"bytes/step={bytes_per_step:,} | seq_bytes={args.seq_bytes} | out={run_dir}"
+        f"bytes/step={bytes_per_step:,} | seq_bytes={args.seq_bytes} | out={run_dir}",
+        flush=True,
     )
 
     t0 = time.perf_counter()
     bytes_seen = 0
     history: list[dict[str, Any]] = []
+
+    if args.eval_at_step0 or args.init_ckpt is not None:
+        ev0 = evaluate_byte_patch_domains(model, aligned_eval, device=device, n_loops=cfg.n_loops)
+        ts0 = evaluate_byte_patch_domains(model, tiny_eval, device=device, n_loops=cfg.n_loops)["mean"] if tiny_eval else None
+        print(f"  [EVAL step=0] R{cfg.n_loops}={ev0['mean']} | domains={ev0['domains']}" + (f" | tinystories={ts0}" if ts0 else ""), flush=True)
+        history.append({"step": 0, "bytes": 0, f"R{cfg.n_loops}": ev0, "tinystories": ts0})
 
     try:
         for step in range(1, total_steps + 1):
@@ -367,24 +578,31 @@ def main() -> None:
 
             bpb_acc, comp_acc, ncm_acc, ts_acc, tc_acc, bd_acc = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
             for _ in range(args.grad_accum):
-                bpe_x, _ = loader.next_batch(device)
-                al = aligner.align_batch(bpe_x, total_bytes=args.seq_bytes + 1)
-                raw_b = torch.from_numpy(al["byte_ids"]).to(device, non_blocking=True)
-                xb, yb = raw_b[:, :-1], raw_b[:, 1:]
-                st_gt = torch.from_numpy(al["is_tok_start"][:, :-1]).to(device, non_blocking=True)
-
-                th_b: torch.Tensor | None = None
-                sw_b: torch.Tensor | None = None
-                if teacher is not None:
-                    p_idx = torch.from_numpy(al["parent_tok_idx"][:, :-1]).to(device, non_blocking=True)
-                    t_len = torch.from_numpy(al["tok_byte_len"][:, :-1]).to(device, non_blocking=True)
-                    th_b, sw_b = teacher.extract_byte_supervision(bpe_x, p_idx, t_len)
+                if tiny_loader is not None:
+                    raw_b = tiny_loader.next_bytes(device)
+                    xb, yb = raw_b[:, :-1], raw_b[:, 1:]
+                    st_gt: torch.Tensor | None = None
+                    th_b: torch.Tensor | None = None
+                    sw_b: torch.Tensor | None = None
+                else:
+                    assert hf_loader is not None and aligner is not None
+                    bpe_x, _ = hf_loader.next_batch(device)
+                    al = aligner.align_batch(bpe_x, total_bytes=args.seq_bytes + 1)
+                    raw_b = torch.from_numpy(al["byte_ids"]).to(device, non_blocking=True)
+                    xb, yb = raw_b[:, :-1], raw_b[:, 1:]
+                    st_gt = torch.from_numpy(al["is_tok_start"][:, :-1]).to(device, non_blocking=True) if use_teacher else None
+                    th_b = None
+                    sw_b = None
+                    if teacher is not None:
+                        p_idx = torch.from_numpy(al["parent_tok_idx"][:, :-1]).to(device, non_blocking=True)
+                        t_len = torch.from_numpy(al["tok_byte_len"][:, :-1]).to(device, non_blocking=True)
+                        th_b, sw_b = teacher.extract_byte_supervision(bpe_x, p_idx, t_len)
 
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                     _, loss, st = model.forward_bytes(
                         xb,
                         y_bytes=yb,
-                        is_tok_start=st_gt if use_teacher else None,
+                        is_tok_start=st_gt,
                         teacher_h=th_b,
                         teacher_surprisal_w=sw_b,
                         n_loops=cfg.n_loops,
@@ -417,16 +635,34 @@ def main() -> None:
                 ev2 = evaluate_byte_patch_domains(model, aligned_eval, device=device, n_loops=2)
                 ev3 = evaluate_byte_patch_domains(model, aligned_eval, device=device, n_loops=cfg.n_loops)
                 ev4 = evaluate_byte_patch_domains(model, aligned_eval, device=device, n_loops=cfg.n_loops + 1)
+                ts_ev = (
+                    evaluate_byte_patch_domains(model, tiny_eval, device=device, n_loops=cfg.n_loops)["mean"]
+                    if tiny_eval is not None
+                    else None
+                )
                 print(
-                    f"  [EVAL step={step}] R2={ev2['mean']} | R{cfg.n_loops}={ev3['mean']} | R{cfg.n_loops + 1}={ev4['mean']}",
+                    f"  [EVAL step={step}] R2={ev2['mean']} | R{cfg.n_loops}={ev3['mean']} | R{cfg.n_loops + 1}={ev4['mean']}"
+                    + (f" | tinystories={ts_ev}" if ts_ev else ""),
                     flush=True,
                 )
                 for dn, dv in ev3["domains"].items():
-                    print(f"    {dn:8s}: {dv}", flush=True)
-                history.append({"step": step, "bytes": bytes_seen, "R2": ev2, f"R{cfg.n_loops}": ev3, f"R{cfg.n_loops + 1}": ev4})
+                    print(f"    {dn:12s}: {dv}", flush=True)
+                history.append(
+                    {
+                        "step": step,
+                        "bytes": bytes_seen,
+                        "R2": ev2,
+                        f"R{cfg.n_loops}": ev3,
+                        f"R{cfg.n_loops + 1}": ev4,
+                        "tinystories": ts_ev,
+                    }
+                )
                 model.save_safetensors_dir(run_dir / "ckpt_latest", extra={"step": step, "bytes": bytes_seen})
     finally:
-        loader.close()
+        if tiny_loader is not None:
+            tiny_loader.close()
+        if hf_loader is not None:
+            hf_loader.close()
 
     ood2 = evaluate_byte_patch_ood_reasoning(model, device=device, n_loops=2)
     ood3 = evaluate_byte_patch_ood_reasoning(model, device=device, n_loops=cfg.n_loops)
@@ -446,6 +682,12 @@ def main() -> None:
 
     summary = {
         "run_tag": args.run_tag,
+        "dataset": args.dataset,
+        "init_ckpt": str(args.init_ckpt) if args.init_ckpt else None,
+        "grow_2x": bool(args.grow_2x),
+        "d_local": cfg.d_local,
+        "d_model": cfg.d_model,
+        "d_ff": cfg.d_ff,
         "params_M": round(tot_p / 1e6, 2),
         "n_loops": cfg.n_loops,
         "fixed_stride": cfg.fixed_stride,
