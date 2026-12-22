@@ -13,4 +13,4 @@ Use RFCs for decisions that affect multiple teams or **Layer 0–2 contracts**:
 3. Once accepted, update the status header and link the implementing PRs.
 
 ## Index
-- *(Add accepted and active RFCs here as they are created.)*
+- [`RFC 0001`](0001-developmental-stem-english-rung-curriculum.md) — **Developmental STEM-in-Plain-English Synthetic Corpora & Zero-Shock Rung-Ladder Curriculum** *(Draft — Proof-of-Concept validated on Blackwell)*
