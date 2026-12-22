@@ -204,52 +204,52 @@ def _build_omni_optimizer(
     lr_omni: float,
     weight_decay: float,
 ) -> BatchedMuonAdamW:
-    """Separate gentle LR on pretrained shared trunk vs higher LR on fresh Retina + JEPA predictors."""
-    muon_trunk: list[nn.Parameter] = []
-    adam_trunk: list[nn.Parameter] = []
-    nodecay_trunk: list[nn.Parameter] = []
-    table_trunk: list[nn.Parameter] = []
-    seen: set[int] = set()
-
-    for name, p in model.named_parameters():
-        if not p.requires_grad or id(p) in seen:
-            continue
-        seen.add(id(p))
-        if "engram_banks" in name or "ple_bank.table" in name:
-            table_trunk.append(p)
-        elif p.ndim >= 2 and "tok_emb" not in name and "lm_head" not in name and p.shape[0] >= 16 and p.shape[1] >= 16:
-            muon_trunk.append(p)
-        elif p.ndim == 1 or "alpha" in name or "norm" in name or "bias" in name:
-            nodecay_trunk.append(p)
-        else:
-            adam_trunk.append(p)
-
+    """PolarExpress NorMuon on pretrained shared trunk + AdamW on fresh Retina & JEPA predictors."""
+    opt = BatchedMuonAdamW(
+        model,
+        lr_muon=lr_trunk,
+        lr_adamw=lr_trunk * 0.6,
+        weight_decay=weight_decay,
+        ortho_mode="polar_express",
+        cautious_wd=True,
+        use_normuon=True,
+    )
     omni_decay: list[nn.Parameter] = []
     omni_nodecay: list[nn.Parameter] = []
     for name, p in omni.named_parameters():
-        if not p.requires_grad or id(p) in seen:
+        if not p.requires_grad:
             continue
-        seen.add(id(p))
         if p.ndim >= 2 and "norm" not in name:
             omni_decay.append(p)
         else:
             omni_nodecay.append(p)
-
-    groups: list[dict[str, Any]] = []
-    if muon_trunk:
-        groups.append({"params": muon_trunk, "lr": lr_trunk, "weight_decay": weight_decay, "kind": "muon_2d", "tag": "muon"})
-    if adam_trunk:
-        groups.append({"params": adam_trunk, "lr": lr_trunk * 1.5, "weight_decay": weight_decay, "kind": "adamw", "tag": "adamw"})
-    if nodecay_trunk:
-        groups.append({"params": nodecay_trunk, "lr": lr_trunk * 2.0, "weight_decay": 0.0, "kind": "adamw", "tag": "nodecay"})
-    if table_trunk:
-        groups.append({"params": table_trunk, "lr": lr_trunk * 3.0, "weight_decay": 0.0, "kind": "adamw", "tag": "table"})
     if omni_decay:
-        groups.append({"params": omni_decay, "lr": lr_omni, "weight_decay": weight_decay, "kind": "adamw", "tag": "omni"})
+        opt.add_param_group(
+            {
+                "params": omni_decay,
+                "kind": "adamw",
+                "tag": "omni",
+                "lr": lr_omni,
+                "base_lr": lr_omni,
+                "betas": (0.9, 0.95),
+                "eps": 1e-8,
+                "weight_decay": weight_decay,
+            }
+        )
     if omni_nodecay:
-        groups.append({"params": omni_nodecay, "lr": lr_omni, "weight_decay": 0.0, "kind": "adamw", "tag": "omni_nd"})
-
-    return BatchedMuonAdamW(groups, ortho_mode="polar_express", cautious_wd=True)
+        opt.add_param_group(
+            {
+                "params": omni_nodecay,
+                "kind": "adamw",
+                "tag": "omni_nd",
+                "lr": lr_omni,
+                "base_lr": lr_omni,
+                "betas": (0.9, 0.95),
+                "eps": 1e-8,
+                "weight_decay": 0.0,
+            }
+        )
+    return opt
 
 
 @torch.no_grad()
