@@ -282,11 +282,11 @@ def evaluate_omni_multimodal(
 
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
             hv_r, _ = omni.forward_vlm_prefix_lm(model, imgs, mm_ids, n_loops=n_loops)
-            ce_r = chunked_linear_ce(hv_r, model.lm_head.weight, mm_tgt, ignore_index=-100)
+            ce_r = chunked_linear_ce(hv_r, model._lm_head_weight(), mm_tgt, ignore_index=-100)
 
             imgs_shuf = torch.roll(imgs, shifts=1, dims=0)
             hv_s, _ = omni.forward_vlm_prefix_lm(model, imgs_shuf, mm_ids, n_loops=n_loops)
-            ce_s = chunked_linear_ce(hv_s, model.lm_head.weight, mm_tgt, ignore_index=-100)
+            ce_s = chunked_linear_ce(hv_s, model._lm_head_weight(), mm_tgt, ignore_index=-100)
 
             _, z_vis_e, _, _, _, _ = omni.encode_image_shared(ema_model, imgs, n_loops=n_loops, use_target_proj=True)
             _, st_ij = omni.compute_multiblock_ijepa_loss(
@@ -428,7 +428,7 @@ def evaluate_text_ood_160(
             amask[i, max(0, a0 - 1) : L] = True
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
             hv, _ = model.run_trunk(inp, n_loops=n_loops)
-            lg = F.linear(hv[amask], model.lm_head.weight.to(hv.dtype)).float()
+            lg = F.linear(hv[amask], model._lm_head_weight().to(hv.dtype)).float()
             y_act = tgt[amask]
             nll = float(F.cross_entropy(lg, y_act).item())
             ok = torch.ones_like(amask, dtype=torch.bool)
@@ -493,7 +493,7 @@ def sample_omni_captions(
                     is_causal=True,
                     attn_mask=p_mask,
                 )
-                lg = F.linear(hv[:, -1:, :], model.lm_head.weight.to(hv.dtype)).float()
+                lg = F.linear(hv[:, -1:, :], model._lm_head_weight().to(hv.dtype)).float()
             nxt = int(lg.argmax(dim=-1).item())
             if nxt == tokenizer.eod_id:
                 break
@@ -758,7 +758,7 @@ def main() -> None:
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                 # 1. Grounded Prefix-LM VLM CE (100% shared trunk!)
                 hv_mm, _ = omni.forward_vlm_prefix_lm(model, imgs, mm_ids, n_loops=args.n_loops)
-                loss_vlm = chunked_linear_ce(hv_mm, model.lm_head.weight, mm_tgt, ignore_index=-100)
+                loss_vlm = chunked_linear_ce(hv_mm, model._lm_head_weight(), mm_tgt, ignore_index=-100)
 
                 # 2. Single EMA target image encoding reused by Multi-Block I-JEPA + Cross-Modal JEPA!
                 with torch.no_grad():
@@ -805,7 +805,7 @@ def main() -> None:
                 tx, ty = txt_loader.next_batch(device)
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                     hv_t, _ = model.run_trunk(tx, n_loops=args.n_loops)
-                    loss_t = chunked_linear_ce(hv_t, model.lm_head.weight, ty)
+                    loss_t = chunked_linear_ce(hv_t, model._lm_head_weight(), ty)
                 loss_t.backward()
                 txt_ce_val = float(loss_t.detach().item())
 
