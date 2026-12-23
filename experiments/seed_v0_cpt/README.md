@@ -82,6 +82,26 @@ Taking **Arm A2 (`OSAI-Softmax + Gaussian-Lens`)** through the front-loaded deve
 - **Stacking Compute Multipliers:** `OSAI-Softmax + Gaussian-Lens` (`-61.6 mnat`) and the front-loaded developmental rung ladder (`-102.9 mnat`) stack cleanly for **`-164.5 mnat` (`-77.9 mBPB`)**, **`2.8×` higher zero-shot OOD reasoning accuracy (`3.12% → 8.75%`)**, **`-286 mnat` lower OOD NLL (`S1t`)**, and `3×–5×` tighter `R3→R4` loop stability.
 - **Private Backup:** All 5 milestone checkpoints (`seedv0-a2-gaussian-lens`, `seedv0-a2-rung0-ts`, `seedv0-a2-rung0-ts2-pm4ep`, `seedv0-a2-rung1-s1-raw`, `seedv0-a2-rung1-s1t-taper`) archived privately under `OSAILABS/model1-seed-ckpt/checkpoints/seedv0_non_ncm_primer/`.
 
+### 5. 100% Shared-Trunk Omni-JEPA & Vision-World Primer A/B (`SeedV0Model` Arm A2, Zero Separate ViT)
+
+Eliminating the `30.6M`-param separate ViT entirely (`omni_jepa.py`, `vision_world_primer.py`, `train_omni_jepa.py`): a **`0.34M` ring-isolated `RingPatchRetina`** (`256×256 → 8×8 = 64` patches, exact FP32 zero-shock `grow_rings_()`) feeds straight into the **exact same `83.19M` `Preamble → Core(4) × R → Coda` text weights** (`99.6%` shared inference params, 2D axial RoPE + bidirectional within-image Prefix-LM attention, 4-block contiguous spatial I-JEPA, `(img_before, action) → z(img_after)` World-Model Transition JEPA, `V ↔ T` JEPA, and `1:3` `OSAILABS` text CPT).
+
+Starting from `seedv0-a2-rung0-ts2-pm4ep` (`d=256`, `R=3`, Step-0 baseline `text_ood = 8.12%`, `text_loss = 7.145`, `real R@1/R@5 = 1.56%/7.03%`, `trans R@1 = 1.56%`):
+
+| Arm (`800` steps @ `bs=64` = `51.2K` imgs) | Real Imgs | Real `VLM CE` / `gap` | Real `R@1 / R@5` | `vis_off_cos` | Vision-STEM Primer `CE / gap / R@1` | **World Trans `R@1 / SL1`** | **Pure-Text OOD-160 (`R3`)** | Text Loss (`BPB`) |
+| :--- | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Step-0 Baseline** *(Text-only A2 R0)* | `0` | `6.812 / -0.013` | `1.56% / 7.03%` | `0.6230` | — | `1.56% / 0.679` | `8.12%` (`nll 3.103`) | `7.145` (`3.059`) |
+| **Arm V0 @ 400** *(Real only, mid)* | `25,600` | `3.702 / +0.021` | `6.25% / 30.47%` | `0.0235` | `3.518 / +0.014 / 6.3%` | `1.56% / 0.680` | — | `4.638` (`2.012`) |
+| **Arm V0 @ 800** *(Cold Real only)* | `51,200` | **`3.571 / +0.021`** | **`10.94% / 39.84%`** | **`0.0042`** | `3.441 / +0.042 / 6.3%` | `1.56% / 0.686` | **`13.75%`** (`logic 34.4%`, `nll 2.455`) | **`4.480`** (`1.945`) |
+| **Arm V1 @ 400** *(Vision Primer only)* | `0` | `5.847 / -0.010` | `0.78% / 9.38%` | `0.1165` | **`0.304 / +0.089 / 32.8%`** | **`76.56% / 0.094`** | — | `4.688` (`2.034`) |
+| **Arm V1 @ 800** *(Primer → Tapered Real)* | `~22,000` | `4.276 / +0.016` | **`7.03% / 31.25%`** *(beats V0 @ 25.6K!)* | **`0.0028`** | **`0.370 / +0.093 / 28.1%`** | **`68.75% / 0.164`** | `12.50%` (`arith_s1 18.8%, s2 9.4%`) | `4.530` (`1.967`) |
+
+- **Key Findings:**
+  1. **Zero-Collapse 100% Shared Cortex + Positive Text OOD Transfer:** With only `0.34M` Retina params (`97×` smaller than `NativePatchViT`), both arms achieved orthogonal visual geometry (`vis_off_cos = 0.003–0.004`) and **lifted pure-text OOD-160 reasoning from `8.12% → 13.75%` (`V0`) / `12.50%` (`V1`, `3×` higher `arith_s2`)** while slashing `OSAILABS` text loss `-2.66 nats`.
+  2. **Latent World-Model Mastery & Iso-Real-Image JEPA Win:** Arm V1 achieved **`76.6%` (`68.8%` post-taper) unseen 64-way World-Model State-Transition `R@1`** (`44×` Arm V0), **`+0.093` Vision-STEM grounding gap**, and **beat Arm V0 on Real-Image JEPA Retrieval at iso-real-images** (`R@1 = 7.03%` vs `6.25%`, `R@5 = 31.25%` vs `30.47%` with `14%` fewer real images and lower LR).
+  3. **Next Step (True Rung-0 → Zero-Shock Grow `d=256→512` → Fresh-LR Real Taper):** Keeping `d=256` fixed with a single decayed LR caused Stage-2 real caption CE (`4.276`) to lag due to decayed LR + `coco_colors`/`Label:` phrasing bias; promoting Arm V1 via exact zero-shock `grow_width_(1)` + `omni.grow_rings_(1)` with a fresh LR into Rung-1 (`d=512`) unlocks the full developmental ladder.
+- **Private Backup:** `OSAILABS/model1-seed-ckpt/checkpoints/omni_jepa/{omni-a2-r0-v0-real-only, omni-a2-r0-v1-primer-taper}` (`private=True`).
+
 ## Future Research Specs
 - [`COMPUTE_MULTIPLIERS_ANALYSIS.md`](COMPUTE_MULTIPLIERS_ANALYSIS.md) — Live component FLOP/wall-clock/ΔCE attribution and micro-FLOP/attention compute-multiplier roadmap.
 - [`ORBITAL_COVALENT_ATTENTION.md`](ORBITAL_COVALENT_ATTENTION.md) — $\mathrm{Cl}_{4,0}$-native Hamiltonian energy-resonance + $O(T)$ distributive geometric-product covalent bond attention spec (`OCA-v1 → v3`).
