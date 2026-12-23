@@ -147,6 +147,7 @@ Controlled iso-token (`50.0M` BPE tok, `763` steps @ `B=128, T=512`, `lr_muon=3e
 ## Future Research Specs
 - [`COMPUTE_MULTIPLIERS_ANALYSIS.md`](COMPUTE_MULTIPLIERS_ANALYSIS.md) — Live component FLOP/wall-clock/ΔCE attribution and micro-FLOP/attention compute-multiplier roadmap.
 - [`ORBITAL_COVALENT_ATTENTION.md`](ORBITAL_COVALENT_ATTENTION.md) — $\mathrm{Cl}_{4,0}$-native Hamiltonian energy-resonance + $O(T)$ distributive geometric-product covalent bond attention spec (`OCA-v1 → v3`).
+- [`LOOPED_CONVNEXT_OCA_SPEC.md`](LOOPED_CONVNEXT_OCA_SPEC.md) — `EXP-0013` Looped 3:1 Multi-Scale Causal ConvNeXt-1D + OCA-v1 Hybrid (`arXiv:2612.37755` + two-tier Fuzzy-Skim / Sharp-Click long-context recall spec).
 - [`GROKKING_RADAR_SPEC.md`](GROKKING_RADAR_SPEC.md) — Width- and symmetry-invariant analytical phase-transition radar + surgical CPT steering spec.
 
 ## Quickstart (Blackwell GPU)
