@@ -249,6 +249,9 @@ def main() -> int:
 
     # 2. Run identical Rung-0 Primer -> Zero-Shock Grow -> Rung-1 STEM + Evals per arm
     for arm in args.arms:
+        if arm in scoreboard and (evals_root / f"grok_v2_{arm}_r1.json").exists():
+            print(f"\n=== SKIPPING ALREADY-COMPLETED ARM: {arm} ===", flush=True)
+            continue
         t_arm = time.perf_counter()
         print(f"\n{'='*72}\n=== RUNNING CONTROLLED ARM: {arm} ===\n{'='*72}", flush=True)
         mix_dir = mixes_root / arm

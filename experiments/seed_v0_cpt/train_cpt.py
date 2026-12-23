@@ -265,6 +265,8 @@ class StreamingHFMixLoader:
         self._queue: queue.Queue[tuple[np.ndarray, np.ndarray]] = queue.Queue(
             maxsize=max(2, int(prefetch_batches))
         )
+        self._pin_ring: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+        self._pin_idx = 0
         self._stop = threading.Event()
         self._err: BaseException | None = None
         self._domain_tokens: dict[str, int] = {p.name: 0 for p in pools}
@@ -464,15 +466,21 @@ class StreamingHFMixLoader:
                 raise RuntimeError("StreamingHFMixLoader worker failed") from self._err
             try:
                 xb, yb = self._queue.get(timeout=0.5)
-                tx = torch.from_numpy(xb)
-                ty = torch.from_numpy(yb)
                 if device.type == "cuda":
-                    tx = tx.pin_memory().to(device, non_blocking=True)
-                    ty = ty.pin_memory().to(device, non_blocking=True)
-                else:
-                    tx = tx.to(device)
-                    ty = ty.to(device)
-                return tx, ty
+                    if self._pin_ring is None or self._pin_ring[0][0].shape != xb.shape:
+                        self._pin_ring = [
+                            (
+                                torch.empty(xb.shape, dtype=torch.int64, pin_memory=True),
+                                torch.empty(yb.shape, dtype=torch.int64, pin_memory=True),
+                            )
+                            for _ in range(2)
+                        ]
+                    px, py = self._pin_ring[self._pin_idx & 1]
+                    self._pin_idx += 1
+                    px.copy_(torch.from_numpy(xb))
+                    py.copy_(torch.from_numpy(yb))
+                    return px.to(device, non_blocking=True), py.to(device, non_blocking=True)
+                return torch.from_numpy(xb).to(device), torch.from_numpy(yb).to(device)
             except queue.Empty:
                 continue
 
@@ -612,7 +620,9 @@ class StreamingParquetTokenLoader:
         self.train_shards, self.val_shards, self.is_local, self.repo_id = _discover_dev_shards(
             dataset=dataset, primer_dir=primer_dir, primer_repo=primer_repo
         )
-        self._queue: queue.Queue[tuple[np.ndarray, np.ndarray]] = queue.Queue(maxsize=16)
+        self._queue: queue.Queue[tuple[np.ndarray, np.ndarray]] = queue.Queue(maxsize=32)
+        self._pin_ring: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+        self._pin_idx = 0
         self._stop = threading.Event()
         self._err: BaseException | None = None
         self._thread = threading.Thread(target=self._worker, daemon=True)
@@ -626,8 +636,111 @@ class StreamingParquetTokenLoader:
             return {"T0": 0.70, "T1": 1.0, "T2": 0.50}.get(tier, 1.0)
         return {"T0": 0.50, "T1": 0.85, "T2": 1.0}.get(tier, 1.0)
 
+    def _serve_local_in_memory(self) -> bool:
+        """Pre-tokenize small local primer shards (<=256 MB) ONCE into RAM for zero-GIL epochs."""
+        if not self.is_local:
+            return False
+        total_disk = sum(Path(sh).stat().st_size for sh in self.train_shards if Path(sh).exists())
+        if total_disk > 256 * 1024 * 1024:
+            return False
+
+        import pyarrow.parquet as pq  # type: ignore[import-not-found]
+
+        rng = random.Random(self.seed)
+        eod = self.tokenizer.eod_id
+        chunk_len = self.seq_len + 1
+        # Tokenize every document ONCE across all local shards, grouped by difficulty tier
+        docs_by_tier: dict[str, list[list[int]]] = {}
+        for sh in self.train_shards:
+            pf = pq.ParquetFile(sh)
+            cols = pf.schema_arrow.names
+            text_col = "text" if "text" in cols else cols[0]
+            has_tier = self.curriculum_tiers and ("difficulty_tier" in cols)
+            read_cols = [text_col, "difficulty_tier"] if has_tier else [text_col]
+            tbl = pf.read(columns=read_cols)
+            texts = tbl.column(0).to_pylist()
+            tiers = tbl.column(1).to_pylist() if has_tier else None
+            valid_texts: list[str] = []
+            valid_tiers: list[str] = []
+            for idx_r, txt in enumerate(texts):
+                if isinstance(txt, str) and txt:
+                    valid_texts.append(txt)
+                    valid_tiers.append(str(tiers[idx_r]) if tiers is not None else "ALL")
+            if not valid_texts:
+                continue
+            encoded = self.tokenizer.encode_ordinary_batch(valid_texts, num_threads=self.tok_threads)
+            for ids, tr_lbl in zip(encoded, valid_tiers, strict=True):
+                if ids:
+                    docs_by_tier.setdefault(tr_lbl, []).append(ids)
+
+        # Pack each tier pool ONCE into contiguous int32 sequences -> near-zero RAM & <0.1ms/batch!
+        packed_by_tier: dict[str, np.ndarray] = {}
+        for tr_lbl, id_lists in docs_by_tier.items():
+            rng.shuffle(id_lists)
+            if self.pack_docs:
+                seqs, leftovers = build_best_fit_packed_sequences(id_lists, seq_len=self.seq_len, eod_id=eod)
+                if leftovers:
+                    flat: list[int] = []
+                    for it in leftovers:
+                        flat.extend(it)
+                        flat.append(eod)
+                    for k in range(len(flat) // chunk_len):
+                        seqs.append(flat[k * chunk_len : (k + 1) * chunk_len])
+            else:
+                flat = []
+                for it in id_lists:
+                    flat.extend(it)
+                    flat.append(eod)
+                seqs = [flat[k * chunk_len : (k + 1) * chunk_len] for k in range(len(flat) // chunk_len)]
+            if seqs:
+                packed_by_tier[tr_lbl] = np.asarray(seqs, dtype=np.int32)
+
+        if not packed_by_tier:
+            return False
+
+        tier_names = sorted(packed_by_tier.keys())
+        np_rng = np.random.default_rng(self.seed)
+        emitted = 0
+        while not self._stop.is_set():
+            prog = min(1.0, float(emitted) / float(self.total_batches_hint))
+            weights = np.array(
+                [
+                    packed_by_tier[tn].shape[0]
+                    * (self._tier_keep_prob(tn, prog) if self.curriculum_tiers else 1.0)
+                    for tn in tier_names
+                ],
+                dtype=np.float64,
+            )
+            w_sum = float(weights.sum())
+            probs = (weights / w_sum) if w_sum > 0 else np.full(len(tier_names), 1.0 / len(tier_names))
+            counts = np_rng.multinomial(self.batch_size, probs)
+            parts: list[np.ndarray] = []
+            for tn, cnt in zip(tier_names, counts, strict=True):
+                if cnt <= 0:
+                    continue
+                mat = packed_by_tier[tn]
+                sel = np_rng.integers(0, mat.shape[0], size=int(cnt))
+                parts.append(mat[sel])
+            arr = np.concatenate(parts, axis=0)
+            np_rng.shuffle(arr, axis=0)
+            arr64 = arr.astype(np.int64, copy=False)
+            xb = arr64[:, :-1].copy()
+            yb = arr64[:, 1:].copy()
+            if self.mask_eod_cross_doc:
+                yb[xb == eod] = -100
+            emitted += 1
+            while not self._stop.is_set():
+                try:
+                    self._queue.put((xb, yb), timeout=0.5)
+                    break
+                except queue.Full:
+                    continue
+        return True
+
     def _worker(self) -> None:
         try:
+            if self._serve_local_in_memory():
+                return
             import pyarrow.parquet as pq  # type: ignore[import-not-found]
             from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
 
@@ -728,15 +841,21 @@ class StreamingParquetTokenLoader:
                 raise RuntimeError(f"StreamingParquetTokenLoader({self.dataset}) failed") from self._err
             try:
                 xb, yb = self._queue.get(timeout=0.5)
-                tx = torch.from_numpy(xb)
-                ty = torch.from_numpy(yb)
                 if device.type == "cuda":
-                    tx = tx.pin_memory().to(device, non_blocking=True)
-                    ty = ty.pin_memory().to(device, non_blocking=True)
-                else:
-                    tx = tx.to(device)
-                    ty = ty.to(device)
-                return tx, ty
+                    if self._pin_ring is None or self._pin_ring[0][0].shape != xb.shape:
+                        self._pin_ring = [
+                            (
+                                torch.empty(xb.shape, dtype=torch.int64, pin_memory=True),
+                                torch.empty(yb.shape, dtype=torch.int64, pin_memory=True),
+                            )
+                            for _ in range(2)
+                        ]
+                    px, py = self._pin_ring[self._pin_idx & 1]
+                    self._pin_idx += 1
+                    px.copy_(torch.from_numpy(xb))
+                    py.copy_(torch.from_numpy(yb))
+                    return px.to(device, non_blocking=True), py.to(device, non_blocking=True)
+                return torch.from_numpy(xb).to(device), torch.from_numpy(yb).to(device)
             except queue.Empty:
                 continue
 
@@ -1159,6 +1278,12 @@ def parse_args() -> argparse.Namespace:
         help="Minimum LR ratio at end of schedule (<0 uses 0.1 for cosine, 0.02 for wsd)",
     )
     p.add_argument("--grad-clip", type=float, default=1.0)
+    p.add_argument(
+        "--finite-check-every",
+        type=int,
+        default=10,
+        help="Check loss/grad finiteness every N steps (avoids per-step CUDA stream sync stalls; 1=every step)",
+    )
     p.add_argument("--moe-lb-gamma", type=float, default=1e-2)
     p.add_argument("--use-jepa", action="store_true", help="Enable joint Multi-Span EMA-JEPA loss")
     p.add_argument(
@@ -2440,6 +2565,8 @@ def main() -> int:
         torch.cuda.reset_peak_memory_stats(device)
 
     primer_credit = 0.0
+    t_win = time.perf_counter()
+    tok_win = 0
     try:
         for step_i in range(1, total_steps + 1):
             if args.lr_schedule == "wsd":
@@ -2526,40 +2653,47 @@ def main() -> int:
                 else None
             )
 
-            step_finite = torch.isfinite(step_ce_t) & torch.isfinite(step_jepa_t) & torch.isfinite(gn_model)
-            if gn_jepa is not None:
-                step_finite = step_finite & torch.isfinite(gn_jepa)
-            if gn_plan is not None:
-                step_finite = step_finite & torch.isfinite(gn_plan)
-            if gn_mtp is not None:
-                step_finite = step_finite & torch.isfinite(gn_mtp)
+            do_finite_check = (
+                args.finite_check_every <= 1
+                or step_i <= 5
+                or need_log
+                or (step_i % int(args.finite_check_every) == 0)
+            )
+            if do_finite_check:
+                step_finite = torch.isfinite(step_ce_t) & torch.isfinite(step_jepa_t) & torch.isfinite(gn_model)
+                if gn_jepa is not None:
+                    step_finite = step_finite & torch.isfinite(gn_jepa)
+                if gn_plan is not None:
+                    step_finite = step_finite & torch.isfinite(gn_plan)
+                if gn_mtp is not None:
+                    step_finite = step_finite & torch.isfinite(gn_mtp)
 
-            if not bool(step_finite.item()):
-                nonfinite_streak += 1
-                total_nonfinite += 1
-                print(
-                    f"  [WARN non-finite step={step_i} R={cur_r} streak={nonfinite_streak}] "
-                    f"ce={float(step_ce_t.item())} jepa={float(step_jepa_t.item())} "
-                    f"gn_model={float(gn_model.item())} "
-                    f"gn_jepa={float(gn_jepa.item()) if gn_jepa is not None else 0.0} "
-                    f"gn_plan={float(gn_plan.item()) if gn_plan is not None else 0.0} "
-                    f"gn_mtp={float(gn_mtp.item()) if gn_mtp is not None else 0.0} -> skipping step",
-                    flush=True,
-                )
-                optimizer.zero_grad(set_to_none=True)
-                if jepa_opt is not None and run_jepa_step:
-                    jepa_opt.zero_grad(set_to_none=True)
-                if plan_opt is not None:
-                    plan_opt.zero_grad(set_to_none=True)
-                if mtp_opt is not None:
-                    mtp_opt.zero_grad(set_to_none=True)
-                if nonfinite_streak >= 3 or total_nonfinite >= 10:
-                    raise RuntimeError(
-                        f"Aborting CPT [{args.run_tag}] at step={step_i}: "
-                        f"nonfinite_streak={nonfinite_streak}, total_nonfinite={total_nonfinite}"
+                if not bool(step_finite.item()):
+                    nonfinite_streak += 1
+                    total_nonfinite += 1
+                    print(
+                        f"  [WARN non-finite step={step_i} R={cur_r} streak={nonfinite_streak}] "
+                        f"ce={float(step_ce_t.item())} jepa={float(step_jepa_t.item())} "
+                        f"gn_model={float(gn_model.item())} "
+                        f"gn_jepa={float(gn_jepa.item()) if gn_jepa is not None else 0.0} "
+                        f"gn_plan={float(gn_plan.item()) if gn_plan is not None else 0.0} "
+                        f"gn_mtp={float(gn_mtp.item()) if gn_mtp is not None else 0.0} -> skipping step",
+                        flush=True,
                     )
-                continue
-            nonfinite_streak = 0
+                    optimizer.zero_grad(set_to_none=True)
+                    if jepa_opt is not None and run_jepa_step:
+                        jepa_opt.zero_grad(set_to_none=True)
+                    if plan_opt is not None:
+                        plan_opt.zero_grad(set_to_none=True)
+                    if mtp_opt is not None:
+                        mtp_opt.zero_grad(set_to_none=True)
+                    if nonfinite_streak >= 3 or total_nonfinite >= 10:
+                        raise RuntimeError(
+                            f"Aborting CPT [{args.run_tag}] at step={step_i}: "
+                            f"nonfinite_streak={nonfinite_streak}, total_nonfinite={total_nonfinite}"
+                        )
+                    continue
+                nonfinite_streak = 0
 
             if eigen_swa is not None:
                 eigen_swa.update_grams(model, optimizer, step=step_i)
@@ -2598,8 +2732,13 @@ def main() -> int:
                 if run_jepa_step or mtp_head is not None or args.loop_supervise or use_ouro_train:
                     step_jepa = float(step_jepa_t.item())
                     jepa_ema = step_jepa if (step_i == 1 or jepa_ema == 0.0) else (0.95 * jepa_ema + 0.05 * step_jepa)
-                elapsed = max(1e-3, time.perf_counter() - t_start)
+                now_t = time.perf_counter()
+                elapsed = max(1e-3, now_t - t_start)
                 tps = new_tokens / elapsed
+                win_dt = max(1e-3, now_t - t_win)
+                win_tps = (new_tokens - tok_win) / win_dt
+                t_win = now_t
+                tok_win = new_tokens
                 moe_s = model.moe_balance_summary()
                 rec = {
                     "step": step_i,
@@ -2612,6 +2751,7 @@ def main() -> int:
                     "jepa_ema": round(jepa_ema, 4),
                     "lr_scale": round(lr_scale, 4),
                     "tok_per_s": round(tps, 1),
+                    "win_tok_per_s": round(win_tps, 1),
                     "moe": moe_s,
                 }
                 with log_path.open("a", encoding="utf-8") as lf:
@@ -2619,7 +2759,7 @@ def main() -> int:
                 print(
                     f"  step={step_i:6d}/{total_steps} | +{new_tokens/1e6:7.2f}M tok | "
                     f"R={cur_r} | ce={ce_ema:.4f} | aux={jepa_ema:.4f} | "
-                    f"{tps/1e3:6.1f}k tok/s | moe={moe_s} | {elapsed/60:.1f}m",
+                    f"step={win_tps/1e3:5.1f}k (avg={tps/1e3:5.1f}k) tok/s | moe={moe_s} | {elapsed/60:.1f}m",
                     flush=True,
                 )
 
