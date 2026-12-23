@@ -1856,9 +1856,15 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--dataset", type=str, default="osailabs", choices=["osailabs", "tinystories", "primer"])
     p.add_argument("--primer-dir", type=Path, default=None, help="Local RFC-0001 primer dir (data/train, data/val)")
     p.add_argument("--primer-repo", type=str, default="OSAILABS/model1-primer-v1")
+    p.add_argument(
+        "--replay-primer-repo",
+        type=str,
+        default=None,
+        help="Optional secondary HF primer repo to interleave via --primer-ratio-start/--primer-ratio-end (e.g. primer-v1 replay during Stage-2b openai-math-primer CPT)",
+    )
     p.add_argument("--curriculum-tiers", action="store_true", help="Ramp primer T0 -> T1 -> T2 during Rung 0")
-    p.add_argument("--primer-ratio-start", type=float, default=0.0, help="Initial primer replay ratio during osailabs runs")
-    p.add_argument("--primer-ratio-end", type=float, default=0.0, help="Final primer replay ratio during osailabs runs")
+    p.add_argument("--primer-ratio-start", type=float, default=0.0, help="Initial primer replay ratio during osailabs or Stage-2b primer runs")
+    p.add_argument("--primer-ratio-end", type=float, default=0.0, help="Final primer replay ratio during osailabs or Stage-2b primer runs")
     p.add_argument("--eval-primer", action="store_true", help="Also evaluate held-out Primer retention BPB during STEM runs")
     p.add_argument("--sample-generations", action="store_true", help="Print Story/Math/Code/Science completions at end")
     p.add_argument(
@@ -2622,9 +2628,9 @@ def main() -> int:
         pools, tokenizer, seq_len=args.seq_len, cache_dir=args.work_dir / "hf_cache"
     )
     primer_eval_data: dict[str, tuple[np.ndarray, float]] | None = None
-    use_primer_taper = (args.dataset == "osailabs") and (
-        args.primer_ratio_start > 0.0 or args.primer_ratio_end > 0.0
-    )
+    use_primer_taper = (
+        args.dataset == "osailabs" or (args.dataset == "primer" and bool(args.replay_primer_repo))
+    ) and (args.primer_ratio_start > 0.0 or args.primer_ratio_end > 0.0)
     if args.dataset in ("tinystories", "primer") or args.eval_primer or use_primer_taper:
         dev_ds = "tinystories" if args.dataset == "tinystories" else "primer"
         primer_eval_data = build_dev_eval_batch(
@@ -2635,6 +2641,17 @@ def main() -> int:
             primer_repo=args.primer_repo,
             cache_dir=args.work_dir / "hf_cache",
         )
+        if args.replay_primer_repo and args.replay_primer_repo != args.primer_repo:
+            rep_ev = build_dev_eval_batch(
+                dataset="primer",
+                tokenizer=tokenizer,
+                seq_len=args.seq_len,
+                primer_dir=None,
+                primer_repo=args.replay_primer_repo,
+                cache_dir=args.work_dir / "hf_cache",
+            )
+            for rk, rv in rep_ev.items():
+                primer_eval_data[f"replay_{rk}"] = rv
     print("\n--- Baseline Held-Out Evaluation (R=2, R=3, R=4) ---")
     base_r2 = evaluate_domains(model, eval_data, device=device, n_loops=2, loop_plan_fn=loop_plan_fn)
     base_r3 = evaluate_domains(model, eval_data, device=device, n_loops=3, loop_plan_fn=loop_plan_fn)
@@ -2685,6 +2702,21 @@ def main() -> int:
             total_batches_hint=total_steps * args.grad_accum,
             cache_dir=args.work_dir / "hf_cache",
         )
+        if use_primer_taper and args.replay_primer_repo:
+            primer_loader = StreamingParquetTokenLoader(
+                dataset="primer",
+                tokenizer=tokenizer,
+                seq_len=args.seq_len,
+                batch_size=args.batch_size,
+                seed=args.seed + 1337,
+                tok_threads=args.tok_threads,
+                pack_docs=args.pack_docs,
+                mask_eod_cross_doc=args.mask_eod_cross_doc,
+                primer_dir=None,
+                primer_repo=args.replay_primer_repo,
+                curriculum_tiers=False,
+                cache_dir=args.work_dir / "hf_cache",
+            )
     else:
         loader = StreamingHFMixLoader(
             pools,
