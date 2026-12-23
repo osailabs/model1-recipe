@@ -883,15 +883,6 @@ def main() -> None:
     elapsed = time.perf_counter() - t0
     print(f"  [FINAL PURE-TEXT OOD 160-prompt] R{args.n_loops}={ood_final}", flush=True)
 
-    if args.hf_push_final:
-        sha = upload_checkpoint_tag(
-            args.hf_repo,
-            f"omni_jepa/{args.run_tag}",
-            run_dir / "ckpt_latest",
-            commit_message=f"Omni-JEPA shared-trunk {args.run_tag} ({imgs_seen:,} imgs)",
-        )
-        print(f"  >>> Pushed private HF {args.hf_repo}/checkpoints/omni_jepa/{args.run_tag} @ {sha}", flush=True)
-
     summary = {
         "run_tag": args.run_tag,
         "seed_subpath": args.seed_subpath,
@@ -908,6 +899,16 @@ def main() -> None:
         "history": history,
     }
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+    if args.hf_push_final:
+        sha = upload_checkpoint_tag(
+            run_dir / "ckpt_latest",
+            tag=f"omni_jepa/{args.run_tag}",
+            repo_id=args.hf_repo,
+            commit_message=f"Omni-JEPA shared-trunk {args.run_tag} ({imgs_seen:,} imgs)",
+        )
+        print(f"  >>> Pushed private HF {args.hf_repo}/checkpoints/omni_jepa/{args.run_tag} @ {sha}", flush=True)
+
     print(f"[OMNI-JEPA DONE] {args.run_tag} | {elapsed:.1f}s | saved={run_dir / 'ckpt_latest'}", flush=True)
 
 
