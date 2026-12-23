@@ -102,6 +102,17 @@ Starting from `seedv0-a2-rung0-ts2-pm4ep` (`d=256`, `R=3`, Step-0 baseline `text
   3. **Next Step (True Rung-0 → Zero-Shock Grow `d=256→512` → Fresh-LR Real Taper):** Keeping `d=256` fixed with a single decayed LR caused Stage-2 real caption CE (`4.276`) to lag due to decayed LR + `coco_colors`/`Label:` phrasing bias; promoting Arm V1 via exact zero-shock `grow_width_(1)` + `omni.grow_rings_(1)` with a fresh LR into Rung-1 (`d=512`) unlocks the full developmental ladder.
 - **Private Backup:** `OSAILABS/model1-seed-ckpt/checkpoints/omni_jepa/{omni-a2-r0-v0-real-only, omni-a2-r0-v1-primer-taper}` (`private=True`).
 
+### 6. Infinitely-Scalable Frontier Rung-0 FP8 Lineage (`frontier-a2-r0-fp8-*`)
+
+Starting from scratch on our smallest infinitely-scalable **Arm A2** rung (`SeedV0Budget.unlimited()`, `d_ring = 256, n_rings = 1`, `d_vocab = 128, n_vocab_rings = 1`, `4Q/2KV @ d_head = 64`, `Preamble(1) → Core(4) × R(2..4) → Coda(1)`, `OSAI-Softmax + Gaussian-Lens + Spin(4) + Pin(4) + Canon-A/C + X0 + Backout + mHC + SparseQuatMoE [8×256 top-1 + 128 Hub]`, `28.24M` backbone [`11.46M` trunk + `16.78M` rank-1 vocab/LM-head] + offloadable `21.32M` Engrams [`hot_bigram`, `gen_trigram`, `skip_bigram`] + `25.36M` PLE [`d_ple = 64`]). All 6+ zero-shock growth axes (`grow_width_`, `grow_vocab_rank_`, `grow_heads_`, `grow_hub_`, `add_experts_`, `graft_experts_`, `split_experts_`, `grow_depth_` + `ple.insert_layers_`, `grow_loop_adapters_`, `unroll_loops_`) are verified `< 1e-5` FP32 drift.
+
+- **Blackwell FP8 Precision Stack:** Rowwise dynamic FP8 E4M3 Linear (`fp8_linear_triton` with `use_fast_accum = False` FP32 backward accum) + in-register `1×64` blockwise FP8 E4M3 Grouped MoE GEMM (`grouped_gemm_triton(..., use_fp8=True)`), exact BF16 Cut-CE 64K LM head, FP32 master weights/norms/gates/routers/attention. Live 15-step compiled BF16-vs-FP8 parity diff on Blackwell: `0.0004` nats (`502.6k tok/s` at `R=2`).
+- **Step 1 (`frontier-a2-r0-fp8-ts200m`, `200.0M` TinyStories BPE tok, `3,052` steps @ `B=128, T=512`, `uint16` Best-Fit memmap cache):**
+  - **Throughput & Stability:** `401k–439k tok/s` steady-state across `R ∈ {2, 3, 4}` (`9.5m` post-compile, `28.63 GB` peak VRAM, **`0` non-finite steps**, `8.0/8.0` active MoE experts, `max_top1_pct = 13.7%–16.5%`).
+  - **Held-Out TinyStories (`dev_R3`):** `3.8994 → 0.7028 (@500) → 0.6155 (@1000) → 0.5793 (@1500) → 0.5623 (@2000) → 0.5478 (@2500) → 0.5204 (@3052, loss 1.4840, ppl 4.41)` — beating the `45.1M`-backbone BF16 Rung-0 run (`0.5286`) with `37%` fewer backbone params.
+  - **Post-Eigen-SWA (`459` weight snaps, `46` Kronecker Grams):** Zero-shot `OSAILABS` 4-domain STEM `R2/R3/R4` improved further to `9.3147 / 9.3277 / 9.3322` (`4.2434 / 4.2497 / 4.2518 BPB`).
+  - **Private Backup:** `OSAILABS/model1-seed-ckpt/checkpoints/frontier-a2-r0-fp8-ts200m` @ `7c3670f539` (`private=True`).
+
 ## Future Research Specs
 - [`COMPUTE_MULTIPLIERS_ANALYSIS.md`](COMPUTE_MULTIPLIERS_ANALYSIS.md) — Live component FLOP/wall-clock/ΔCE attribution and micro-FLOP/attention compute-multiplier roadmap.
 - [`ORBITAL_COVALENT_ATTENTION.md`](ORBITAL_COVALENT_ATTENTION.md) — $\mathrm{Cl}_{4,0}$-native Hamiltonian energy-resonance + $O(T)$ distributive geometric-product covalent bond attention spec (`OCA-v1 → v3`).
