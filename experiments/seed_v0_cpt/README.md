@@ -112,6 +112,15 @@ Starting from scratch on our smallest infinitely-scalable **Arm A2** rung (`Seed
   - **Held-Out TinyStories (`dev_R3`):** `3.8994 → 0.7028 (@500) → 0.6155 (@1000) → 0.5793 (@1500) → 0.5623 (@2000) → 0.5478 (@2500) → 0.5204 (@3052, loss 1.4840, ppl 4.41)` — beating the `45.1M`-backbone BF16 Rung-0 run (`0.5286`) with `37%` fewer backbone params.
   - **Post-Eigen-SWA (`459` weight snaps, `46` Kronecker Grams):** Zero-shot `OSAILABS` 4-domain STEM `R2/R3/R4` improved further to `9.3147 / 9.3277 / 9.3322` (`4.2434 / 4.2497 / 4.2518 BPB`).
   - **Private Backup:** `OSAILABS/model1-seed-ckpt/checkpoints/frontier-a2-r0-fp8-ts200m` @ `7c3670f539` (`private=True`).
+- **Step 2 (`frontier-a2-r0-fp8-pm5ep`, `435.0M` BPE tok = exact `5.0` epochs of `OSAILABS/model1-primer-v1` [`v1 + v1.1 + mod_arith`, `87.0M` tok/ep], `6,638` steps @ `B=128, T=512`, tier-stratified `uint16` memmap cache, `--curriculum-tiers`, `--fp8`):**
+  - **Throughput & Stability:** `410k–418k tok/s` steady-state across `R ∈ {2, 3, 4}` (`28.8m` total incl. memmap + compile + Eigen-SWA, `28.63 GB` peak VRAM, **`0` non-finite steps**, `8.0/8.0` active MoE experts, `max_top1_pct = 13.5%–16.0%`).
+  - **Dual Held-Out Primer (`dev_R3`):** Dropped `2.7012 → 0.6921 (@1100) → 0.6203 (@2200) → 0.5891 (@3300) → 0.5714 (@4400) → 0.5657 (@5500) → 0.5650 (@6638)`.
+  - **Post-Eigen-SWA (`1,329` weight snaps, `133` Kronecker Grams):**
+    - **Dual Primer `dev_R3_swa`:** **`0.5614 BPB`** (`loss 1.4964, ppl 4.47`, `-9.7 mnat` free SWA gain) — `primer (v1) = 0.5180 BPB (ppl 3.96)` | `primer_v1_1 = 0.6047 BPB (ppl 5.04)`.
+    - **Zero-Shot `OSAILABS` 4-Domain STEM (`R2/R3/R4`):** Dropped **`-84.4 mnat`** from Eigen-SWA to **`6.1608 / 6.1761 / 6.1820`** (**`2.7917 / 2.7992 / 2.8023 BPB`**; `math 2.512`, `code 2.616`, `web 3.492`, `science 2.577` — **`-821 mnat` better zero-shot transfer** than the `45.1M` `v1`-only Rung-0 run!).
+    - **240-Prompt Grok-v2 + Thought-Mode OOD (`R2 / R3 / R4`):** **`26.25% / 25.42% / 25.83%`** with monotonic loop NLL drop (**`2.1946 → 2.1666 → 2.1659`**) — `detective_abduction 63.3% (NLL 0.73→0.71→0.69)`, `grok_dyck_stack 52.0%`, `grok_fsm_ca 44.0%`, `logic_puzzles 33.3%`, `grok_mod_arith 16.0%`, `grok_group_sym 12.0% (NLL 2.07→2.03→1.99)`, `grok_graph_bind 8.0%`, plus exact bug-free Kadane's algorithm live completions at `t=0.0` & `t=0.7`.
+    - **160-Prompt `train_base_rl` OOD (`R2/R3/R4`):** `6.25% / 5.62% / 5.00%` (`arith_s1 12.5% [NLL 1.40]`, `arith_s2 9.4%`, monotonic loop NLL drops on `algebra 2.450→2.438→2.428` and `logic_bind 2.448→2.387→2.363`).
+  - **Private Backup:** `OSAILABS/model1-seed-ckpt/checkpoints/frontier-a2-r0-fp8-pm5ep` @ `df08c0340d` (`private=True`, total `635.0M` tokens seen).
 
 ## Future Research Specs
 - [`COMPUTE_MULTIPLIERS_ANALYSIS.md`](COMPUTE_MULTIPLIERS_ANALYSIS.md) — Live component FLOP/wall-clock/ΔCE attribution and micro-FLOP/attention compute-multiplier roadmap.
