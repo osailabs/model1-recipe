@@ -2261,7 +2261,7 @@ def test_true_ncm_full_backbone_moc_sharp_loss_causality_and_roundtrip(tmp_path:
 
 def test_single_vocab_ring_preserves_bf16_autocast() -> None:
     """Single vocab-ring `_embed_tokens` must not upcast BF16 autocast activations to FP32."""
-    import torch
+    torch = pytest.importorskip("torch")
 
     from experiments.seed_v0_cpt.model import SeedV0Config, SeedV0Model
 
@@ -2300,6 +2300,7 @@ def test_single_vocab_ring_preserves_bf16_autocast() -> None:
 
 def test_best_fit_packing_bounded_and_fast_on_short_docs() -> None:
     """Short uniform docs (e.g. TinyStories ~200 tok) must pack in O(N log L) with bounded leftovers."""
+    pytest.importorskip("torch")
     import time
 
     from experiments.seed_v0_cpt.mtp import build_best_fit_packed_sequences
@@ -2317,6 +2318,172 @@ def test_best_fit_packing_bounded_and_fast_on_short_docs() -> None:
     elapsed = time.perf_counter() - t0
     assert total_packed > 3800
     assert elapsed < 2.0
+
+
+def test_infinite_six_axis_zero_shock_growth_unroll_and_fp8_flag(tmp_path: Path) -> None:
+    """Verify Arm A2 smallest infinitely-scalable rung grows zero-shock along ALL 6+ axes,
+    unrolls cleanly into explicit depth with PLE/Engrams, roundtrips SafeTensors, and wires FP8."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("safetensors")
+
+    from experiments.seed_v0_cpt.engram import EngramBankSpec
+    from experiments.seed_v0_cpt.model import SeedV0Budget, SeedV0Config, SeedV0Model, SparseQuatMoE
+    from experiments.seed_v0_cpt.optim import BatchedMuonAdamW
+    from experiments.seed_v0_cpt.ple import PerLayerEmbeddingBank, PLEConfig
+
+    torch.manual_seed(2026)
+    cfg = SeedV0Config(
+        vocab_size=128,
+        d_vocab=16,
+        n_vocab_rings=1,
+        n_rings=1,
+        d_ring=32,
+        n_heads=4,
+        n_kv_heads=2,
+        n_head_groups=1,
+        k_hub=1,
+        d_hub=16,
+        n_experts=4,
+        active_k=1,
+        d_exp=32,
+        max_seq_len=32,
+        n_preamble=1,
+        n_core=2,
+        n_coda=1,
+        n_loops=2,
+        max_loop_adapters=3,
+        use_value_residual=True,
+        use_pin4_norm=True,
+        n_spin4_heads=2,
+        attn_gate_mode="headwise",
+        use_canon_conv=True,
+        use_x0_residual=True,
+        use_backout=True,
+        use_mhc=True,
+        use_canon_b=True,
+        use_key_residual=True,
+        use_diff_attn=True,
+        use_cross_loop_attn=True,
+        use_gaussian_lens=True,
+    )
+    engrams = [
+        EngramBankSpec(name="hot_bigram", ngrams=((0, 1),), n_heads=2, n_buckets=64, d_head=8, alpha_init=0.1),
+    ]
+    model = SeedV0Model(cfg, budget=SeedV0Budget.unlimited(), engram_specs=engrams)
+    model.activate_all_rings_()
+    ple = PerLayerEmbeddingBank(
+        PLEConfig(vocab_size=128, n_physical_layers=len(model.all_layers()), d_ple=16, alpha_init=0.1, dropout_p=0.0),
+        n_rings=1,
+        d_ring=32,
+    )
+    model.attach_ple_bank_(ple)
+
+    x = torch.randint(0, 128, (2, 16))
+    y = torch.randint(0, 128, (2, 16))
+    opt = BatchedMuonAdamW(model, lr_muon=1e-3, lr_adamw=1e-3, ortho_mode="polar_express", use_normuon=True)
+
+    # Take 1 training step so all adapters/gates/weights have non-trivial values
+    model.train()
+    opt.zero_grad(set_to_none=True)
+    _, loss0 = model(x, targets=y, return_logits=False, n_loops=2)
+    assert loss0 is not None and torch.isfinite(loss0)
+    loss0.backward()
+    opt.step()
+
+    model.eval()
+    with torch.no_grad():
+        lg_base, _ = model(x, return_logits=True, n_loops=2)
+    assert lg_base is not None
+
+    # Axis 1: Vocab rank growth (`n_vocab_rings: 1 -> 2`)
+    assert model.grow_vocab_rank_(1, optimizer=opt)
+    assert model.cfg.n_vocab_rings == 2 and model.d_vocab == 32
+    with torch.no_grad():
+        lg_v, _ = model(x, return_logits=True, n_loops=2)
+    assert lg_v is not None and float((lg_base - lg_v).abs().max().item()) < 1e-5
+
+    # Axis 2: Trunk width growth (`n_rings: 1 -> 2`) + expert grafting
+    assert model.grow_width_(1, optimizer=opt)
+    assert model.graft_experts_(optimizer=opt) > 0
+    with torch.no_grad():
+        lg_w, _ = model(x, return_logits=True, n_loops=2)
+    assert lg_w is not None and float((lg_base - lg_w).abs().max().item()) < 1e-5
+
+    # Axis 3 & 4: Head-group growth + Shared Hub growth
+    assert model.grow_heads_(1, optimizer=opt)
+    assert model.grow_hub_(1, optimizer=opt)
+    with torch.no_grad():
+        lg_hh, _ = model(x, return_logits=True, n_loops=2)
+    assert lg_hh is not None and float((lg_base - lg_hh).abs().max().item()) < 1e-5
+
+    # Axis 5: Routed MoE expert count expansion (`n_experts: 4 -> 6`) + dormant ramp check
+    assert model.add_experts_(2, optimizer=opt) > 0
+    assert model.cfg.n_experts == 6
+    with torch.no_grad():
+        lg_ae, _ = model(x, return_logits=True, n_loops=2)
+    assert lg_ae is not None and float((lg_base - lg_ae).abs().max().item()) < 1e-5
+
+    # Axis 6: Physical depth growth (`core`, `preamble`, `coda`) with active PLE + loop adapters
+    assert model.grow_depth_("core", 1, optimizer=opt)
+    assert model.grow_depth_("preamble", 1, optimizer=opt)
+    assert model.grow_depth_("coda", 1, optimizer=opt)
+    assert model.grow_loop_adapters_(2, optimizer=opt) == 2
+    assert len(model.all_layers()) == 7
+    assert model.ple_bank is not None and model.ple_bank.n_physical_layers == 7
+    with torch.no_grad():
+        lg_d, _ = model(x, return_logits=True, n_loops=2)
+    assert lg_d is not None and float((lg_base - lg_d).abs().max().item()) < 1e-5
+
+    # Verify Step-1 gradient wakeup on newly added depth layer + dormant expert bias ramp + FP8 flag
+    model.set_fp8_(True)
+    assert model.cfg.use_fp8 is True
+    model.train()
+    opt.zero_grad(set_to_none=True)
+    _, loss1 = model(x, targets=y, return_logits=False, n_loops=2)
+    assert loss1 is not None and torch.isfinite(loss1)
+    loss1.backward()
+    new_core_ly = model.block_layers[1][-1]
+    assert new_core_ly.alpha_attn.grad is not None and float(new_core_ly.alpha_attn.grad.abs().max()) > 0.0
+    assert new_core_ly.alpha_moe.grad is not None and float(new_core_ly.alpha_moe.grad.abs().max()) > 0.0
+    opt.step()
+    core0_moe = model.block_layers[1][0].moe
+    assert isinstance(core0_moe, SparseQuatMoE)
+    b_before = float(core0_moe.router_bias[-1].item())
+    model.update_moe_load_balance_(gamma=0.05)
+    assert float(core0_moe.router_bias[-1].item()) > b_before
+
+    # SafeTensors save/load roundtrip on grown looped model
+    model.eval()
+    with torch.no_grad():
+        lg_pre_save, _ = model(x, return_logits=True, n_loops=2)
+    ckpt_grown = tmp_path / "grown_looped"
+    model.save_safetensors_dir(ckpt_grown, tag="grown", stage="test", tokens_seen=100, step=2)
+    reloaded, _ = SeedV0Model.load_safetensors_dir(ckpt_grown, load_engrams=True)
+    reloaded.eval()
+    assert reloaded.cfg.use_fp8 is True
+    assert reloaded.budget.max_rings == 0
+    with torch.no_grad():
+        lg_rel, _ = reloaded(x, return_logits=True, n_loops=2)
+    assert lg_pre_save is not None and lg_rel is not None
+    assert float((lg_pre_save - lg_rel).abs().max().item()) < 1e-5
+
+    # Axis 7: Zero-shock loop unrolling (`Core x 2 -> explicit physical blocks`) + SafeTensors roundtrip
+    assert reloaded.unroll_loops_(target_loops=2)
+    assert not reloaded.is_looped
+    with torch.no_grad():
+        lg_unrolled, _ = reloaded(x, return_logits=True)
+    assert lg_unrolled is not None
+    assert float((lg_pre_save - lg_unrolled).abs().max().item()) < 1e-4
+
+    ckpt_unrolled = tmp_path / "grown_unrolled"
+    reloaded.save_safetensors_dir(ckpt_unrolled, tag="unrolled", stage="test", tokens_seen=100, step=2)
+    reloaded2, _ = SeedV0Model.load_safetensors_dir(ckpt_unrolled, load_engrams=True)
+    reloaded2.eval()
+    with torch.no_grad():
+        lg_rel2, _ = reloaded2(x, return_logits=True)
+    assert lg_rel2 is not None
+    assert float((lg_unrolled - lg_rel2).abs().max().item()) < 1e-5
+
 
 
 

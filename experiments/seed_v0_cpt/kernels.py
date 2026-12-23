@@ -83,6 +83,7 @@ __all__ = [
     "fp8_linear",
     "fp8_linear_ref",
     "grouped_expert_mm",
+    "linear_op",
     "moe_scatter_scale_add",
     "moe_scatter_scale_add_ref",
     "pin4_ring_rmsnorm",
@@ -418,16 +419,31 @@ def chunked_linear_ce(
     return _ChunkedLinearCEFn.apply(x_2d, weight, y_1d, int(ignore_index), int(chunk_size))
 
 
+def linear_op(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    use_fp8: bool = False,
+) -> torch.Tensor:
+    """Linear projection dispatching to Blackwell rowwise FP8 (`fp8_linear`) when enabled."""
+    if use_fp8:
+        return fp8_linear(x, weight, bias=bias)
+    return F.linear(x, weight, bias)
+
+
 def grouped_expert_mm(
     x_sorted: torch.Tensor,
     weights: torch.Tensor,
     offs: torch.Tensor,
+    *,
+    use_fp8: bool = False,
 ) -> torch.Tensor:
     """Grouped GEMM for sorted MoE tokens (`x_sorted [M, K]`, `weights [E, K, N]`, `offs [E]`).
 
     Dispatches to the zero-host-sync persistent Blackwell Triton Grouped GEMM (`grouped_gemm_triton`)
-    on CUDA BF16/FP16 (100% CUDA-Graph & `torch.compile(mode="reduce-overhead")` safe),
-    falling back to clean per-expert slices on CPU/FP32.
+    on CUDA BF16/FP16 (with optional in-register `1x64` blockwise FP8 Tensor Cores, 100% CUDA-Graph
+    & `torch.compile(mode="reduce-overhead")` safe), falling back to clean per-expert slices on CPU/FP32.
     """
     if (
         HAS_TRITON
@@ -437,7 +453,7 @@ def grouped_expert_mm(
         and x_sorted.shape[-1] >= 16
         and weights.shape[-1] >= 16
     ):
-        return grouped_gemm_triton(x_sorted, weights, offs)
+        return grouped_gemm_triton(x_sorted, weights, offs, use_fp8=use_fp8)
 
     n_experts = weights.shape[0]
     out = torch.empty(

@@ -188,6 +188,82 @@ class PerLayerEmbeddingBank(nn.Module):
         self.n_rings += delta_c
         return added
 
+    def insert_layers_(
+        self, insert_idx: int, delta_layers: int
+    ) -> tuple[nn.Parameter, nn.Parameter, list[tuple[nn.Parameter, str]]]:
+        """Insert `delta_layers` zero-init PLE layer slots at `insert_idx` (`0.0` Step-0 drift).
+
+        Returns `(old_table_weight, new_table_weight, added_gate_params)` so the caller can
+        patch optimizer state seamlessly.
+        """
+        delta = int(delta_layers)
+        pos = max(0, min(int(insert_idx), self.n_physical_layers))
+        old_l = self.n_physical_layers
+        new_l = old_l + delta
+        dev = self.table.weight.device
+        dt = self.table.weight.dtype
+
+        old_w = self.table.weight
+        old_3d = old_w.data.view(self.cfg.vocab_size, old_l, self.d_ple)
+        new_slice = torch.empty((self.cfg.vocab_size, delta, self.d_ple), device=dev, dtype=dt)
+        nn.init.normal_(new_slice, std=0.02)
+        new_3d = torch.cat((old_3d[:, :pos, :], new_slice, old_3d[:, pos:, :]), dim=1).contiguous()
+        new_tbl = nn.Embedding(self.cfg.vocab_size, new_l * self.d_ple).to(device=dev, dtype=dt)
+        with torch.no_grad():
+            new_tbl.weight.copy_(new_3d.reshape(self.cfg.vocab_size, new_l * self.d_ple))
+        self.table = new_tbl
+
+        added: list[tuple[nn.Parameter, str]] = []
+        new_gates: list[PLESiteGate] = []
+        for _ in range(delta):
+            sg = PLESiteGate(
+                d_ple=self.d_ple,
+                n_rings=self.n_rings,
+                d_ring=self.d_ring,
+                alpha_init=0.0,
+                eps=self.cfg.eps,
+            ).to(device=dev, dtype=dt)
+            with torch.no_grad():
+                for a in sg.alpha_in:
+                    a.fill_(1.0)
+                for a in sg.alpha_out:
+                    a.fill_(1.0)
+                sg.site_alpha.zero_()
+            new_gates.append(sg)
+            for nm, p in sg.named_parameters():
+                if any(k in nm for k in ("site_alpha", "alpha_in", "alpha_out")):
+                    added.append((p, "gate"))
+                elif p.ndim >= 2:
+                    added.append((p, "adamw"))
+                else:
+                    added.append((p, "nodecay"))
+
+        cur_gates = list(self.site_gates)
+        self.site_gates = nn.ModuleList(cur_gates[:pos] + new_gates + cur_gates[pos:])
+        self.n_physical_layers = new_l
+        self.cfg.n_physical_layers = new_l
+        return old_w, self.table.weight, added
+
+    def remap_layers_(self, layer_source_indices: list[int]) -> None:
+        """Clone & remap PLE layers (e.g., when unrolling looped Core passes into physical layers)."""
+        dev = self.table.weight.device
+        dt = self.table.weight.dtype
+        old_3d = self.table.weight.data.view(self.cfg.vocab_size, self.n_physical_layers, self.d_ple)
+        idx_t = torch.tensor(layer_source_indices, device=dev, dtype=torch.long)
+        new_3d = old_3d.index_select(1, idx_t).contiguous()
+        new_l = len(layer_source_indices)
+        new_tbl = nn.Embedding(self.cfg.vocab_size, new_l * self.d_ple).to(device=dev, dtype=dt)
+        with torch.no_grad():
+            new_tbl.weight.copy_(new_3d.reshape(self.cfg.vocab_size, new_l * self.d_ple))
+        self.table = new_tbl
+
+        import copy
+
+        old_gates = list(self.site_gates)
+        self.site_gates = nn.ModuleList([copy.deepcopy(old_gates[i]) for i in layer_source_indices])
+        self.n_physical_layers = new_l
+        self.cfg.n_physical_layers = new_l
+
     def lookup_all(
         self, token_ids: torch.Tensor, *, visual_mask: torch.Tensor | None = None
     ) -> torch.Tensor:

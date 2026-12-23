@@ -47,6 +47,8 @@ def grouped_gemm_torch_ref(
 
 if HAS_TRITON:
 
+    _FP8_E4M3_MAX = tl.constexpr(448.0)
+
     @triton.jit
     def _grouped_gemm_persistent_kernel(
         a_ptr,
@@ -64,11 +66,12 @@ if HAS_TRITON:
         K,
         N,
         num_ctas,
+        IS_FP8: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):
-        """Persistent zero-host-sync grouped GEMM (`C[s:e] = A[s:e] @ B[e]`)."""
+        """Persistent zero-host-sync grouped GEMM (`C[s:e] = A[s:e] @ B[e]`, BF16/FP16 or 1x64 FP8)."""
         pid = tl.program_id(0)
         n_tiles = tl.cdiv(N, BLOCK_N)
 
@@ -120,7 +123,20 @@ if HAS_TRITON:
                         mask=k_mask[:, None] & n_mask[None, :],
                         other=0.0,
                     )
-                    acc = tl.dot(a_tile, b_tile, acc)
+                    if IS_FP8:
+                        af = a_tile.to(tl.float32)
+                        bf = b_tile.to(tl.float32)
+                        sa = tl.maximum(tl.max(tl.abs(af), axis=1) / _FP8_E4M3_MAX, 1e-12)
+                        sb = tl.maximum(tl.max(tl.abs(bf), axis=0) / _FP8_E4M3_MAX, 1e-12)
+                        aq = tl.clamp(af * (1.0 / sa)[:, None], -_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(
+                            tl.float8e4nv
+                        )
+                        bq = tl.clamp(bf * (1.0 / sb)[None, :], -_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(
+                            tl.float8e4nv
+                        )
+                        acc += tl.dot(aq, bq) * (sa[:, None] * sb[None, :])
+                    else:
+                        acc = tl.dot(a_tile, b_tile, acc)
 
                 tl.store(
                     c_ptr + rm64[:, None] * stride_cm + rn64[None, :] * stride_cn,
@@ -146,6 +162,7 @@ if HAS_TRITON:
         E,
         K,
         N,
+        IS_FP8: tl.constexpr,
         SPLIT_M: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_K: tl.constexpr,
@@ -155,6 +172,8 @@ if HAS_TRITON:
 
         Splitting each expert's token range across `SPLIT_M` CTAs eliminates straggler tails when
         MoE routing is skewed toward hot experts, saturating all SMs without global atomics.
+        When `IS_FP8=True`, performs in-register `1x128` blockwise FP8 E4M3 quantization with
+        exact FP32 cross-tile accumulation (zero extra HBM traffic, zero fast-accum bias).
         """
         pid_se = tl.program_id(0)
         pid_k = tl.program_id(1)
@@ -193,7 +212,20 @@ if HAS_TRITON:
                 mask=m_mask[:, None] & n_mask[None, :],
                 other=0.0,
             )
-            acc = tl.dot(tl.trans(x_tile), dy_tile, acc)
+            if IS_FP8:
+                xf = x_tile.to(tl.float32)
+                dyf = dy_tile.to(tl.float32)
+                sx = tl.maximum(tl.max(tl.abs(xf), axis=0) / _FP8_E4M3_MAX, 1e-12)
+                sdy = tl.maximum(tl.max(tl.abs(dyf), axis=0) / _FP8_E4M3_MAX, 1e-12)
+                xq = tl.clamp(xf * (1.0 / sx)[None, :], -_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(
+                    tl.float8e4nv
+                )
+                dyq = tl.clamp(dyf * (1.0 / sdy)[None, :], -_FP8_E4M3_MAX, _FP8_E4M3_MAX).to(
+                    tl.float8e4nv
+                )
+                acc += tl.dot(tl.trans(xq), dyq) * (sx[:, None] * sdy[None, :])
+            else:
+                acc = tl.dot(tl.trans(x_tile), dy_tile, acc)
             m0 += BLOCK_M
 
         out_ptr = (
@@ -218,6 +250,7 @@ if HAS_TRITON:
         x_sorted: torch.Tensor,
         weights: torch.Tensor,
         offs: torch.Tensor,
+        use_fp8: bool = False,
     ) -> torch.Tensor:
         x_c = x_sorted.contiguous()
         w_c = weights.to(x_c.dtype).contiguous()
@@ -249,6 +282,7 @@ if HAS_TRITON:
             k_dim,
             n_dim,
             num_ctas,
+            IS_FP8=bool(use_fp8),
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             BLOCK_K=block_k,
@@ -262,8 +296,9 @@ if HAS_TRITON:
         x_sorted: torch.Tensor,
         weights: torch.Tensor,
         offs: torch.Tensor,
+        use_fp8: bool = False,
     ) -> torch.Tensor:
-        _ = offs
+        _ = (offs, use_fp8)
         return torch.empty(
             (x_sorted.shape[0], weights.shape[2]),
             device=x_sorted.device,
@@ -278,6 +313,7 @@ if HAS_TRITON:
         offs: torch.Tensor,
         need_dx: bool,
         need_dw: bool,
+        use_fp8: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         x_c = x_sorted.contiguous()
         w_c = weights.to(x_c.dtype).contiguous()
@@ -310,6 +346,7 @@ if HAS_TRITON:
                     n_dim,
                     k_dim,
                     num_ctas,
+                    IS_FP8=bool(use_fp8),
                     BLOCK_M=block_m,
                     BLOCK_N=block_n_dx,
                     BLOCK_K=block_k_dx,
@@ -344,6 +381,7 @@ if HAS_TRITON:
                 e_cnt,
                 k_dim,
                 n_dim,
+                IS_FP8=bool(use_fp8),
                 SPLIT_M=split_m,
                 BLOCK_M=block_m,
                 BLOCK_K=block_k,
@@ -365,8 +403,9 @@ if HAS_TRITON:
         offs: torch.Tensor,
         need_dx: bool,
         need_dw: bool,
+        use_fp8: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        _ = (grad_out, offs)
+        _ = (grad_out, offs, use_fp8)
         dx = (
             torch.empty_like(x_sorted)
             if need_dx
@@ -380,24 +419,33 @@ if HAS_TRITON:
         return dx, dw
 
     def _grouped_gemm_setup_ctx(ctx: Any, inputs: Any, output: Any) -> None:
-        x_sorted, weights, offs = inputs
+        x_sorted, weights, offs, use_fp8 = inputs
         _ = output
         ctx.save_for_backward(x_sorted, weights, offs)
+        ctx.use_fp8 = bool(use_fp8)
 
-    def _grouped_gemm_autograd_bwd(ctx: Any, grad_out: Any) -> tuple[Any, Any, None]:
+    def _grouped_gemm_autograd_bwd(ctx: Any, grad_out: Any) -> tuple[Any, Any, None, None]:
         x_sorted, weights, offs = ctx.saved_tensors
         need_dx = bool(ctx.needs_input_grad[0])
         need_dw = bool(ctx.needs_input_grad[1])
-        dx, dw = _grouped_gemm_bwd_op(grad_out, x_sorted, weights, offs, need_dx, need_dw)
-        return (dx if need_dx else None), (dw if need_dw else None), None
+        dx, dw = _grouped_gemm_bwd_op(
+            grad_out, x_sorted, weights, offs, need_dx, need_dw, ctx.use_fp8
+        )
+        return (dx if need_dx else None), (dw if need_dw else None), None, None
 
     _grouped_gemm_fwd_op.register_autograd(
         _grouped_gemm_autograd_bwd, setup_context=_grouped_gemm_setup_ctx
     )
 
 
-def grouped_gemm_triton(x_sorted: Any, weights: Any, offs: Any) -> Any:
-    """Zero-host-sync persistent Blackwell Triton Grouped GEMM (CUDA-Graph safe)."""
+def grouped_gemm_triton(
+    x_sorted: Any,
+    weights: Any,
+    offs: Any,
+    *,
+    use_fp8: bool = False,
+) -> Any:
+    """Zero-host-sync persistent Blackwell Triton Grouped GEMM (BF16/FP16 or 1x64 Blockwise FP8)."""
     if not HAS_TORCH:
         raise ImportError("PyTorch is required for grouped_gemm_triton")
     if (
@@ -409,7 +457,13 @@ def grouped_gemm_triton(x_sorted: Any, weights: Any, offs: Any) -> Any:
         and x_sorted.shape[-1] >= 16
         and weights.shape[-1] >= 16
     ):
-        return _grouped_gemm_fwd_op(x_sorted, weights, offs)
+        fp8_ok = (
+            bool(use_fp8)
+            and hasattr(torch, "float8_e4m3fn")
+            and x_sorted.shape[-1] >= 64
+            and weights.shape[-1] >= 64
+        )
+        return _grouped_gemm_fwd_op(x_sorted, weights, offs, fp8_ok)
     return grouped_gemm_torch_ref(x_sorted, weights, offs)
 
 

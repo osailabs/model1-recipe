@@ -308,6 +308,17 @@ def verify_all_kernel_parity(device: torch.device) -> None:
         label="gg_np",
     )
 
+    # 9b. Blockwise 1x64 FP8 Grouped GEMM (Fwd + dX + dW cosine > 0.995 vs BF16 ref)
+    gx8, gw8 = gx.detach().clone().requires_grad_(True), gw.detach().clone().requires_grad_(True)
+    gy8 = grouped_gemm_triton(gx8, gw8, goffs, use_fp8=True)
+    gy8.backward(ggo)
+    cos_gg_y = float(torch.nn.functional.cosine_similarity(gy8.float().flatten(), gy_r.float().flatten(), dim=0).item())
+    cos_gg_dx = float(torch.nn.functional.cosine_similarity(gx8.grad.float().flatten(), gx_r.grad.float().flatten(), dim=0).item())
+    cos_gg_dw = float(torch.nn.functional.cosine_similarity(gw8.grad.float().flatten(), gw_r.grad.float().flatten(), dim=0).item())
+    assert min(cos_gg_y, cos_gg_dx, cos_gg_dw) > 0.995, (
+        f"FP8 Grouped GEMM cos too low: y={cos_gg_y}, dx={cos_gg_dx}, dw={cos_gg_dw}"
+    )
+
     # 10. Rowwise FP8 Linear (`torch._scaled_mm`, Fwd + dX + dW cosine > 0.995 + NumPy FP64)
     flx = (torch.randn(512, 256, device=device, dtype=torch.bfloat16) * 0.5).requires_grad_(True)
     flw = (torch.randn(512, 256, device=device, dtype=torch.bfloat16) * 0.2).requires_grad_(True)

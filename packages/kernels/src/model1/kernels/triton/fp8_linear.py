@@ -304,7 +304,7 @@ if HAS_TRITON:
                 scale_a=s_dy,
                 scale_b=s_wt.t(),
                 out_dtype=x.dtype,
-                use_fast_accum=True,
+                use_fast_accum=False,
             )
             dx = dx_2d.view(orig_shape)
         else:
@@ -319,7 +319,7 @@ if HAS_TRITON:
                 scale_a=s_dyt,
                 scale_b=s_xt.t(),
                 out_dtype=weight.dtype if weight.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16,
-                use_fast_accum=True,
+                use_fast_accum=False,
             ).to(weight.dtype)
         else:
             dw = torch.empty((0,), device=weight.device, dtype=weight.dtype)

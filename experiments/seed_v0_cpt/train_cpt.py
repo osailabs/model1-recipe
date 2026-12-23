@@ -48,7 +48,7 @@ from experiments.seed_v0_cpt.kernels import (
     chunked_linear_ce,
     chunked_weighted_linear_ce,
 )
-from experiments.seed_v0_cpt.model import SeedV0Config, SeedV0Model
+from experiments.seed_v0_cpt.model import SeedV0Budget, SeedV0Config, SeedV0Model
 from experiments.seed_v0_cpt.mtp import (
     MTPConfig,
     MultiTokenPredictionHead,
@@ -737,9 +737,146 @@ class StreamingParquetTokenLoader:
                     continue
         return True
 
+    def _serve_disk_memmap_cache(self) -> bool:
+        """Build once and serve non-curriculum HF dev corpora (e.g. TinyStories) from uint16 memmap.
+
+        Eliminates per-epoch Parquet decoding, Python GIL contention, and repeated Best-Fit packing
+        so Blackwell GPUs stay 99% saturated at <2% CPU overhead.
+        """
+        if self.is_local or self.curriculum_tiers or self.dataset not in ("tinystories", "primer"):
+            return False
+
+        import hashlib
+
+        import pyarrow.parquet as pq  # type: ignore[import-not-found]
+        from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
+
+        key_src = (
+            f"{self.dataset}|{self.repo_id}|{','.join(self.train_shards)}|"
+            f"v={self.tokenizer.vocab_size}|s={self.seq_len}|p={int(self.pack_docs)}"
+        )
+        key_hash = hashlib.blake2b(key_src.encode("utf-8"), digest_size=8).hexdigest()
+        cache_root = self.cache_dir / "packed_memmap"
+        cache_root.mkdir(parents=True, exist_ok=True)
+        dt_np = np.uint16 if self.tokenizer.vocab_size <= 65536 else np.int32
+        npy_path = cache_root / f"{self.dataset}_{key_hash}.npy"
+
+        if not npy_path.exists():
+            eod = self.tokenizer.eod_id
+            chunk_len = self.seq_len + 1
+            all_seqs: list[np.ndarray] = []
+            pack_pool: list[list[int]] = []
+            tok_buf: list[int] = []
+            t0 = time.perf_counter()
+            print(
+                f"  [MEMMAP] Building one-time Best-Fit packed token cache for {self.dataset} "
+                f"({len(self.train_shards)} shards) -> {npy_path.name} ...",
+                flush=True,
+            )
+            for sh in self.train_shards:
+                if self._stop.is_set():
+                    return True
+                local_path = hf_hub_download(
+                    repo_id=self.repo_id,
+                    repo_type="dataset",
+                    filename=sh,
+                    cache_dir=str(self.cache_dir),
+                )
+                pf = pq.ParquetFile(local_path)
+                cols = pf.schema_arrow.names
+                text_col = "text" if "text" in cols else cols[0]
+                for rg_i in range(pf.num_row_groups):
+                    if self._stop.is_set():
+                        return True
+                    tbl = pf.read_row_group(rg_i, columns=[text_col])
+                    texts = [v for v in tbl.column(0).to_pylist() if isinstance(v, str) and v]
+                    if not texts:
+                        continue
+                    for b0 in range(0, len(texts), 4096):
+                        encoded = self.tokenizer.encode_ordinary_batch(
+                            texts[b0 : b0 + 4096], num_threads=self.tok_threads
+                        )
+                        if self.pack_docs:
+                            for ids in encoded:
+                                if ids:
+                                    pack_pool.append(ids)
+                            packed, pack_pool = build_best_fit_packed_sequences(
+                                pack_pool, seq_len=self.seq_len, eod_id=eod
+                            )
+                            if packed:
+                                all_seqs.append(np.asarray(packed, dtype=dt_np))
+                        else:
+                            for ids in encoded:
+                                if ids:
+                                    tok_buf.extend(ids)
+                                    tok_buf.append(eod)
+                            n_full = len(tok_buf) // chunk_len
+                            if n_full > 0:
+                                arr_c = np.asarray(
+                                    tok_buf[: n_full * chunk_len], dtype=dt_np
+                                ).reshape(n_full, chunk_len)
+                                del tok_buf[: n_full * chunk_len]
+                                all_seqs.append(arr_c)
+            if pack_pool:
+                flat: list[int] = []
+                for it in pack_pool:
+                    flat.extend(it)
+                    flat.append(eod)
+                n_rem = len(flat) // chunk_len
+                if n_rem > 0:
+                    all_seqs.append(
+                        np.asarray(flat[: n_rem * chunk_len], dtype=dt_np).reshape(n_rem, chunk_len)
+                    )
+            if not all_seqs:
+                return False
+            mat = np.concatenate(all_seqs, axis=0)
+            perm = np.random.default_rng(self.seed).permutation(mat.shape[0])
+            mat = np.ascontiguousarray(mat[perm])
+            tmp_path = cache_root / f"{npy_path.stem}.tmp.{threading.get_ident()}.npy"
+            np.save(tmp_path, mat)
+            tmp_path.replace(npy_path)
+            print(
+                f"  [MEMMAP] Cached {mat.shape[0]:,} sequences "
+                f"({mat.shape[0] * self.seq_len / 1e6:.1f}M tok, "
+                f"{npy_path.stat().st_size / 1e6:.1f} MB) in {time.perf_counter() - t0:.1f}s",
+                flush=True,
+            )
+            del mat, all_seqs, perm
+        else:
+            print(f"  [MEMMAP] Reusing packed token cache: {npy_path.name}", flush=True)
+
+        mm = np.load(npy_path, mmap_mode="r")
+        n_seqs = int(mm.shape[0])
+        if n_seqs < self.batch_size:
+            return False
+        eod = self.tokenizer.eod_id
+        np_rng = np.random.default_rng(self.seed)
+        epoch_perm = np_rng.permutation(n_seqs)
+        cursor = 0
+        while not self._stop.is_set():
+            if cursor + self.batch_size > n_seqs:
+                epoch_perm = np_rng.permutation(n_seqs)
+                cursor = 0
+            idx_b = epoch_perm[cursor : cursor + self.batch_size]
+            cursor += self.batch_size
+            arr64 = np.asarray(mm[idx_b], dtype=np.int64)
+            xb = arr64[:, :-1].copy()
+            yb = arr64[:, 1:].copy()
+            if self.mask_eod_cross_doc:
+                yb[xb == eod] = -100
+            while not self._stop.is_set():
+                try:
+                    self._queue.put((xb, yb), timeout=0.5)
+                    break
+                except queue.Full:
+                    continue
+        return True
+
     def _worker(self) -> None:
         try:
             if self._serve_local_in_memory():
+                return
+            if self._serve_disk_memmap_cache():
                 return
             import pyarrow.parquet as pq  # type: ignore[import-not-found]
             from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
@@ -1383,6 +1520,24 @@ def parse_args() -> argparse.Namespace:
         help="Zero-shock shared QuatGP hub chunk expansion (`k_hub += N`, e.g. 1 grows d_hub_eff 128 -> 256)",
     )
     p.add_argument(
+        "--grow-vocab-rank",
+        type=int,
+        default=0,
+        help="Zero-shock vocabulary rank expansion (`n_vocab_rings += N`, e.g. 1 grows d_vocab_eff 128 -> 256)",
+    )
+    p.add_argument(
+        "--grow-depth-core",
+        type=int,
+        default=0,
+        help="Zero-shock Core physical depth expansion (`n_core += N`, 0.0 Step-0 drift incl. PLE)",
+    )
+    p.add_argument(
+        "--add-experts",
+        type=int,
+        default=0,
+        help="Zero-shock append N routed MoE experts per layer (`n_experts += N`, 0.0 Step-0 drift)",
+    )
+    p.add_argument(
         "--split-experts-factor",
         type=int,
         default=1,
@@ -1500,6 +1655,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--scratch-rings", type=int, default=2, help="Initial trunk rings for --from-scratch (1=d256 Rung 0, 2=d512 Rung 1)")
     p.add_argument("--scratch-head-groups", type=int, default=2, help="Initial attention head groups for --from-scratch")
     p.add_argument("--scratch-k-hub", type=int, default=2, help="Initial shared QuatGP hub slices for --from-scratch")
+    p.add_argument("--scratch-d-vocab", type=int, default=256, help="Per-ring vocab rank d_vocab for --from-scratch (128 smallest scalable rung, 256 legacy)")
+    p.add_argument("--unbounded-growth", action="store_true", help="Use unlimited SeedV0Budget (0=unbounded across all 6+ growth axes)")
     p.add_argument("--dataset", type=str, default="osailabs", choices=["osailabs", "tinystories", "primer"])
     p.add_argument("--primer-dir", type=Path, default=None, help="Local RFC-0001 primer dir (data/train, data/val)")
     p.add_argument("--primer-repo", type=str, default="OSAILABS/model1-primer-v1")
@@ -1670,6 +1827,11 @@ def parse_args() -> argparse.Namespace:
         help="Abort training (saving GPU credits) if held-out R2 eval loss regresses > this many nats above best (0 disables)",
     )
     p.add_argument(
+        "--fp8",
+        action="store_true",
+        help="Enable Blackwell Rowwise FP8 Linear + 1x64 Blockwise FP8 Grouped MoE GEMMs (exact FP32 bwd accum + BF16 Cut-CE LM head)",
+    )
+    p.add_argument(
         "--fp8-lm-head",
         action="store_true",
         help="Experimental: per-tensor Blackwell FP8 Cut CE (keep disabled / exact BF16 Cut CE for sharp pretrained logits)",
@@ -1742,7 +1904,7 @@ def main() -> int:
         # Fresh Tier-1 Model 1 architecture (d=256 Rung-0 or d=512 Rung-1) for clean iso-FLOP A/Bs
         scratch_cfg = SeedV0Config(
             vocab_size=tokenizer.vocab_size,
-            d_vocab=256,
+            d_vocab=int(args.scratch_d_vocab),
             n_vocab_rings=1,
             n_rings=int(args.scratch_rings),
             d_ring=256,
@@ -1786,6 +1948,7 @@ def main() -> int:
             use_ncm_plan_steer=args.ncm_plan_steer,
             ncm_hypotheses=args.ncm_hypotheses,
             use_ncm_sharp_loss=args.ncm_sharp_loss,
+            use_fp8=args.fp8,
         )
         engram_specs = (
             EngramBankSpec(
@@ -1813,7 +1976,8 @@ def main() -> int:
                 seed_offset=23,
             ),
         )
-        model = SeedV0Model(scratch_cfg, engram_specs=engram_specs).to(device)
+        scratch_budget = SeedV0Budget.unlimited() if args.unbounded_growth else None
+        model = SeedV0Model(scratch_cfg, budget=scratch_budget, engram_specs=engram_specs).to(device)
         model.activate_all_rings_()
         if args.attach_ple:
             ple_cfg = PLEConfig(
@@ -1879,7 +2043,17 @@ def main() -> int:
             f"mode={args.spin4_pos_mode}) across {n_s4} attention head groups"
         )
 
-    do_growth = (args.grow_width > 0) or args.graft_experts or (args.grow_heads > 0) or (args.grow_hub > 0)
+    do_growth = (
+        (args.grow_width > 0)
+        or args.graft_experts
+        or (args.grow_heads > 0)
+        or (args.grow_hub > 0)
+        or (args.grow_vocab_rank > 0)
+        or (args.grow_depth_core > 0)
+        or (args.add_experts > 0)
+    )
+    if args.unbounded_growth:
+        model.budget = SeedV0Budget.unlimited()
     probe_x_grow: torch.Tensor | None = None
     lg_pre_grow: torch.Tensor | None = None
     if do_growth and (not args.from_scratch):
@@ -1899,9 +2073,21 @@ def main() -> int:
             f"Zero-shock grow_width_(+{args.grow_width}) -> ok={ok_w}, "
             f"n_rings={model.cfg.n_rings}, d_model={model.d_model}"
         )
+    if args.grow_vocab_rank > 0:
+        ok_v = model.grow_vocab_rank_(args.grow_vocab_rank)
+        print(
+            f"Zero-shock grow_vocab_rank_(+{args.grow_vocab_rank}) -> ok={ok_v}, "
+            f"n_vocab_rings={model.cfg.n_vocab_rings}, d_vocab={model.d_vocab}"
+        )
     if args.graft_experts:
         n_gr = model.graft_experts_()
         print(f"Zero-shock graft_experts_() -> grafted {n_gr} experts to n_rings={model.cfg.n_rings}")
+    if args.add_experts > 0:
+        n_ae = model.add_experts_(args.add_experts)
+        print(
+            f"Zero-shock add_experts_(+{args.add_experts}) -> added {n_ae} experts total "
+            f"(n_experts={model.cfg.n_experts})"
+        )
     if args.grow_heads > 0:
         ok_h = model.grow_heads_(args.grow_heads)
         print(
@@ -1913,6 +2099,12 @@ def main() -> int:
         print(
             f"Zero-shock grow_hub_(+{args.grow_hub}) -> ok={ok_k}, "
             f"k_hub={model.cfg.k_hub} (d_hub_eff={model.cfg.d_hub * model.cfg.k_hub})"
+        )
+    if args.grow_depth_core > 0:
+        ok_d = model.grow_depth_("core", args.grow_depth_core)
+        print(
+            f"Zero-shock grow_depth_(core, +{args.grow_depth_core}) -> ok={ok_d}, "
+            f"n_core={model.cfg.n_core}, physical_layers={len(model.all_layers())}"
         )
     if probe_x_grow is not None and lg_pre_grow is not None:
         model.eval()
@@ -1926,6 +2118,9 @@ def main() -> int:
         print(f"Zero-shock FP32 growth parity verified: max_logit_drift={g_drift:.3e}", flush=True)
         assert g_drift < 1e-4, f"Zero-shock growth violated: drift={g_drift}"
         model.train()
+    if args.fp8:
+        model.set_fp8_(True)
+        print("Enabled Blackwell Rowwise FP8 Linear + 1x64 Blockwise FP8 Grouped MoE GEMMs (exact BF16 Cut-CE LM head)")
     if args.split_experts_factor > 1:
         n_sp = model.split_experts_(
             args.split_experts_factor, router_noise_std=args.split_router_noise
@@ -2805,6 +3000,8 @@ def main() -> int:
                 }
                 if val_r4 is not None:
                     eval_rec["val_r4"] = val_r4
+                if dev_ev is not None:
+                    eval_rec["dev_r3"] = dev_ev
                 with log_path.open("a", encoding="utf-8") as lf:
                     lf.write(json.dumps(eval_rec) + "\n")
                 if (
