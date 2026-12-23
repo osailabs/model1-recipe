@@ -53,6 +53,7 @@ from experiments.seed_v0_cpt.mtp import (
     MTPConfig,
     MultiTokenPredictionHead,
     build_best_fit_packed_sequences,
+    build_iclm_packed_sequences,
 )
 from experiments.seed_v0_cpt.optim import BatchedMuonAdamW
 from experiments.seed_v0_cpt.ple import PerLayerEmbeddingBank, PLEConfig
@@ -243,6 +244,7 @@ class StreamingHFMixLoader:
         tok_threads: int = 16,
         prefetch_batches: int = 16,
         pack_docs: bool = False,
+        iclm_pack: bool = False,
         mask_eod_cross_doc: bool = False,
         min_cursors_per_domain: int = 4,
         sluice_top_frac: float = 1.0,
@@ -256,6 +258,7 @@ class StreamingHFMixLoader:
         self.seed = int(seed)
         self.tok_threads = int(tok_threads)
         self.pack_docs = bool(pack_docs)
+        self.iclm_pack = bool(iclm_pack)
         self.mask_eod_cross_doc = bool(mask_eod_cross_doc)
         self.min_cursors_per_domain = max(1, int(min_cursors_per_domain))
         self.sluice_top_frac = float(sluice_top_frac)
@@ -384,7 +387,8 @@ class StreamingHFMixLoader:
             def _refill_domain(name: str, min_seqs: int) -> None:
                 streams = domain_substreams[name]
                 ready = domain_ready_seqs[name]
-                per_sub_docs = max(32, 192 // max(1, len(streams)))
+                buf_target = 512 if self.iclm_pack else 192
+                per_sub_docs = max(32, buf_target // max(1, len(streams)))
                 while len(ready) < min_seqs and not self._stop.is_set():
                     docs: list[str] = []
                     for _ in range(len(streams)):
@@ -393,7 +397,19 @@ class StreamingHFMixLoader:
                         docs.extend(streams[s_i].take_docs(per_sub_docs))
                     rng.shuffle(docs)
                     encoded = self.tokenizer.encode_ordinary_batch(docs, num_threads=self.tok_threads)
-                    if self.pack_docs:
+                    if self.iclm_pack:
+                        pp = domain_pack_pools[name]
+                        for ids in encoded:
+                            if ids:
+                                pp.append(ids)
+                        packed, leftovers = build_iclm_packed_sequences(
+                            pp, seq_len=self.seq_len, eod_id=eod
+                        )
+                        domain_pack_pools[name] = leftovers
+                        if packed:
+                            rng.shuffle(packed)
+                            ready.extend(packed)
+                    elif self.pack_docs:
                         pp = domain_pack_pools[name]
                         for ids in encoded:
                             if ids:
@@ -1834,6 +1850,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--scratch-rings", type=int, default=2, help="Initial trunk rings for --from-scratch (1=d256 Rung 0, 2=d512 Rung 1)")
     p.add_argument("--scratch-head-groups", type=int, default=2, help="Initial attention head groups for --from-scratch")
     p.add_argument("--scratch-k-hub", type=int, default=2, help="Initial shared QuatGP hub slices for --from-scratch")
+    p.add_argument("--scratch-spin4-heads", type=int, default=2, help="Initial Spin(4) rotor query heads per group for --from-scratch (0, 2, or 4)")
     p.add_argument("--scratch-d-vocab", type=int, default=256, help="Per-ring vocab rank d_vocab for --from-scratch (128 smallest scalable rung, 256 legacy)")
     p.add_argument("--unbounded-growth", action="store_true", help="Use unlimited SeedV0Budget (0=unbounded across all 6+ growth axes)")
     p.add_argument("--dataset", type=str, default="osailabs", choices=["osailabs", "tinystories", "primer"])
@@ -1863,6 +1880,26 @@ def parse_args() -> argparse.Namespace:
         "--use-gaussian-lens",
         action="store_true",
         help="Enable Joint Content-RBF + Moving Time-Window Gaussian-Lens FlashAttention on GQA & NCM concept space",
+    )
+    p.add_argument(
+        "--use-oca-freeslot",
+        action="store_true",
+        help="Enable Free-Slot Orbital Covalent Attention (OCA-v1: 2D Hamiltonian energy resonance + valence salience in 0%%-FLOP Gaussian-Lens pad slots)",
+    )
+    p.add_argument(
+        "--attach-canon-d",
+        action="store_true",
+        help="Attach zero-shock Canon-D causal depthwise short-conv inside SharedQuatHub (completes Canon-ABCD)",
+    )
+    p.add_argument(
+        "--use-loop-moe-bias",
+        action="store_true",
+        help="Enable 0%%-FLOP per-loop-pass MoE router biases for depth-specialized expert routing",
+    )
+    p.add_argument(
+        "--iclm-pack",
+        action="store_true",
+        help="Enable 0%%-GPU-FLOP online semantic buffer packing (ICLM rare-token topical chaining before chunking)",
     )
     p.add_argument(
         "--ncm-chunk-size",
@@ -2078,6 +2115,15 @@ def main() -> int:
 
     tokenizer = Model1Tokenizer64K(tok_dir)
     print(f"Tokenizer loaded: vocab={tokenizer.vocab_size}, eod={tokenizer.eod_id}, backend={tokenizer.backend}")
+    if args.from_scratch and args.select_max_nll > 0.0:
+        min_safe_cap = math.log(float(tokenizer.vocab_size)) + 2.0
+        if float(args.select_max_nll) < min_safe_cap:
+            raise ValueError(
+                f"--select-max-nll={args.select_max_nll} is unsafe for --from-scratch "
+                f"(initial uniform CE is ln({tokenizer.vocab_size})={math.log(float(tokenizer.vocab_size)):.2f}; "
+                f"capping below {min_safe_cap:.2f} permanently self-censors ~90% of vocab on Step 1 — ReiShI INC-0002). "
+                "Use --select-max-nll=0 on cold-start or apply only to converged CPT checkpoints."
+            )
 
     if args.from_scratch:
         # Fresh Tier-1 Model 1 architecture (d=256 Rung-0 or d=512 Rung-1) for clean iso-FLOP A/Bs
@@ -2105,7 +2151,7 @@ def main() -> int:
             max_loop_adapters=4,
             use_value_residual=True,
             use_pin4_norm=True,
-            n_spin4_heads=2,
+            n_spin4_heads=int(args.scratch_spin4_heads),
             spin4_pos_mode=args.spin4_pos_mode,
             attn_gate_mode="headwise",
             use_canon_conv=True,
@@ -2121,7 +2167,10 @@ def main() -> int:
             use_key_residual=args.attach_key_res,
             use_diff_attn=args.attach_diff_attn,
             use_cross_loop_attn=args.attach_cross_loop_attn,
-            use_gaussian_lens=args.use_gaussian_lens,
+            use_gaussian_lens=(args.use_gaussian_lens or args.use_oca_freeslot),
+            use_oca_freeslot=args.use_oca_freeslot,
+            use_canon_d=args.attach_canon_d,
+            use_loop_moe_bias=args.use_loop_moe_bias,
             ncm_chunk_size=args.ncm_chunk_size,
             ncm_local_window=args.ncm_local_window,
             use_ncm_plan_steer=args.ncm_plan_steer,
@@ -2176,7 +2225,10 @@ def main() -> int:
             f"delta_rank={scratch_cfg.delta_rank}, spin_delta_rotors={scratch_cfg.spin_delta_rotors}, "
             f"canon_b={scratch_cfg.use_canon_b}, k_res={scratch_cfg.use_key_residual}, "
             f"diff_attn={scratch_cfg.use_diff_attn}, cross_loop={scratch_cfg.use_cross_loop_attn}, "
-            f"gaussian_lens={scratch_cfg.use_gaussian_lens}, ncm_chunk={scratch_cfg.ncm_chunk_size}, "
+            f"gaussian_lens={scratch_cfg.use_gaussian_lens}, oca_freeslot={scratch_cfg.use_oca_freeslot}, "
+            f"canon_d={scratch_cfg.use_canon_d}, loop_moe_bias={scratch_cfg.use_loop_moe_bias}, "
+            f"spin4_heads={scratch_cfg.n_spin4_heads}, k_hub={scratch_cfg.k_hub}, "
+            f"ncm_chunk={scratch_cfg.ncm_chunk_size}, "
             f"ncm_steer={scratch_cfg.use_ncm_plan_steer}, ncm_K={scratch_cfg.ncm_hypotheses}, "
             f"ncm_sharp={scratch_cfg.use_ncm_sharp_loss}"
         )
@@ -2356,6 +2408,15 @@ def main() -> int:
     if args.use_gaussian_lens and not model.cfg.use_gaussian_lens:
         n_gl = model.attach_gaussian_lens_()
         print(f"Attached Gaussian-Lens FlashAttention across {n_gl} head groups")
+    if args.use_oca_freeslot and not model.cfg.use_oca_freeslot:
+        n_oca = model.attach_oca_freeslot_()
+        print(f"Attached zero-shock Free-Slot OCA-v1 across {n_oca} head groups (0.00% extra SDPA FLOPs)")
+    if args.attach_canon_d and not model.cfg.use_canon_d:
+        n_cd = model.attach_canon_d_(kernel_size=args.canon_kernel)
+        print(f"Attached zero-shock Canon-D (K={args.canon_kernel}) inside {n_cd} SharedQuatHubs (0.0 Step-0 drift)")
+    if args.use_loop_moe_bias and not model.cfg.use_loop_moe_bias:
+        n_lmb = model.attach_loop_moe_bias_()
+        print(f"Attached zero-shock Loop-Conditioned MoE Router Bias across {n_lmb} loop adapters (0.00% FLOPs)")
     if args.attach_canon and not model.cfg.use_canon_conv:
         n_cn = model.attach_canon_conv_(kernel_size=args.canon_kernel)
         print(
@@ -2633,6 +2694,7 @@ def main() -> int:
             seed=args.seed,
             tok_threads=args.tok_threads,
             pack_docs=args.pack_docs,
+            iclm_pack=args.iclm_pack,
             mask_eod_cross_doc=args.mask_eod_cross_doc,
             min_cursors_per_domain=args.min_shard_cursors,
             sluice_top_frac=args.sluice_top_frac,

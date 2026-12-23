@@ -122,6 +122,28 @@ Starting from scratch on our smallest infinitely-scalable **Arm A2** rung (`Seed
     - **160-Prompt `train_base_rl` OOD (`R2/R3/R4`):** `6.25% / 5.62% / 5.00%` (`arith_s1 12.5% [NLL 1.40]`, `arith_s2 9.4%`, monotonic loop NLL drops on `algebra 2.450→2.438→2.428` and `logic_bind 2.448→2.387→2.363`).
   - **Private Backup:** `OSAILABS/model1-seed-ckpt/checkpoints/frontier-a2-r0-fp8-pm5ep` @ `df08c0340d` (`private=True`, total `635.0M` tokens seen).
 
+### 7. Pretraining Compute Multipliers R4 & Stacked Synergy (`EXP-0011` + `EXP-0012`, `d=512`, `50M` BPE tok Cold-Start)
+
+Controlled iso-token (`50.0M` BPE tok, `763` steps @ `B=128, T=512`, `lr_muon=3e-3, lr_adamw=1.5e-3`, exact identical `35.2 / 25.0 / 25.0 / 14.8` domain mix, `torch.compile(fullgraph=True)`) bake-off directly on top of crowned **Arm A2 (`M0_a2_ctrl`)**, testing 4 new zero-shock / zero-FLOP mechanisms:
+- **Free-Slot Orbital Covalent Attention (`--use-oca-freeslot`, `OCA-v1`):** Populates all 5 already-allocated zero-padding slots of `_gaussian_lens_sdpa` (`D+8 = 72`) with 2D Hamiltonian energy-level resonance $-\frac{\beta_i}{2}\|\boldsymbol{\epsilon}_i - \boldsymbol{\epsilon}_j\|_2^2$ and 2-channel valence salience $\boldsymbol{\gamma}_i \cdot \mathbf{s}_j$ (`0.00%` extra SDPA FLOPs, `+0.285%` params, `0.000e+00` Step-0 parity).
+- **Zero-FLOP Loop-Conditioned MoE Router Bias (`--use-loop-moe-bias`):** Learned bounded per-loop-pass router bias `2 * tanh(alpha_loop_router_biases[r, l])` added before top-k selection & softmax STE (`0.00%` extra FLOPs, `0.000e+00` Step-0 parity).
+- **Zero-Shock `Canon-D` (`--attach-canon-d`):** Chunk-growable `K=4` causal depthwise short-conv inside `SharedQuatHub` (completing Canon-ABCD, `0.000e+00` Step-0 parity).
+- **0%-GPU-FLOP Online Semantic Packing (`--iclm-pack`, `build_iclm_packed_sequences`):** Fast CPU rare-token inverted-index nearest-neighbor topical chaining over buffered docs before chunking (exact bit-for-bit token & EOD conservation, `0.00%` GPU FLOPs/VRAM).
+
+| Arm (`50M` BPE tok cold-start, `d=512`) | `25M` Mid `R3` Loss / BPB | **Final `50M` `R2 / R3 / R4` BPB** | **`R3` Loss (`Δ vs M0`)** | Math / Code / Web / Sci `R3` BPB | **160-Prompt OOD (`R2 / R3 / R4` Acc · `R3` NLL)** | Steady `tok/s` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **A0:** Baseline `RingGQA + Spin(4)` *(prior ref)* | — | `— / 1.1294 / —` | `2.4061` (`+60.4 mnat`) | `1.330 / 0.495 / 1.449 / 1.243` | `— / 4.37% / — · 2.623` | — |
+| **M0:** Crowned Arm A2 Control (`exp11-m0`) | `2.6819` / `1.2562` | `1.1024 / 1.1014 / 1.1053` | `2.3457` *(base)* | `1.305 / 0.477 / 1.410 / 1.214` | `5.62% / 4.37% / 2.50% · 2.550` | `234.2k` |
+| **M1:** `+ Free-Slot OCA-v1 + Loop-MoE` (`~0%F`) | `2.6473` / `1.2402` | `1.1009 / 1.0994 / 1.1023` | `2.3414` (`-4.3 mnat`) | `1.305 / 0.474 / 1.403 / 1.216` | **`6.87% / 7.50% / 6.87%`** · `2.459` | `227.7k` |
+| **M2:** `100% Spin4 + Canon-D + PLE128 + SkipEngram` | `2.6751` / `1.2530` | `1.1041 / 1.1026 / 1.1052` | `2.3485` (`+2.8 mnat`) | `1.308 / 0.478 / 1.408 / 1.217` | `6.87% / 6.87% / 6.25% · 2.439` | `218.5k` |
+| **M3b:** `+ 0%-FLOP Online ICLM Packing` | `2.6307` / `1.2312` | `1.0882 / 1.0868 / 1.0909` | `2.3148` (`-30.9 mnat`) | `1.295 / 0.470 / 1.388 / 1.194` | `3.12% / 3.75% / 4.37% · 2.454` | `233.0k` |
+| **M4:** `+ SharedQuatHub k_hub=4 + Eigen-SWA` | `2.6595` / `1.2457` | `1.0981 / 1.0968 / 1.1001` | `2.3359` (`-9.8 mnat`) | `1.299 / 0.475 / 1.404 / 1.210` | `6.87% / 6.25% / 5.00%` · **`2.386`** | `224.1k` |
+| **S2:** `ICLM + OCA-v1 + LoopMoE + Hub4 + SWA` | `2.6266` / `1.2292` | `1.0849 / 1.0826 / 1.0854` | `2.3069` (`-38.8 mnat`) | `1.294 / 0.471 / 1.372 / 1.194` | `3.12% / 4.37% / 5.62%` *(logic `15.6%`!)* | `215.3k` |
+| **S1:** **`ICLM + OCA-v1 + LoopMoE + Eigen-SWA`** *(Champion)* | **`2.5840` / `1.2096`** | **`1.0763 / 1.0749 / 1.0777`** | **`2.2910`** (**`-54.7 mnat`**) | **`1.292 / 0.467 / 1.353 / 1.188`** | `3.75% / 1.87% / 1.25%` *(arith_s1 `1.62`)* | **`223.1k`** |
+
+- **138% Super-Additive OCA-v1 × ICLM Synergy:** `S1` hit `2.2940` (`1.0768 BPB`, `ppl 9.91`) pre-SWA (`-51.7 mnat` vs `-35.2 mnat` linear sum of `M3b` + `M1` = **`+16.5 mnat` pure synergy**) and **`2.2910` (`1.0749 BPB`, `ppl 9.88`, `-54.7 mnat` / `-26.5 mBPB` vs `M0`, `-115.1 mnat` / `-54.5 mBPB` vs `A0`)** post-SWA in `5.3 min` at `~0%` extra FLOPs (`M_FLOP = 1.12×` vs `M0`, ReiShI Gen-6 cumulative `M_FLOP = 8.71×`, `M_wallclock = 48.4×`). Topically chained documents give `OCA-v1`'s 2D Hamiltonian energy bands cross-document shared concepts to bond over.
+- **Cold-Start Safety Guard (`INC-0002`):** `train_cpt.py` now rejects `--select-max-nll < ln(vocab_size) + 2.0` under `--from-scratch` after `M3` (`select_max_nll=10.5` vs initial uniform CE `11.09`) exposed a vocabulary self-censoring trap on Step 1.
+
 ## Future Research Specs
 - [`COMPUTE_MULTIPLIERS_ANALYSIS.md`](COMPUTE_MULTIPLIERS_ANALYSIS.md) — Live component FLOP/wall-clock/ΔCE attribution and micro-FLOP/attention compute-multiplier roadmap.
 - [`ORBITAL_COVALENT_ATTENTION.md`](ORBITAL_COVALENT_ATTENTION.md) — $\mathrm{Cl}_{4,0}$-native Hamiltonian energy-resonance + $O(T)$ distributive geometric-product covalent bond attention spec (`OCA-v1 → v3`).

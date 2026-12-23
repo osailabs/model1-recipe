@@ -134,6 +134,7 @@ class BatchedMuonAdamW(torch.optim.Optimizer):
             "mhc_dyn_alpha",
             "diff_lambda",
             "canon_b_alpha",
+            "canon_d_alphas",
             "loc_canon_alpha",
             "tau_surp",
         )

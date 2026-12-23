@@ -2485,6 +2485,156 @@ def test_infinite_six_axis_zero_shock_growth_unroll_and_fp8_flag(tmp_path: Path)
     assert float((lg_unrolled - lg_rel2).abs().max().item()) < 1e-5
 
 
+def test_exp0011_oca_freeslot_canon_d_loop_moe_bias_zero_shock_and_growth(tmp_path: Path) -> None:
+    """Verify 0.0 Step-0 parity, Step-1 grads, growth axes & roundtrip for EXP-0011 hooks."""
+    torch = pytest.importorskip("torch")
+    from experiments.seed_v0_cpt.model import SeedV0Budget, SeedV0Config, SeedV0Model
+    from experiments.seed_v0_cpt.optim import BatchedMuonAdamW
+
+    torch.manual_seed(17)
+    cfg = SeedV0Config(
+        vocab_size=256,
+        d_vocab=16,
+        n_vocab_rings=1,
+        n_rings=2,
+        d_ring=32,
+        n_heads=4,
+        n_kv_heads=2,
+        n_head_groups=2,
+        k_hub=2,
+        d_hub=16,
+        n_experts=4,
+        active_k=1,
+        d_exp=16,
+        max_seq_len=32,
+        mlp_mode="quat_gp",
+        moe_every=1,
+        n_preamble=1,
+        n_core=2,
+        n_coda=1,
+        n_loops=2,
+        max_loop_adapters=3,
+        use_value_residual=True,
+        use_pin4_norm=True,
+        n_spin4_heads=2,
+        attn_gate_mode="headwise",
+        use_canon_conv=True,
+        use_canon_b=True,
+        use_key_residual=True,
+        use_diff_attn=True,
+        use_cross_loop_attn=True,
+        use_gaussian_lens=True,
+    )
+    model = SeedV0Model(cfg, budget=SeedV0Budget.unlimited())
+    model.activate_all_rings_()
+    model.eval()
+    x = torch.randint(0, 256, (2, 16), dtype=torch.long)
+    y = torch.randint(0, 256, (2, 16), dtype=torch.long)
+
+    with torch.no_grad():
+        lg_base, _ = model(x, return_logits=True, n_loops=2)
+    assert lg_base is not None
+
+    # 1. Attach Free-Slot OCA-v1, Canon-D, and Loop-Conditioned MoE Router Bias zero-shock
+    assert model.attach_oca_freeslot_() > 0
+    assert model.attach_canon_d_(kernel_size=4) > 0
+    assert model.attach_loop_moe_bias_() > 0
+    with torch.no_grad():
+        lg_att, _ = model(x, return_logits=True, n_loops=2)
+    assert lg_att is not None
+    drift_att = float((lg_base - lg_att).abs().max().item())
+    assert drift_att < 1e-5, f"Expected exact Step-0 zero-shock attach, got drift={drift_att}"
+
+    # 2. Verify Step-1 gradients wake up immediately for all 3 hooks (no 0*0 dead saddles)
+    model.train()
+    opt = BatchedMuonAdamW(model, lr_muon=1e-2, lr_adamw=1e-2, cautious_wd=True, use_normuon=True)
+    _, loss = model(x, y, return_logits=False, n_loops=2)
+    assert loss is not None and torch.isfinite(loss)
+    loss.backward()
+
+    has_oca_res_grad = any(
+        p.grad is not None and float(p.grad.abs().max().item()) > 0.0
+        for n, p in model.named_parameters()
+        if "alpha_oca_res" in n
+    )
+    has_oca_sal_grad = any(
+        p.grad is not None and float(p.grad.abs().max().item()) > 0.0
+        for n, p in model.named_parameters()
+        if "alpha_oca_sal" in n
+    )
+    has_canon_d_grad = any(
+        p.grad is not None and float(p.grad.abs().max().item()) > 0.0
+        for n, p in model.named_parameters()
+        if "canon_d_alphas" in n
+    )
+    has_lmb_grad = any(
+        p.grad is not None and float(p.grad.abs().max().item()) > 0.0
+        for n, p in model.named_parameters()
+        if "alpha_loop_router_biases" in n
+    )
+    assert has_oca_res_grad and has_oca_sal_grad, "OCA-v1 gates must get non-zero Step-1 grads"
+    assert has_canon_d_grad, "Canon-D gates must get non-zero Step-1 grads"
+    assert has_lmb_grad, "Loop-MoE router biases must get non-zero Step-1 STE grads"
+    opt.step()
+    opt.zero_grad()
+
+    # 3. Verify all growth operators stay zero-shock after hooks are active & non-zero
+    model.eval()
+    with torch.no_grad():
+        lg_pre_grow, _ = model(x, return_logits=True, n_loops=2)
+    assert model.grow_width_(1, optimizer=opt)
+    assert model.grow_heads_(1, optimizer=opt)
+    assert model.grow_hub_(1, optimizer=opt)
+    assert model.add_experts_(2, optimizer=opt) > 0
+    assert model.grow_depth_("core", 1, optimizer=opt)
+    assert model.grow_loop_adapters_(1, optimizer=opt) == 1
+    with torch.no_grad():
+        lg_post_grow, _ = model(x, return_logits=True, n_loops=2)
+    assert lg_pre_grow is not None and lg_post_grow is not None
+    drift_grow = float((lg_pre_grow - lg_post_grow).abs().max().item())
+    assert drift_grow < 1e-4, f"Growth parity violated with EXP-0011 hooks: drift={drift_grow}"
+
+    # 4. SafeTensors save/load roundtrip preserves exact logits
+    ckpt_dir = tmp_path / "exp0011_ckpt"
+    model.save_safetensors_dir(ckpt_dir, tag="exp11", stage="test", tokens_seen=64, step=1)
+    reloaded, _ = SeedV0Model.load_safetensors_dir(ckpt_dir, load_engrams=False)
+    reloaded.eval()
+    with torch.no_grad():
+        lg_rel, _ = reloaded(x, return_logits=True, n_loops=2)
+    assert lg_rel is not None
+    assert float((lg_post_grow - lg_rel).abs().max().item()) < 1e-5
+
+
+def test_iclm_semantic_packing_coherence_and_bounds() -> None:
+    """Verify build_iclm_packed_sequences groups topically related docs into same seq_len windows."""
+    pytest.importorskip("torch")
+    from experiments.seed_v0_cpt.mtp import build_iclm_packed_sequences
+
+    eod_id = 999
+    # 4 distinct topics, 8 short docs each (length 20), interleaved randomly
+    docs: list[list[int]] = []
+    for rep in range(8):
+        for topic in range(4):
+            base = 1000 + topic * 50
+            # Shared topic-specific rare tokens + common filler tokens
+            doc = [10, 20, 30] + [base + k for k in range(10)] + [base + 10 + rep, 40, 50]
+            docs.append(doc)
+
+    packed, leftovers = build_iclm_packed_sequences(docs, seq_len=64, eod_id=eod_id)
+    assert len(packed) >= 6
+    assert all(len(ch) == 65 for ch in packed)
+    assert len(leftovers) <= 16
+
+    # Measure intra-chunk topic purity: most chunks should contain mostly 1 topic!
+    pure_chunks = 0
+    for ch in packed:
+        topics = {(t - 1000) // 50 for t in ch if 1000 <= t < 1200}
+        if len(topics) == 1:
+            pure_chunks += 1
+    assert pure_chunks >= len(packed) - 3, f"Expected strong topical clustering, got {pure_chunks}/{len(packed)} pure"
+
+
+
 
 
 
