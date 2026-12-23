@@ -236,6 +236,11 @@ def main() -> int:
                 if sdir.exists():
                     src_paths.append(str(sdir))
     env["PYTHONPATH"] = os.pathsep.join(src_paths)
+    # Persist TorchInductor FX graph cache across identical-shape R0/R1 arms (~60 min saved!)
+    ind_cache = args.base_dir / "inductor_cache"
+    ind_cache.mkdir(parents=True, exist_ok=True)
+    env["TORCHINDUCTOR_FX_GRAPH_CACHE"] = "1"
+    env["TORCHINDUCTOR_CACHE_DIR"] = str(ind_cache)
 
     scoreboard_path = args.base_dir / "ab_scoreboard.json"
     scoreboard: dict[str, Any] = (
@@ -298,6 +303,9 @@ def main() -> int:
                 "--compile",
                 "--eval-every",
                 "400",
+                "--max-val-regression",
+                "0",
+                "--no-hf-push",
                 "--eval-reasoning",
                 "--seed",
                 "42",
@@ -375,6 +383,7 @@ def main() -> int:
                 "--compile",
                 "--eval-every",
                 "400",
+                "--no-hf-push",
                 "--eval-reasoning",
                 "--seed",
                 "42",
