@@ -738,12 +738,13 @@ class StreamingParquetTokenLoader:
         return True
 
     def _serve_disk_memmap_cache(self) -> bool:
-        """Build once and serve non-curriculum HF dev corpora (e.g. TinyStories) from uint16 memmap.
+        """Build once and serve HF dev corpora (`tinystories`/`primer`) from uint16 disk memmap.
 
-        Eliminates per-epoch Parquet decoding, Python GIL contention, and repeated Best-Fit packing
-        so Blackwell GPUs stay 99% saturated at <2% CPU overhead.
+        Supports both flat (`curriculum_tiers=False`) and tier-stratified (`curriculum_tiers=True`)
+        caches with per-tier shuffled ring cursors, eliminating per-epoch Parquet decoding, Python
+        GIL contention, and repeated Best-Fit packing so Blackwell GPUs stay 99% saturated.
         """
-        if self.is_local or self.curriculum_tiers or self.dataset not in ("tinystories", "primer"):
+        if self.is_local or self.dataset not in ("tinystories", "primer"):
             return False
 
         import hashlib
@@ -755,10 +756,180 @@ class StreamingParquetTokenLoader:
             f"{self.dataset}|{self.repo_id}|{','.join(self.train_shards)}|"
             f"v={self.tokenizer.vocab_size}|s={self.seq_len}|p={int(self.pack_docs)}"
         )
+        if self.curriculum_tiers:
+            key_src += "|tiers=1"
         key_hash = hashlib.blake2b(key_src.encode("utf-8"), digest_size=8).hexdigest()
         cache_root = self.cache_dir / "packed_memmap"
         cache_root.mkdir(parents=True, exist_ok=True)
         dt_np = np.uint16 if self.tokenizer.vocab_size <= 65536 else np.int32
+
+        if self.curriculum_tiers:
+            manifest_path = cache_root / f"{self.dataset}_{key_hash}_tiers.json"
+            if not manifest_path.exists():
+                eod = self.tokenizer.eod_id
+                chunk_len = self.seq_len + 1
+                t0 = time.perf_counter()
+                print(
+                    f"  [MEMMAP] Building one-time tier-stratified Best-Fit token cache for {self.dataset} "
+                    f"({len(self.train_shards)} shards) -> {manifest_path.name} ...",
+                    flush=True,
+                )
+                docs_by_tier: dict[str, list[list[int]]] = {}
+                for sh in self.train_shards:
+                    if self._stop.is_set():
+                        return True
+                    local_path = hf_hub_download(
+                        repo_id=self.repo_id,
+                        repo_type="dataset",
+                        filename=sh,
+                        cache_dir=str(self.cache_dir),
+                    )
+                    pf = pq.ParquetFile(local_path)
+                    cols = pf.schema_arrow.names
+                    text_col = "text" if "text" in cols else cols[0]
+                    has_tier = "difficulty_tier" in cols
+                    read_cols = [text_col, "difficulty_tier"] if has_tier else [text_col]
+                    for rg_i in range(pf.num_row_groups):
+                        if self._stop.is_set():
+                            return True
+                        tbl = pf.read_row_group(rg_i, columns=read_cols)
+                        texts = tbl.column(0).to_pylist()
+                        tiers = tbl.column(1).to_pylist() if has_tier else None
+                        valid_t: list[str] = []
+                        valid_l: list[str] = []
+                        for idx_r, v in enumerate(texts):
+                            if isinstance(v, str) and v:
+                                valid_t.append(v)
+                                valid_l.append(str(tiers[idx_r]) if tiers is not None else "ALL")
+                        for b0 in range(0, len(valid_t), 4096):
+                            enc = self.tokenizer.encode_ordinary_batch(
+                                valid_t[b0 : b0 + 4096], num_threads=self.tok_threads
+                            )
+                            for ids, tr_lbl in zip(enc, valid_l[b0 : b0 + 4096], strict=True):
+                                if ids:
+                                    docs_by_tier.setdefault(tr_lbl, []).append(ids)
+
+                rng_pack = np.random.default_rng(self.seed)
+                tier_files: dict[str, str] = {}
+                total_seqs = 0
+                total_mb = 0.0
+                for tr_lbl in sorted(docs_by_tier.keys()):
+                    id_lists = docs_by_tier[tr_lbl]
+                    order_d = rng_pack.permutation(len(id_lists))
+                    id_lists = [id_lists[int(i)] for i in order_d]
+                    if self.pack_docs:
+                        seqs, leftovers = build_best_fit_packed_sequences(
+                            id_lists, seq_len=self.seq_len, eod_id=eod
+                        )
+                        if leftovers:
+                            flat_r: list[int] = []
+                            for it in leftovers:
+                                flat_r.extend(it)
+                                flat_r.append(eod)
+                            for k in range(len(flat_r) // chunk_len):
+                                seqs.append(flat_r[k * chunk_len : (k + 1) * chunk_len])
+                    else:
+                        flat_r = []
+                        for it in id_lists:
+                            flat_r.extend(it)
+                            flat_r.append(eod)
+                        seqs = [
+                            flat_r[k * chunk_len : (k + 1) * chunk_len]
+                            for k in range(len(flat_r) // chunk_len)
+                        ]
+                    if not seqs:
+                        continue
+                    mat_t = np.asarray(seqs, dtype=dt_np)
+                    mat_t = np.ascontiguousarray(mat_t[rng_pack.permutation(mat_t.shape[0])])
+                    safe_lbl = "".join(c if c.isalnum() or c in "-_" else "_" for c in tr_lbl)
+                    fn_t = f"{self.dataset}_{key_hash}_tier_{safe_lbl}.npy"
+                    dst_t = cache_root / fn_t
+                    tmp_t = cache_root / f"{dst_t.stem}.tmp.{threading.get_ident()}.npy"
+                    np.save(tmp_t, mat_t)
+                    tmp_t.replace(dst_t)
+                    tier_files[tr_lbl] = fn_t
+                    total_seqs += int(mat_t.shape[0])
+                    total_mb += dst_t.stat().st_size / 1e6
+                if not tier_files:
+                    return False
+                tmp_m = cache_root / f"{manifest_path.stem}.tmp.{threading.get_ident()}.json"
+                tmp_m.write_text(json.dumps({"tiers": tier_files}, indent=2), encoding="utf-8")
+                tmp_m.replace(manifest_path)
+                print(
+                    f"  [MEMMAP] Cached {total_seqs:,} tier-packed sequences "
+                    f"({total_seqs * self.seq_len / 1e6:.1f}M tok, {total_mb:.1f} MB, "
+                    f"tiers={sorted(tier_files.keys())}) in {time.perf_counter() - t0:.1f}s",
+                    flush=True,
+                )
+            else:
+                print(f"  [MEMMAP] Reusing tier-stratified token cache: {manifest_path.name}", flush=True)
+
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            tier_mmaps: dict[str, np.ndarray] = {}
+            for tr_lbl, fn_t in sorted((manifest.get("tiers") or {}).items()):
+                p_t = cache_root / fn_t
+                if p_t.exists():
+                    mm_t = np.load(p_t, mmap_mode="r")
+                    if mm_t.shape[0] > 0:
+                        tier_mmaps[tr_lbl] = mm_t
+            if not tier_mmaps:
+                return False
+
+            eod = self.tokenizer.eod_id
+            tier_names = sorted(tier_mmaps.keys())
+            np_rng = np.random.default_rng(self.seed)
+            perms: dict[str, np.ndarray] = {
+                tn: np_rng.permutation(int(tier_mmaps[tn].shape[0])) for tn in tier_names
+            }
+            cursors: dict[str, int] = {tn: 0 for tn in tier_names}
+            emitted = 0
+            while not self._stop.is_set():
+                prog = min(1.0, float(emitted) / float(self.total_batches_hint))
+                weights = np.array(
+                    [
+                        tier_mmaps[tn].shape[0] * self._tier_keep_prob(tn, prog)
+                        for tn in tier_names
+                    ],
+                    dtype=np.float64,
+                )
+                w_sum = float(weights.sum())
+                probs = (weights / w_sum) if w_sum > 0 else np.full(len(tier_names), 1.0 / len(tier_names))
+                counts = np_rng.multinomial(self.batch_size, probs)
+                parts: list[np.ndarray] = []
+                for tn, cnt_i in zip(tier_names, counts, strict=True):
+                    need = int(cnt_i)
+                    if need <= 0:
+                        continue
+                    mm_t = tier_mmaps[tn]
+                    n_t = int(mm_t.shape[0])
+                    chosen: list[np.ndarray] = []
+                    while need > 0:
+                        rem = n_t - cursors[tn]
+                        if rem <= 0:
+                            perms[tn] = np_rng.permutation(n_t)
+                            cursors[tn] = 0
+                            rem = n_t
+                        take = min(need, rem)
+                        idx_slice = perms[tn][cursors[tn] : cursors[tn] + take]
+                        cursors[tn] += take
+                        chosen.append(np.asarray(mm_t[idx_slice], dtype=np.int64))
+                        need -= take
+                    parts.append(chosen[0] if len(chosen) == 1 else np.concatenate(chosen, axis=0))
+                arr64 = np.concatenate(parts, axis=0)
+                np_rng.shuffle(arr64, axis=0)
+                xb = arr64[:, :-1].copy()
+                yb = arr64[:, 1:].copy()
+                if self.mask_eod_cross_doc:
+                    yb[xb == eod] = -100
+                emitted += 1
+                while not self._stop.is_set():
+                    try:
+                        self._queue.put((xb, yb), timeout=0.5)
+                        break
+                    except queue.Full:
+                        continue
+            return True
+
         npy_path = cache_root / f"{self.dataset}_{key_hash}.npy"
 
         if not npy_path.exists():
@@ -1019,33 +1190,41 @@ def build_dev_eval_batch(
     _, val_shards, is_local, repo_id = _discover_dev_shards(
         dataset=dataset, primer_dir=primer_dir, primer_repo=primer_repo
     )
-    local_path = (
-        val_shards[0]
-        if is_local
-        else hf_hub_download(
-            repo_id=repo_id,
-            repo_type="dataset",
-            filename=val_shards[0],
-            cache_dir=str(cache_dir),
-        )
-    )
-    texts = _read_parquet_texts(local_path, max_rows=2000)
-    eod = tokenizer.eod_id
-    chunk_len = seq_len + 1
-    toks: list[int] = []
-    n_bytes = 0
-    for text, ids in zip(texts, tokenizer.encode_ordinary_batch(texts, num_threads=8), strict=False):
-        if not ids:
-            continue
-        toks.extend(ids)
-        toks.append(eod)
-        n_bytes += len(text.encode("utf-8")) + 2
-        if len(toks) >= eval_tokens + chunk_len:
-            break
-    n_seq = max(1, len(toks) // chunk_len)
-    mat = np.asarray(toks[: n_seq * chunk_len], dtype=np.int64).reshape(n_seq, chunk_len)
-    bpt = float(n_bytes) / max(1.0, float(len(toks)))
-    return {dataset: (mat, bpt)}
+    def _pack_eval_shards(shards: list[str]) -> tuple[np.ndarray, float]:
+        texts: list[str] = []
+        for sh in shards:
+            lp = (
+                sh
+                if is_local
+                else hf_hub_download(
+                    repo_id=repo_id,
+                    repo_type="dataset",
+                    filename=sh,
+                    cache_dir=str(cache_dir),
+                )
+            )
+            texts.extend(_read_parquet_texts(lp, max_rows=2000))
+        eod = tokenizer.eod_id
+        chunk_len = seq_len + 1
+        toks: list[int] = []
+        n_bytes = 0
+        for text, ids in zip(texts, tokenizer.encode_ordinary_batch(texts, num_threads=8), strict=False):
+            if not ids:
+                continue
+            toks.extend(ids)
+            toks.append(eod)
+            n_bytes += len(text.encode("utf-8")) + 2
+            if len(toks) >= eval_tokens + chunk_len:
+                break
+        n_seq = max(1, len(toks) // chunk_len)
+        mat = np.asarray(toks[: n_seq * chunk_len], dtype=np.int64).reshape(n_seq, chunk_len)
+        bpt = float(n_bytes) / max(1.0, float(len(toks)))
+        return mat, bpt
+
+    out: dict[str, tuple[np.ndarray, float]] = {dataset: _pack_eval_shards([val_shards[0]])}
+    if dataset == "primer" and len(val_shards) > 1:
+        out[f"{dataset}_v1_1"] = _pack_eval_shards(val_shards[1:])
+    return out
 
 
 @torch.no_grad()
@@ -3034,6 +3213,11 @@ def main() -> int:
             val_r2_swa = evaluate_domains(model, eval_data, device=device, n_loops=2, loop_plan_fn=loop_plan_fn)
             val_r3_swa = evaluate_domains(model, eval_data, device=device, n_loops=3, loop_plan_fn=loop_plan_fn)
             val_r4_swa = evaluate_domains(model, eval_data, device=device, n_loops=4, loop_plan_fn=loop_plan_fn)
+            dev_r3_swa = (
+                evaluate_domains(model, primer_eval_data, device=device, n_loops=3, loop_plan_fn=loop_plan_fn)
+                if primer_eval_data is not None
+                else None
+            )
             val_ouro_swa = (
                 evaluate_ouro_adaptive(
                     model,
@@ -3062,6 +3246,7 @@ def main() -> int:
                 else 0.0
             )
             ouro_str = f" | OURO={val_ouro_swa.get('mean')}" if val_ouro_swa is not None else ""
+            dev_swa_str = f" | dev_R3={dev_r3_swa.get('mean')}" if dev_r3_swa is not None else ""
             reas_str = (
                 " | REAS="
                 + "/".join(f"{k}:{v['mean']['acc']:.1f}%" for k, v in reasoning_swa.items())
@@ -3071,7 +3256,7 @@ def main() -> int:
             print(
                 f"  [EIGEN-SWA APPLIED t={final_elapsed:.1f}s peak={peak_gb:.2f}GB] stats={swa_stats} | "
                 f"R2={val_r2_swa.get('mean')} | R3={val_r3_swa.get('mean')} | R4={val_r4_swa.get('mean')}"
-                f"{ouro_str}{reas_str}",
+                f"{dev_swa_str}{ouro_str}{reas_str}",
                 flush=True,
             )
             swa_rec: dict[str, Any] = {
@@ -3082,6 +3267,8 @@ def main() -> int:
                 "val_r3_swa": val_r3_swa,
                 "val_r4_swa": val_r4_swa,
             }
+            if dev_r3_swa is not None:
+                swa_rec["dev_r3_swa"] = dev_r3_swa
             if val_ouro_swa is not None:
                 swa_rec["val_ouro_swa"] = val_ouro_swa
             if reasoning_swa is not None:
