@@ -756,8 +756,16 @@ def main() -> None:
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                 # 1. Grounded Prefix-LM VLM CE (100% shared trunk!)
-                hv_mm, _ = omni.forward_vlm_prefix_lm(model, imgs, mm_ids, n_loops=args.n_loops)
+                # Because Prefix-LM blocks visual tokens `1..n_vis` from seeing any text tokens,
+                # `h_trunk_mm[:, 1:1+n_vis, :]` IS the exact leak-free online visual encoding!
+                hv_mm, h_trunk_mm = omni.forward_vlm_prefix_lm(model, imgs, mm_ids, n_loops=args.n_loops)
                 loss_vlm = chunked_linear_ce(hv_mm, model._lm_head_weight(), mm_tgt, ignore_index=-100)
+                z_vis_online = omni.state_proj(h_trunk_mm[:, 1 : 1 + n_vis_tokens, :])
+
+                # Lightweight anti-collapse diversity floor on shared-trunk visual states
+                zv_p = F.normalize(z_vis_online.float().mean(dim=1), dim=-1, eps=1e-6)
+                off_m = ~torch.eye(zv_p.shape[0], dtype=torch.bool, device=device)
+                loss_decorr = F.relu((zv_p @ zv_p.t())[off_m] - 0.20).square().mean()
 
                 # 2. Single EMA target image encoding reused by Multi-Block I-JEPA + Cross-Modal JEPA!
                 with torch.no_grad():
@@ -774,12 +782,14 @@ def main() -> None:
                     txt_ids,
                     txt_mask,
                     n_loops=args.n_loops,
+                    cached_z_vis_online=z_vis_online,
                     cached_z_vis_ema=z_vis_ema,
                 )
                 total_loss = (
                     float(args.w_vlm_ce) * loss_vlm
                     + float(args.w_ijepa) * loss_ij
                     + float(args.w_xmodal) * loss_cm
+                    + 0.5 * loss_decorr
                 )
 
                 # 3. True LeCun World-Model State-Transition JEPA `(img_before, action) -> z(img_after)`!
