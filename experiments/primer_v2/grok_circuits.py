@@ -405,12 +405,16 @@ def make_grok_group_sym_seed(
                 seq = cand
                 break
         state = _D4_ELEMENTS["identity"]
-        trace_lines = ["Start with corners (top-left=North, top-right=East, bottom-right=South, bottom-left=West)."]
         corner_labels = ("North", "East", "South", "West")
+        slot_pos = ("top-left", "top-right", "bottom-right", "bottom-left")
+
+        def _fmt_d4(st_t: tuple[int, int, int, int]) -> str:
+            return ", ".join(f"{slot_pos[k]}={corner_labels[st_t[k]]}" for k in range(4))
+
+        trace_lines = [f"Start: {_fmt_d4(state)}."]
         for si, mv in enumerate(seq, 1):
             state = compose_perm(state, _D4_ELEMENTS[mv])
-            cur_l = ", ".join(corner_labels[c] for c in state)
-            trace_lines.append(f"Step {int_to_english(si)}: apply {mv} ({_D4_DESC[mv]}) -> corners become ({cur_l}).")
+            trace_lines.append(f"Step {int_to_english(si)}: apply {mv} ({_D4_DESC[mv]}) -> {_fmt_d4(state)}.")
         ans_name = _D4_PERM_TO_NAME[state]
         distractors = [k for k in all_names if k != ans_name]
         # Note non-commutativity when 2 moves don't commute
@@ -1120,12 +1124,12 @@ def make_grok_graph_bind_seed(
 # Family 6: Positional Base-b Packing & Carry Propagation (`grok_carry_base`)
 # ===========================================================================
 
-_PACK_ITEMS: tuple[tuple[str, str, str, str], ...] = (
-    ("brass rivets", "pouch", "tray", "crate"),
-    ("honey biscuits", "sleeve", "tin", "hamper"),
-    ("glass marbles", "cup", "box", "chest"),
-    ("cedar-free oak pegs", "bundle", "rack", "cart"),
-    ("silver buttons", "card", "drawer", "trunk"),
+_PACK_ITEMS: tuple[tuple[str, str, str, str, str], ...] = (
+    ("brass rivets", "pouch", "pouches", "tray", "trays"),
+    ("honey biscuits", "sleeve", "sleeves", "tin", "tins"),
+    ("glass marbles", "cup", "cups", "box", "boxes"),
+    ("oak pegs", "bundle", "bundles", "rack", "racks"),
+    ("silver buttons", "card", "cards", "drawer", "drawers"),
 )
 
 
@@ -1160,8 +1164,7 @@ def make_grok_carry_base_seed(
 
     name = rng.choice(_V2_NAMES)
     place = rng.choice(_V2_PLACES)
-    item, c1, c2, _c3 = rng.choice(_PACK_ITEMS)
-    item = item.replace("cedar-free ", "")
+    item, c1, c1p, c2, c2p = rng.choice(_PACK_ITEMS)
     opening = rng.choice(_V2_OPENINGS)
     digit_rule = (
         "CRITICAL RULE: Write EVERY number as English words and include ZERO numeric digits (0-9) anywhere in the text. "
@@ -1178,14 +1181,13 @@ def make_grok_carry_base_seed(
         tot = a + b
         t2, r = divmod(tot, base * base)
         t1, t0 = divmod(r, base)
-        # Ask for the exact number of middle-tier containers (c1) or top-tier containers (c2) after all carries!
         ask_tier = rng.choice(["crates", "trays", "loose"])
         if ask_tier == "crates":
             ans_int = t2
-            q_label = f"full {c2}s (each holding {int_to_english(base * base)} {item})"
+            q_label = f"full {c2p} (each holding {int_to_english(base * base)} {item})"
         elif ask_tier == "trays":
             ans_int = t1
-            q_label = f"remaining {c1}s (each holding {int_to_english(base)} {item})"
+            q_label = f"remaining {c1p} (each holding {int_to_english(base)} {item})"
         else:
             ans_int = t0
             q_label = f"loose single {item}"
@@ -1196,13 +1198,13 @@ def make_grok_carry_base_seed(
         prompt = (
             f"Write a crystal-clear plain-English carry-propagation story lesson (210-320 words) at {place} where "
             f"{name} packs {item} in base-{int_to_english(base)} containers: {int_to_english(base)} loose {item} fill one {c1}, "
-            f"and {int_to_english(base)} {c1}s fill one {c2}.\n"
-            f"First shipment: {int_to_english(a2)} {c2}s, {int_to_english(a1)} {c1}s, and {int_to_english(a0)} loose.\n"
-            f"Second shipment: {int_to_english(b2)} {c2}s, {int_to_english(b1)} {c1}s, and {int_to_english(b0)} loose.\n"
-            f"Verified carry arithmetic:\n"
+            f"and {int_to_english(base)} {c1p} fill one {c2}.\n"
+            f"First shipment: {int_to_english(a2)} {c2p}, {int_to_english(a1)} {c1p}, and {int_to_english(a0)} loose.\n"
+            f"Second shipment: {int_to_english(b2)} {c2p}, {int_to_english(b1)} {c1p}, and {int_to_english(b0)} loose.\n"
+            f"Verified carry arithmetic (follow these exact numbers without changing them):\n"
             f"- Loose items: {int_to_english(a0)} + {int_to_english(b0)} = {int_to_english(a0 + b0)} -> carry {int_to_english(c0_carry)} {c1}, leave {int_to_english(rem0)} loose.\n"
-            f"- {c1}s: {int_to_english(a1)} + {int_to_english(b1)} + carry {int_to_english(c0_carry)} = {int_to_english(a1 + b1 + c0_carry)} -> carry {int_to_english(c1_carry)} {c2}, leave {int_to_english(rem1)} {c1}s.\n"
-            f"- {c2}s: {int_to_english(a2)} + {int_to_english(b2)} + carry {int_to_english(c1_carry)} = {int_to_english(t2)} {c2}s.\n"
+            f"- {c1p.capitalize()}: {int_to_english(a1)} + {int_to_english(b1)} + carry {int_to_english(c0_carry)} = {int_to_english(a1 + b1 + c0_carry)} -> carry {int_to_english(c1_carry)} {c2}, leave {int_to_english(rem1)} {c1p}.\n"
+            f"- {c2p.capitalize()}: {int_to_english(a2)} + {int_to_english(b2)} + carry {int_to_english(c1_carry)} = {int_to_english(t2)} {c2p}.\n"
             f"Question: After combining both shipments and repacking every full group of {int_to_english(base)}, how many {q_label} are there?\n"
             f"Verified Answer: {ans_str}.\n"
             f"{digit_rule}{opening} Explain each upward carry explicitly and end with:\n"
@@ -1218,20 +1220,38 @@ def make_grok_carry_base_seed(
             verify_meta={"expected": ans_str, "expected_word": ans_str, "distractors": distractors, "base": base, "a": a, "b": b, "holdout": holdout},
         )
 
-    # base_convert: convert a decimal integer to base-b and ask for exact base-b representation (T1/T2) or digit sum (T0)
+    # base_convert: build exact step-by-step repeated-division trace so the LLM NEVER hallucinates bad division!
     val = a + b
     digits = _to_base_digits(val, base)
+    div_steps_w: list[str] = []
+    div_steps_d: list[str] = []
+    cur_v = val
+    step_num = 1
+    while cur_v > 0:
+        q_v, r_v = divmod(cur_v, base)
+        div_steps_w.append(
+            f"Step {int_to_english(step_num)}: divide {int_to_english(cur_v)} by {int_to_english(base)} -> "
+            f"quotient {int_to_english(q_v)}, remainder {int_to_english(r_v)}."
+        )
+        div_steps_d.append(f"Step {step_num}: {cur_v} = {q_v} * {base} + {r_v} (remainder {r_v}).")
+        cur_v = q_v
+        step_num += 1
+
     if t == "T0":
         d_sum = sum(digits)
         ans_str = int_to_english(d_sum)
         distractors = [int_to_english(k) for k in range(1, d_sum + 5) if k != d_sum][:5]
         rep_words = ", ".join(int_to_english(d) for d in digits)
         prompt = (
-            f"Write a plain-English story lesson (200-300 words) at {place} where {name} packs {int_to_english(val)} {item} "
-            f"into groups of {int_to_english(base)} (and groups of {int_to_english(base * base)}).\n"
-            f"Repeated division by {int_to_english(base)} yields place counts (highest to lowest): {rep_words}.\n"
-            f"Sum of all container counts across places: {ans_str}.\n"
-            f"{digit_rule}{opening} Walk through each division-with-remainder clearly and end with:\n"
+            f"Write a crystal-clear plain-English story lesson (210-310 words) at {place} where {name} packs "
+            f"{int_to_english(val)} {item} into base-{int_to_english(base)} containers ({int_to_english(base)} per {c1}, "
+            f"{int_to_english(base * base)} per {c2}).\n"
+            f"Exact verified repeated division by {int_to_english(base)} (use ONLY these exact verified quotients and remainders):\n"
+            + "\n".join(div_steps_w)
+            + f"\nReading remainders from last to first gives place counts (highest to lowest): {rep_words}.\n"
+            f"Sum of those place counts: {' + '.join(int_to_english(d) for d in digits)} = {ans_str}.\n"
+            f"Question: What is the sum of the base-{int_to_english(base)} place counts?\n"
+            f"{digit_rule}{opening} Follow the verified division trace faithfully, verify by multiplying back, and end with:\n"
             f"Final Answer: {ans_str}\n{_V2_BANNED_HINT}"
         )
         vk = "pure_words"
@@ -1239,11 +1259,13 @@ def make_grok_carry_base_seed(
         rep_str = "".join(str(d) for d in digits)
         ans_str = rep_str
         distractors = []
+        expand_terms = " + ".join(f"{d}*{base}^{len(digits) - 1 - k}" for k, d in enumerate(digits))
         prompt = (
-            f"Write a clear base-conversion lesson (200-300 words) converting the decimal number {val} into base {base}.\n"
-            f"Show repeated division by {base}, read remainders from bottom to top to obtain {rep_str} (base {base}), "
-            f"and double-check by expanding back in powers of {base} to recover {val}.\n"
-            f"{opening} End with the exact base-{base} numeral on the final line:\n"
+            f"Write a clear base-conversion lesson (210-310 words) converting the decimal number {val} into base {base}.\n"
+            f"Exact verified division trace:\n" + "\n".join(div_steps_d) + "\n"
+            f"Reading remainders from bottom to top gives {rep_str} (base {base}).\n"
+            f"Check: {expand_terms} = {val}.\n"
+            f"{opening} Walk through each step cleanly and end with the exact base-{base} numeral on the final line:\n"
             f"Final Answer: {ans_str}\n{_V2_BANNED_HINT}"
         )
         vk = "exact_token"

@@ -414,19 +414,9 @@ def evaluate_grok_v2_suite(
 
 def load_seed_v0_checkpoint(ckpt_dir: Path, device: torch.device) -> SeedV0Model:
     """Load `SeedV0Model` + attached Engrams & PLE cleanly from a local SafeTensors checkpoint dir."""
-    from experiments.seed_v0_cpt.engram import EngramBank
     from experiments.seed_v0_cpt.model import SeedV0Model
-    from experiments.seed_v0_cpt.ple import PerLayerEmbeddingBank
 
-    model = SeedV0Model.from_safetensors(ckpt_dir, map_location=device)
-    engram_dir = ckpt_dir / "engrams"
-    if engram_dir.exists():
-        for jp in sorted(engram_dir.glob("*.json")):
-            bank = EngramBank.from_safetensors(engram_dir / jp.stem, map_location=device)
-            model.attach_engram_bank(bank)
-    if (ckpt_dir / "ple.safetensors").exists():
-        ple = PerLayerEmbeddingBank.from_safetensors(ckpt_dir, map_location=device)
-        model.attach_ple_bank(ple)
+    model, _meta = SeedV0Model.load_safetensors_dir(ckpt_dir, device=device, load_engrams=True)
     model.to(device).eval()
     return model
 

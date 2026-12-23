@@ -231,10 +231,11 @@ def _make_iq_sequence_seed(rng: random.Random, idx: int, tier: str) -> PrimerSee
 
     opening = rng.choice(_V2_OPENINGS)
     prompt = (
-        f"Write a sharp plain-English IQ pattern-induction walkthrough (220-340 words) finding the next number in:\n"
+        f"Write a sharp plain-English IQ pattern-induction walkthrough (230-350 words) finding the next number in:\n"
         f"{', '.join(map(str, shown))}, ?\n"
         f"Verified hidden rule: {expl}\n"
-        f"{opening} Show how a careful reasoner tests a simple hypothesis first (such as constant differences), "
+        f"{opening} MUST clearly state the full sequence `{', '.join(map(str, shown))}, ?` right near the beginning. "
+        f"Show how a careful reasoner tests a simple hypothesis first (such as constant differences), "
         f"notices why that fails, systematically uncovers the true generating rule, verifies it on EVERY visible term, "
         f"and ends with:\nFinal Answer: {ans}\n{_V2_BANNED_HINT}"
     )
@@ -921,7 +922,14 @@ def _make_detective_abduction_seed(rng: random.Random, idx: int, tier: str) -> P
     suspect_order = list(suspects)
     rng.shuffle(suspect_order)
     distractors = [s for s in suspects if s != culprit]
-    opening = rng.choice(_V2_OPENINGS)
+    mystery_opening = rng.choice(
+        (
+            "Open directly with the eerie physical discovery at the crime scene.",
+            "Open with the investigator examining the exact minute the lockbox was discovered empty.",
+            "Open with a sharp atmospheric detail of the rain, lamp light, or corridor clock at the venue.",
+            "Open mid-inspection as the investigator spots a tiny physical clue everyone else overlooked.",
+        )
+    )
     prompt = (
         f"Write a gripping, Sherlockian plain-English detective mystery AND full abductive-deductive solution (380-580 words).\n"
         f"Investigator: {detective}. Setting: {setting['venue']}. Missing item: {setting['artifact']} stolen from the "
@@ -940,7 +948,7 @@ def _make_detective_abduction_seed(rng: random.Random, idx: int, tier: str) -> P
         f"  3) {detective}'s Deduction (form competing hypotheses via abduction, test and eliminate the red herring "
         f"and the corroborated pair, expose the exact contradiction in {culprit}'s alibi, and tie the physical clue "
         f"to the timeline).\n"
-        f"{opening} End with the exact final line:\nFinal Answer: {culprit}\n{_V2_BANNED_HINT}"
+        f"{mystery_opening} End with the exact final line:\nFinal Answer: {culprit}\n{_V2_BANNED_HINT}"
     )
     return PrimerSeed(
         seed_id=f"det_abd_{tier}_{idx}",
