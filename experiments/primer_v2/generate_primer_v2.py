@@ -423,6 +423,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--recipe", type=str, default="v2_balanced", choices=sorted(RECIPES.keys()))
     p.add_argument("--fmath-catalog", type=Path, default=None, help="Path to openai_math_catalog.json")
     p.add_argument("--mix-pools", nargs="+", default=None, help="Mix existing pools (`dir:weight ...`) without running LLM")
+    p.add_argument(
+        "--batch-recipes",
+        nargs="+",
+        default=None,
+        help="Generate multiple named pools in ONE vLLM session (`name:recipe:target_bytes ...` saved under `--out-dir/<name>`)",
+    )
     p.add_argument("--model-id", type=str, default=DEFAULT_MODEL_ID)
     p.add_argument("--quantization", type=str, default=None, help="Optional vLLM quantization (e.g. fp8)")
     p.add_argument("--vllm-attn-backend", type=str, default="TRITON_ATTN")
@@ -439,6 +445,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--val-mod", type=int, default=50)
     p.add_argument("--verify-workers", type=int, default=16)
     p.add_argument("--seed", type=int, default=202611)
+    p.add_argument("--resume", action="store_true", help="Resume from existing train/val shards in --out-dir")
     p.add_argument("--audit-classifier", action="store_true")
     p.add_argument("--push-hf", action="store_true")
     p.add_argument("--public", action="store_true")
@@ -447,58 +454,19 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def main() -> int:
-    args = parse_args()
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-
-    # Fast modular pool-mixing mode (no GPU generation required!)
-    if args.mix_pools:
-        summary = mix_pools_to_dataset(
-            args.mix_pools,
-            args.out_dir,
-            target_bytes=int(args.target_bytes),
-            seed=int(args.seed),
-            rows_per_shard=int(args.rows_per_shard),
-        )
-        if args.audit_classifier:
-            tr_shards = sorted((args.out_dir / "data" / "train").glob("*.parquet"))
-            audit = run_diagnostic_classifier_audit(tr_shards, device="cuda")
-            summary["diagnostic_audit"] = audit
-            (args.out_dir / "primer_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-        print(json.dumps(summary, indent=2), flush=True)
-        if args.push_hf:
-            oid = push_primer_v2_to_hf(args.out_dir, repo_id=args.hf_repo, summary=summary, private=not args.public)
-            print(f">>> Pushed to {args.hf_repo} @ {oid[:10]}", flush=True)
-        return 0
-
-    fmath_cat = load_frontier_math_catalog(args.fmath_catalog) if args.fmath_catalog else None
-
-    if importlib.util.find_spec("vllm") is None:
-        raise RuntimeError("vllm is required for Primer v2 synthesis; run with /content/vllm_venv/bin/python")
-    os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-
-    print(
-        f"=== Primer v2 Synthesis | recipe={args.recipe} | model={args.model_id} | "
-        f"target={args.target_bytes/1e6:.1f}M B ===",
-        flush=True,
-    )
-    t_load = time.perf_counter()
-    gen = _VllmGeneratorV2(
-        args.model_id,
-        max_new_tokens=args.max_new_tokens,
-        temperature=args.temperature,
-        top_p=args.top_p,
-        gpu_memory_utilization=args.gpu_memory_utilization,
-        max_model_len=args.max_model_len,
-        max_num_seqs=args.max_num_seqs,
-        max_num_batched_tokens=args.max_num_batched_tokens,
-        attn_backend=args.vllm_attn_backend,
-        quantization=args.quantization,
-    )
-    print(f"Loaded [{args.model_id}] in {time.perf_counter() - t_load:.1f}s", flush=True)
-
-    train_dir = args.out_dir / "data" / "train"
-    val_dir = args.out_dir / "data" / "val"
+def _generate_one_pool(
+    gen: _VllmGeneratorV2,
+    *,
+    out_dir: Path,
+    recipe: str,
+    target_bytes: int,
+    args: argparse.Namespace,
+    fmath_cat: list[dict[str, Any]] | None,
+    seed_offset: int = 0,
+) -> tuple[dict[str, Any], list[Path]]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    train_dir = out_dir / "data" / "train"
+    val_dir = out_dir / "data" / "val"
     deduper = MinHashDeduper(n_bands=8)
     buf_tr = _empty_buf()
     buf_va = _empty_buf()
@@ -514,15 +482,48 @@ def main() -> int:
     reject_reasons: Counter[str] = Counter()
     samples_by_pillar: dict[str, list[str]] = {}
 
+    if args.resume:
+        saved_tr = sorted(train_dir.glob("shard_*.parquet")) if train_dir.exists() else []
+        saved_va = sorted(val_dir.glob("shard_*.parquet")) if val_dir.exists() else []
+        for is_va, sp_list in ((False, saved_tr), (True, saved_va)):
+            for sp in sp_list:
+                tbl = pq.read_table(sp, columns=["pillar", "difficulty_tier", "text", "n_bytes"])
+                for pil, tier, txt, nb in zip(
+                    tbl["pillar"].to_pylist(),
+                    tbl["difficulty_tier"].to_pylist(),
+                    tbl["text"].to_pylist(),
+                    tbl["n_bytes"].to_pylist(),
+                    strict=True,
+                ):
+                    deduper.is_duplicate_and_add(txt)
+                    pillar_kept[pil] += 1
+                    tier_kept[tier] += 1
+                    if is_va:
+                        val_docs += 1
+                        val_bytes += int(nb)
+                    else:
+                        kept_docs += 1
+                        kept_bytes += int(nb)
+        tr_shard_idx = len(saved_tr)
+        va_shard_idx = len(saved_va)
+        seed_cursor = (kept_docs + val_docs) * 2
+        print(
+            f"[RESUME {out_dir.name}] {len(saved_tr)} tr + {len(saved_va)} va shards "
+            f"({kept_docs:,} tr / {kept_bytes/1e6:.2f}M B)",
+            flush=True,
+        )
+
     t0 = time.perf_counter()
+    session_bytes = 0
+    session_kept = 0
     pool = ThreadPoolExecutor(max_workers=max(1, int(args.verify_workers)))
     try:
-        while kept_bytes < int(args.target_bytes):
+        while kept_bytes < int(target_bytes):
             seeds = build_v2_seed_batch(
                 int(args.batch_size),
-                recipe=args.recipe,
+                recipe=recipe,
                 start_idx=seed_cursor,
-                seed=int(args.seed),
+                seed=int(args.seed) + seed_offset,
                 fmath_catalog=fmath_cat,
             )
             seed_cursor += len(seeds)
@@ -565,6 +566,8 @@ def main() -> int:
                 else:
                     kept_docs += 1
                     kept_bytes += vr.n_bytes
+                session_kept += 1
+                session_bytes += vr.n_bytes
                 b_kept += 1
                 b_bytes += vr.n_bytes
 
@@ -583,15 +586,15 @@ def main() -> int:
                         saved_va.append(sp)
 
             dt = max(1e-3, time.perf_counter() - t0)
-            pass_pct = 100.0 * (kept_docs + val_docs) / max(1, attempted_docs)
+            pass_pct = 100.0 * session_kept / max(1, attempted_docs)
             pil_pass = {
                 p: round(100.0 * pillar_kept[p] / max(1, pillar_att[p]), 1) for p in sorted(pillar_att)
             }
             print(
-                f"  [V2-GEN] kept={kept_bytes/1e6:6.2f}/{args.target_bytes/1e6:5.1f}M B "
+                f"  [V2-GEN {out_dir.name}] kept={kept_bytes/1e6:6.2f}/{target_bytes/1e6:5.1f}M B "
                 f"({kept_docs:6,d} tr + {val_docs:4,d} va) | pass={pass_pct:5.1f}% "
                 f"(batch={b_kept}/{len(seeds)}, +{b_bytes/1024:.0f}KB in {dt_gen:.1f}s) | "
-                f"net={(kept_bytes+val_bytes)/dt/1024:6.1f} KB/s ({(kept_bytes+val_bytes)/dt*3600/1e6:5.1f} MB/hr) | "
+                f"net={session_bytes/dt/1024:6.1f} KB/s ({session_bytes/dt*3600/1e6:5.1f} MB/hr) | "
                 f"pil_pass={pil_pass} | top_rej={dict(reject_reasons.most_common(4))} | {dt/60:.1f}m",
                 flush=True,
             )
@@ -606,26 +609,17 @@ def main() -> int:
         saved_va.append(sp)
 
     elapsed = time.perf_counter() - t0
-    gen.close()
-
-    audit: dict[str, Any] | None = None
-    if args.audit_classifier and saved_tr:
-        print("\n=== Running Diagnostic Quality Classifier Audit vs TinyStories ===", flush=True)
-        audit = run_diagnostic_classifier_audit(saved_tr, max_primer_docs=1500, device="cuda")
-        for k, v in audit.items():
-            print(f"  [AUDIT {k:22s}] {v}", flush=True)
-
     summary: dict[str, Any] = {
-        "recipe": args.recipe,
+        "recipe": recipe,
         "generator_model": args.model_id,
-        "target_bytes": int(args.target_bytes),
+        "target_bytes": int(target_bytes),
         "kept_docs": kept_docs,
         "kept_bytes": kept_bytes,
         "val_docs": val_docs,
         "val_bytes": val_bytes,
         "mean_bytes_per_doc": round((kept_bytes + val_bytes) / max(1, kept_docs + val_docs), 1),
         "attempted_docs": attempted_docs,
-        "overall_pass_pct": round(100.0 * (kept_docs + val_docs) / max(1, attempted_docs), 2),
+        "overall_pass_pct": round(100.0 * session_kept / max(1, attempted_docs), 2),
         "pillar_kept": dict(pillar_kept),
         "pillar_pass_pct": {
             p: round(100.0 * pillar_kept[p] / max(1, pillar_att[p]), 1) for p in sorted(pillar_att)
@@ -635,11 +629,10 @@ def main() -> int:
         "train_shards": [p.name for p in saved_tr],
         "val_shards": [p.name for p in saved_va],
         "elapsed_sec": round(elapsed, 1),
-        "net_mb_per_hr": round((kept_bytes + val_bytes) / max(1e-3, elapsed) * 3600.0 / 1e6, 1),
-        "diagnostic_audit": audit,
+        "net_mb_per_hr": round(session_bytes / max(1e-3, elapsed) * 3600.0 / 1e6, 1),
     }
-    (args.out_dir / "primer_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    (args.out_dir / "samples_preview.txt").write_text(
+    (out_dir / "primer_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    (out_dir / "samples_preview.txt").write_text(
         "\n\n"
         + ("=" * 80 + "\n\n").join(
             f"=== PILLAR: {pil.upper()} ===\n\n" + "\n\n---\n\n".join(txts)
@@ -647,14 +640,101 @@ def main() -> int:
         ),
         encoding="utf-8",
     )
-    print("\n=== PRIMER V2 GENERATION COMPLETE ===", flush=True)
-    print(json.dumps(summary, indent=2), flush=True)
+    return summary, saved_tr
 
-    if args.push_hf:
-        oid = push_primer_v2_to_hf(
-            args.out_dir, repo_id=args.hf_repo, summary=summary, private=not args.public
+
+def main() -> int:
+    args = parse_args()
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Fast modular pool-mixing mode (no GPU generation required!)
+    if args.mix_pools:
+        summary = mix_pools_to_dataset(
+            args.mix_pools,
+            args.out_dir,
+            target_bytes=int(args.target_bytes),
+            seed=int(args.seed),
+            rows_per_shard=int(args.rows_per_shard),
         )
-        print(f">>> Pushed primer-v2 to {args.hf_repo} @ {oid[:10]}", flush=True)
+        if args.audit_classifier:
+            tr_shards = sorted((args.out_dir / "data" / "train").glob("*.parquet"))
+            audit = run_diagnostic_classifier_audit(tr_shards, device="cuda")
+            summary["diagnostic_audit"] = audit
+            (args.out_dir / "primer_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(summary, indent=2), flush=True)
+        if args.push_hf:
+            oid = push_primer_v2_to_hf(args.out_dir, repo_id=args.hf_repo, summary=summary, private=not args.public)
+            print(f">>> Pushed to {args.hf_repo} @ {oid[:10]}", flush=True)
+        return 0
+
+    fmath_cat = load_frontier_math_catalog(args.fmath_catalog) if args.fmath_catalog else None
+
+    if importlib.util.find_spec("vllm") is None:
+        raise RuntimeError("vllm is required for Primer v2 synthesis; run with /content/vllm_venv/bin/python")
+    os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+
+    # Build list of (pool_dir, recipe_name, target_bytes) jobs
+    jobs: list[tuple[Path, str, int]] = []
+    if args.batch_recipes:
+        for spec in args.batch_recipes:
+            name, rec, tb_s = spec.split(":")
+            if rec not in RECIPES:
+                raise ValueError(f"Unknown recipe {rec!r} in --batch-recipes")
+            jobs.append((args.out_dir / name, rec, int(tb_s)))
+    else:
+        jobs.append((args.out_dir, args.recipe, int(args.target_bytes)))
+
+    print(
+        f"=== Primer v2 Synthesis | {len(jobs)} job(s) | model={args.model_id} ===",
+        flush=True,
+    )
+    t_load = time.perf_counter()
+    gen = _VllmGeneratorV2(
+        args.model_id,
+        max_new_tokens=args.max_new_tokens,
+        temperature=args.temperature,
+        top_p=args.top_p,
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        max_model_len=args.max_model_len,
+        max_num_seqs=args.max_num_seqs,
+        max_num_batched_tokens=args.max_num_batched_tokens,
+        attn_backend=args.vllm_attn_backend,
+        quantization=args.quantization,
+    )
+    print(f"Loaded [{args.model_id}] in {time.perf_counter() - t_load:.1f}s", flush=True)
+
+    results: list[tuple[Path, dict[str, Any], list[Path]]] = []
+    for ji, (p_dir, rec, tb) in enumerate(jobs):
+        print(f"\n--- Starting pool [{p_dir.name}] recipe={rec} target={tb/1e6:.1f}M B ---", flush=True)
+        summ, saved_tr = _generate_one_pool(
+            gen,
+            out_dir=p_dir,
+            recipe=rec,
+            target_bytes=tb,
+            args=args,
+            fmath_cat=fmath_cat,
+            seed_offset=ji * 1009,
+        )
+        results.append((p_dir, summ, saved_tr))
+
+    gen.close()
+
+    for p_dir, summ, saved_tr in results:
+        if args.audit_classifier and saved_tr:
+            print(f"\n=== Diagnostic Quality Classifier Audit [{p_dir.name}] ===", flush=True)
+            audit = run_diagnostic_classifier_audit(saved_tr, max_primer_docs=1200, device="cuda")
+            summ["diagnostic_audit"] = audit
+            (p_dir / "primer_summary.json").write_text(json.dumps(summ, indent=2) + "\n", encoding="utf-8")
+            for k, v in audit.items():
+                print(f"  [AUDIT {p_dir.name}:{k:18s}] {v}", flush=True)
+        print(f"\n=== POOL COMPLETE [{p_dir.name}] ===", flush=True)
+        print(json.dumps({k: v for k, v in summ.items() if k != "diagnostic_audit"}, indent=2), flush=True)
+        if args.push_hf and len(results) == 1:
+            oid = push_primer_v2_to_hf(
+                p_dir, repo_id=args.hf_repo, summary=summ, private=not args.public
+            )
+            print(f">>> Pushed primer-v2 to {args.hf_repo} @ {oid[:10]}", flush=True)
+
     return 0
 
 
