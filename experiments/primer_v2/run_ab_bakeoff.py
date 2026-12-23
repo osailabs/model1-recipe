@@ -227,14 +227,15 @@ def main() -> int:
 
     repo_root = Path(__file__).resolve().parents[2]
     env = dict(os.environ)
-    env["PYTHONPATH"] = ":".join(
-        [
-            str(repo_root),
-            str(repo_root / "packages" / "kernels" / "src"),
-            str(repo_root / "packages" / "common" / "src"),
-            str(repo_root / "stages" / "rl" / "src"),
-        ]
-    )
+    src_paths = [str(repo_root)]
+    for grp in ("packages", "stages"):
+        gdir = repo_root / grp
+        if gdir.exists():
+            for pdir in sorted(gdir.iterdir()):
+                sdir = pdir / "src"
+                if sdir.exists():
+                    src_paths.append(str(sdir))
+    env["PYTHONPATH"] = os.pathsep.join(src_paths)
 
     scoreboard_path = args.base_dir / "ab_scoreboard.json"
     scoreboard: dict[str, Any] = (
