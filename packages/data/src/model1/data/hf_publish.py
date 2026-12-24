@@ -39,17 +39,21 @@ class HFUpstreamSource(BaseConfig):
     eval_holdout_mod: int = 100  # 1% deterministic eval holdout before scoring (0 disables)
     min_chars: int = 160
     max_chars: int = 120_000
+    shard_start: int | None = None  # Optional inclusive slice start into sorted matched shards
+    shard_end: int | None = None  # Optional exclusive slice end into sorted matched shards
     max_shards: int | None = None  # Optional cap for pilot / fast validation runs
-    # Coarse quality thresholds (calibrated for model1-quality-classifier-v1)
+    # Coarse quality thresholds (calibrated for model1-quality-classifier-v1/v4)
     tier_s_min_edu: float = 3.60
     tier_s_max_nll: float = 2.00
     tier_s_min_ic_drop: float = 0.05
     tier_s_max_p_trivia: float = 0.15
     tier_s_max_boil_frac: float = 0.30
+    tier_s_max_p_slop: float = 0.35
     tier_a_min_edu: float = 2.85
     tier_a_max_nll: float = 2.35
     tier_a_max_p_trivia: float = 0.22
     tier_a_max_boil_frac: float = 0.40
+    tier_a_max_p_slop: float = 0.55
     min_nll: float = 0.35
 
 

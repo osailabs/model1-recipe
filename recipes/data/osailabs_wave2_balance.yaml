@@ -1,0 +1,420 @@
+# OSAI Labs Model 1 — Wave 2 Balanced Multi-Domain Expansion (Code + Science + Web)
+# Interleaved Code -> Science -> Web -> Code -> Science -> Web chunks so all three
+# underrepresented HF repos grow continuously in lockstep toward 30B-80B+ tokens each
+# (closing the 42x Code / 84x Science / 10x Web deficit vs Math 45.3B).
+#
+# Every large upstream corpus (100-286 GB) is sliced into bounded ~25-45 GB resumable
+# chunks via `shard_start`/`shard_end` so Colab SSD stays <20 GB with `--clean-after-source`
+# and `--skip-completed` resumes seamlessly if interrupted.
+recipe_name: osailabs-wave2-balance-v4
+hf_org: OSAILABS
+classifier_repo_id: OSAILABS/model1-quality-classifier-v4
+classifier_revision: 1a285b67446caa65440980aa95254aa9a44191cb
+private_repos: false
+rows_per_output_shard: 32768
+
+sources:
+  # =========================================================================
+  # ROUND A — Highest-Density Curated & Annealing Gems (~55 GB raw, fast win)
+  # =========================================================================
+  - source_slug: opc_algorithmic
+    repo_id: OpenCoder-LLM/opc-annealing-corpus
+    target_repo: OSAILABS/model1-pretrain-code
+    domain: code
+    file_patterns:
+      - "algorithmic_corpus/*.jsonl"
+    default_license: apache-2.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.55
+    tier_a_min_edu: 2.80
+
+  - source_slug: nemotron_stem_sft_p01
+    repo_id: nvidia/Nemotron-Pretraining-Specialized-v1
+    target_repo: OSAILABS/model1-pretrain-science
+    domain: science
+    file_patterns:
+      - "Nemotron-Pretraining-STEM-SFT/*.parquet"
+    shard_start: 0
+    shard_end: 35
+    default_license: cc-by-4.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.60
+    tier_a_min_edu: 2.85
+
+  - source_slug: smollm_cosmopedia_v2_p01
+    repo_id: HuggingFaceTB/smollm-corpus
+    target_repo: OSAILABS/model1-pretrain-web
+    domain: web
+    file_patterns:
+      - "cosmopedia-v2/train-*.parquet"
+    shard_start: 0
+    shard_end: 26
+    default_license: apache-2.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.50
+    tier_a_min_edu: 2.80
+
+  # =========================================================================
+  # ROUND B — OpenCoder Snippets/QA + Peer-Reviewed peS2o + Cosmopedia p02
+  # =========================================================================
+  - source_slug: opc_synth_snippets
+    repo_id: OpenCoder-LLM/opc-annealing-corpus
+    target_repo: OSAILABS/model1-pretrain-code
+    domain: code
+    file_patterns:
+      - "synthetic_code_snippet/*.jsonl"
+    default_license: apache-2.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.55
+    tier_a_min_edu: 2.80
+
+  - source_slug: opc_synth_qa
+    repo_id: OpenCoder-LLM/opc-annealing-corpus
+    target_repo: OSAILABS/model1-pretrain-code
+    domain: code
+    file_patterns:
+      - "synthetic_qa/*.jsonl"
+    default_license: apache-2.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.55
+    tier_a_min_edu: 2.80
+
+  - source_slug: dolmino_stackexchange
+    repo_id: allenai/dolmino-mix-1124
+    target_repo: OSAILABS/model1-pretrain-code
+    domain: code
+    file_patterns:
+      - "data/stackexchange/stackexchange-*.json.gz"
+    default_license: cc-by-sa-4.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.50
+    tier_s_max_nll: 2.25
+    tier_a_min_edu: 2.80
+    tier_a_max_nll: 2.65
+
+  - source_slug: dolmino_pes2o_p01
+    repo_id: allenai/dolmino-mix-1124
+    target_repo: OSAILABS/model1-pretrain-science
+    domain: science
+    file_patterns:
+      - "data/pes2o/pes2o-*.json.gz"
+    shard_start: 0
+    shard_end: 9
+    default_license: odc-by
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.55
+    tier_s_max_nll: 2.30
+    tier_a_min_edu: 2.80
+    tier_a_max_nll: 2.70
+
+  - source_slug: smollm_cosmopedia_v2_p02
+    repo_id: HuggingFaceTB/smollm-corpus
+    target_repo: OSAILABS/model1-pretrain-web
+    domain: web
+    file_patterns:
+      - "cosmopedia-v2/train-*.parquet"
+    shard_start: 26
+    shard_end: 52
+    default_license: apache-2.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.50
+    tier_a_min_edu: 2.80
+
+  # =========================================================================
+  # ROUND C — OpenCoder FineWeb-Code + Nemotron STEM-SFT p02 + FineWeb-Edu p01
+  # =========================================================================
+  - source_slug: opc_fineweb_code_p01
+    repo_id: OpenCoder-LLM/opc-fineweb-code-corpus
+    target_repo: OSAILABS/model1-pretrain-code
+    domain: code
+    file_patterns:
+      - "data/train-*.parquet"
+    shard_start: 0
+    shard_end: 102
+    default_license: apache-2.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.55
+    tier_s_max_nll: 2.30
+    tier_a_min_edu: 2.80
+    tier_a_max_nll: 2.70
+
+  - source_slug: nemotron_stem_sft_p02
+    repo_id: nvidia/Nemotron-Pretraining-Specialized-v1
+    target_repo: OSAILABS/model1-pretrain-science
+    domain: science
+    file_patterns:
+      - "Nemotron-Pretraining-STEM-SFT/*.parquet"
+    shard_start: 35
+    shard_end: 70
+    default_license: cc-by-4.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.60
+    tier_a_min_edu: 2.85
+
+  - source_slug: fineweb_edu_100bt_p01
+    repo_id: HuggingFaceFW/fineweb-edu
+    target_repo: OSAILABS/model1-pretrain-web
+    domain: web
+    file_patterns:
+      - "sample/100BT/*.parquet"
+    shard_start: 0
+    shard_end: 28
+    default_license: odc-by
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.55
+    tier_s_max_nll: 2.25
+    tier_a_min_edu: 2.85
+    tier_a_max_nll: 2.65
+
+  # =========================================================================
+  # ROUND D — OpenCoder Code p02 + peS2o p02 + Cosmopedia p03
+  # =========================================================================
+  - source_slug: opc_fineweb_code_p02
+    repo_id: OpenCoder-LLM/opc-fineweb-code-corpus
+    target_repo: OSAILABS/model1-pretrain-code
+    domain: code
+    file_patterns:
+      - "data/train-*.parquet"
+    shard_start: 102
+    shard_end: 204
+    default_license: apache-2.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.55
+    tier_s_max_nll: 2.30
+    tier_a_min_edu: 2.80
+    tier_a_max_nll: 2.70
+
+  - source_slug: dolmino_pes2o_p02
+    repo_id: allenai/dolmino-mix-1124
+    target_repo: OSAILABS/model1-pretrain-science
+    domain: science
+    file_patterns:
+      - "data/pes2o/pes2o-*.json.gz"
+    shard_start: 9
+    shard_end: 18
+    default_license: odc-by
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.55
+    tier_s_max_nll: 2.30
+    tier_a_min_edu: 2.80
+    tier_a_max_nll: 2.70
+
+  - source_slug: smollm_cosmopedia_v2_p03
+    repo_id: HuggingFaceTB/smollm-corpus
+    target_repo: OSAILABS/model1-pretrain-web
+    domain: web
+    file_patterns:
+      - "cosmopedia-v2/train-*.parquet"
+    shard_start: 52
+    shard_end: 78
+    default_license: apache-2.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.50
+    tier_a_min_edu: 2.80
+
+  # =========================================================================
+  # ROUND E — OpenCoder Code p03 + Nemotron STEM-SFT p03 + FineWeb-Edu p02
+  # =========================================================================
+  - source_slug: opc_fineweb_code_p03
+    repo_id: OpenCoder-LLM/opc-fineweb-code-corpus
+    target_repo: OSAILABS/model1-pretrain-code
+    domain: code
+    file_patterns:
+      - "data/train-*.parquet"
+    shard_start: 204
+    shard_end: 306
+    default_license: apache-2.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.55
+    tier_s_max_nll: 2.30
+    tier_a_min_edu: 2.80
+    tier_a_max_nll: 2.70
+
+  - source_slug: nemotron_stem_sft_p03
+    repo_id: nvidia/Nemotron-Pretraining-Specialized-v1
+    target_repo: OSAILABS/model1-pretrain-science
+    domain: science
+    file_patterns:
+      - "Nemotron-Pretraining-STEM-SFT/*.parquet"
+    shard_start: 70
+    shard_end: 104
+    default_license: cc-by-4.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.60
+    tier_a_min_edu: 2.85
+
+  - source_slug: fineweb_edu_100bt_p02
+    repo_id: HuggingFaceFW/fineweb-edu
+    target_repo: OSAILABS/model1-pretrain-web
+    domain: web
+    file_patterns:
+      - "sample/100BT/*.parquet"
+    shard_start: 28
+    shard_end: 56
+    default_license: odc-by
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.55
+    tier_s_max_nll: 2.25
+    tier_a_min_edu: 2.85
+    tier_a_max_nll: 2.65
+
+  # =========================================================================
+  # ROUND F — OpenCoder Code p04 + peS2o p03 + Nemotron-RQA p01 + Cosmopedia p04
+  # =========================================================================
+  - source_slug: opc_fineweb_code_p04
+    repo_id: OpenCoder-LLM/opc-fineweb-code-corpus
+    target_repo: OSAILABS/model1-pretrain-code
+    domain: code
+    file_patterns:
+      - "data/train-*.parquet"
+    shard_start: 306
+    shard_end: 408
+    default_license: apache-2.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.55
+    tier_s_max_nll: 2.30
+    tier_a_min_edu: 2.80
+    tier_a_max_nll: 2.70
+
+  - source_slug: dolmino_pes2o_p03
+    repo_id: allenai/dolmino-mix-1124
+    target_repo: OSAILABS/model1-pretrain-science
+    domain: science
+    file_patterns:
+      - "data/pes2o/pes2o-*.json.gz"
+    shard_start: 18
+    shard_end: 26
+    default_license: odc-by
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.55
+    tier_s_max_nll: 2.30
+    tier_a_min_edu: 2.80
+    tier_a_max_nll: 2.70
+
+  - source_slug: smollm_cosmopedia_v2_p04
+    repo_id: HuggingFaceTB/smollm-corpus
+    target_repo: OSAILABS/model1-pretrain-web
+    domain: web
+    file_patterns:
+      - "cosmopedia-v2/train-*.parquet"
+    shard_start: 78
+    shard_end: 104
+    default_license: apache-2.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.50
+    tier_a_min_edu: 2.80
+
+  # =========================================================================
+  # ROUND G — OpenCoder Code p05 + Nemotron-RQA p01..p04 + FineWeb-Edu p03..p05
+  # =========================================================================
+  - source_slug: opc_fineweb_code_p05
+    repo_id: OpenCoder-LLM/opc-fineweb-code-corpus
+    target_repo: OSAILABS/model1-pretrain-code
+    domain: code
+    file_patterns:
+      - "data/train-*.parquet"
+    shard_start: 408
+    shard_end: 510
+    default_license: apache-2.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.55
+    tier_s_max_nll: 2.30
+    tier_a_min_edu: 2.80
+    tier_a_max_nll: 2.70
+
+  - source_slug: nemotron_rqa_p01
+    repo_id: nvidia/Nemotron-Pretraining-Specialized-v1
+    target_repo: OSAILABS/model1-pretrain-science
+    domain: science
+    file_patterns:
+      - "Nemotron-Pretraining-RQA/*.parquet"
+    shard_start: 0
+    shard_end: 44
+    default_license: cc-by-4.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.50
+    tier_a_min_edu: 2.80
+
+  - source_slug: fineweb_edu_100bt_p03
+    repo_id: HuggingFaceFW/fineweb-edu
+    target_repo: OSAILABS/model1-pretrain-web
+    domain: web
+    file_patterns:
+      - "sample/100BT/*.parquet"
+    shard_start: 56
+    shard_end: 84
+    default_license: odc-by
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.55
+    tier_s_max_nll: 2.25
+    tier_a_min_edu: 2.85
+    tier_a_max_nll: 2.65
+
+  - source_slug: nemotron_rqa_p02
+    repo_id: nvidia/Nemotron-Pretraining-Specialized-v1
+    target_repo: OSAILABS/model1-pretrain-science
+    domain: science
+    file_patterns:
+      - "Nemotron-Pretraining-RQA/*.parquet"
+    shard_start: 44
+    shard_end: 88
+    default_license: cc-by-4.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.50
+    tier_a_min_edu: 2.80
+
+  - source_slug: fineweb_edu_100bt_p04
+    repo_id: HuggingFaceFW/fineweb-edu
+    target_repo: OSAILABS/model1-pretrain-web
+    domain: web
+    file_patterns:
+      - "sample/100BT/*.parquet"
+    shard_start: 84
+    shard_end: 112
+    default_license: odc-by
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.55
+    tier_s_max_nll: 2.25
+    tier_a_min_edu: 2.85
+    tier_a_max_nll: 2.65
+
+  - source_slug: nemotron_rqa_p03
+    repo_id: nvidia/Nemotron-Pretraining-Specialized-v1
+    target_repo: OSAILABS/model1-pretrain-science
+    domain: science
+    file_patterns:
+      - "Nemotron-Pretraining-RQA/*.parquet"
+    shard_start: 88
+    shard_end: 132
+    default_license: cc-by-4.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.50
+    tier_a_min_edu: 2.80
+
+  - source_slug: fineweb_edu_100bt_p05
+    repo_id: HuggingFaceFW/fineweb-edu
+    target_repo: OSAILABS/model1-pretrain-web
+    domain: web
+    file_patterns:
+      - "sample/100BT/*.parquet"
+    shard_start: 112
+    shard_end: 140
+    default_license: odc-by
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.55
+    tier_s_max_nll: 2.25
+    tier_a_min_edu: 2.85
+    tier_a_max_nll: 2.65
+
+  - source_slug: nemotron_rqa_p04
+    repo_id: nvidia/Nemotron-Pretraining-Specialized-v1
+    target_repo: OSAILABS/model1-pretrain-science
+    domain: science
+    file_patterns:
+      - "Nemotron-Pretraining-RQA/*.parquet"
+    shard_start: 132
+    shard_end: 175
+    default_license: cc-by-4.0
+    eval_holdout_mod: 100
+    tier_s_min_edu: 3.50
+    tier_a_min_edu: 2.80

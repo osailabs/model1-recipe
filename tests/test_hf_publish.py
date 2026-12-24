@@ -125,3 +125,22 @@ def test_manifest_and_dataset_card_yaml_valid(tmp_path: Path) -> None:
     assert any(c["config_name"] == "tier_s" for c in meta["configs"])
     assert any(c["config_name"] == "nemotron_math_textbooks" for c in meta["configs"])
     assert "82d160d596324bd65986d2613676abd58922535f7f5774a4b0c495634719d6f4" in card
+
+
+def test_upstream_source_shard_slice_and_slop_defaults() -> None:
+    src = HFUpstreamSource(
+        source_slug="dolmino_pes2o_p01",
+        repo_id="allenai/dolmino-mix-1124",
+        target_repo="OSAILABS/model1-pretrain-science",
+        domain="science",
+        file_patterns=("data/pes2o/*.json.gz",),
+        shard_start=0,
+        shard_end=13,
+        tier_s_max_p_slop=0.30,
+        tier_a_max_p_slop=0.50,
+    )
+    assert src.shard_start == 0
+    assert src.shard_end == 13
+    assert src.tier_s_max_p_slop == 0.30
+    assert src.tier_a_max_p_slop == 0.50
+
