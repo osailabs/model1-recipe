@@ -41,12 +41,17 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2Loo
 INKLING_MODEL = "thinkingmachines/Inkling-2-Mini-Base"
 INKLING_REV = "b733a3f3232b24bf3f8015d80ca16705d972d40a"
 
-# Candidate ~3.6B native Inkling2LoopForCausalLM topologies: (name, n_experts, top_k, intermediate_size)
+# Candidate ~3.64B native Inkling2LoopForCausalLM topologies: (name, n_experts, top_k, intermediate_size)
+# Round-1 proved E16_k4_w768 (2.6099 NLL) decisively beat E10/E11/E12 (2.71-2.81 NLL), showing routing
+# diversity beats expert width at fixed 3.64B budget -> sweep E16..E64 with original top-8 routing!
 CANDIDATES: list[tuple[str, int, int, int]] = [
-    ("E10_k4_w1152", 10, 4, 1152),
-    ("E11_k4_w1152", 11, 4, 1152),
-    ("E12_k4_w1024", 12, 4, 1024),
     ("E16_k4_w768", 16, 4, 768),
+    ("E16_k8_w768", 16, 8, 768),
+    ("E24_k6_w512", 24, 6, 512),
+    ("E24_k8_w512", 24, 8, 512),
+    ("E32_k8_w384", 32, 8, 384),
+    ("E48_k8_w256", 48, 8, 256),
+    ("E64_k8_w192", 64, 8, 192),
 ]
 
 
@@ -212,6 +217,7 @@ def build_pruned_model(
     new_cfg.num_experts_per_tok = top_k_keep
     new_cfg.intermediate_size = inter_keep
     new_cfg.moe_intermediate_size = inter_keep
+    new_cfg.eos_token_id = 199999
     new_cfg.architectures = ["Inkling2LoopForCausalLM"]
     if hasattr(new_cfg, "quantization_config"):
         delattr(new_cfg, "quantization_config")
@@ -412,11 +418,12 @@ def main() -> None:
         torch.save(stats, stats_path)
         print(f"Saved REAP stats to {stats_path}", flush=True)
 
-    # Zero-shot shootout across all ~3.6B candidates
+    # Zero-shot shootout across all ~3.64B candidates (auto-pick better of raw vs norm-calibrated!)
     cand_list = [c for c in CANDIDATES if (not args.force_candidate or c[0] == args.force_candidate)]
     shootout: list[dict[str, Any]] = []
     best_name = ""
     best_nll = 1e9
+    best_use_cal = False
     best_tuple: tuple[str, int, int, int] = cand_list[0]
 
     for cname, e_keep, k_keep, w_keep in cand_list:
@@ -426,6 +433,8 @@ def main() -> None:
         raw_ev = evaluate_4domain_ppl(stu, val_by_dom, device=device, bs=args.bs, max_seqs_per_domain=args.val_seqs_per_domain)
         alphas = calibrate_moe_output_scales(stu, stats["teacher_moe_rms"], calib_tokens, n_seqs=24, bs=args.bs, device=device)
         cal_ev = evaluate_4domain_ppl(stu, val_by_dom, device=device, bs=args.bs, max_seqs_per_domain=args.val_seqs_per_domain)
+        use_cal = cal_ev["mean_nll"] < raw_ev["mean_nll"]
+        best_ev = cal_ev if use_cal else raw_ev
         row = {
             "name": cname,
             "n_params_b": round(n_params / 1e9, 3),
@@ -434,25 +443,35 @@ def main() -> None:
             "intermediate_size": w_keep,
             "raw_zero_shot": raw_ev,
             "norm_calibrated_zero_shot": cal_ev,
+            "best_variant": "norm_calibrated" if use_cal else "raw",
+            "best_zero_shot": best_ev,
             "mean_alpha": round(sum(alphas) / len(alphas), 4),
         }
         shootout.append(row)
         print(
-            f"  [{cname}] {n_params/1e9:.2f}B | raw NLL={raw_ev['mean_nll']:.4f} (PPL {raw_ev['mean_ppl']:.2f}) -> "
-            f"cal NLL={cal_ev['mean_nll']:.4f} (PPL {cal_ev['mean_ppl']:.2f}) | mean_alpha={row['mean_alpha']}",
+            f"  [{cname}] {n_params/1e9:.2f}B | raw NLL={raw_ev['mean_nll']:.4f} (PPL {raw_ev['mean_ppl']:.2f}) | "
+            f"cal NLL={cal_ev['mean_nll']:.4f} (PPL {cal_ev['mean_ppl']:.2f}) | pick={row['best_variant']} | "
+            f"domains={ {d: v['ppl'] for d, v in best_ev['by_domain'].items()} }",
             flush=True,
         )
-        if cal_ev["mean_nll"] < best_nll:
-            best_nll = cal_ev["mean_nll"]
+        if best_ev["mean_nll"] < best_nll:
+            best_nll = best_ev["mean_nll"]
             best_name = cname
+            best_use_cal = use_cal
             best_tuple = (cname, e_keep, k_keep, w_keep)
         del stu
         torch.cuda.empty_cache()
 
-    print(f"\n=== WINNER: [{best_name}] (zero-shot cal NLL={best_nll:.4f}) -> Exporting Trainable BF16 Checkpoint ===", flush=True)
+    print(
+        f"\n=== WINNER: [{best_name}] ({'cal' if best_use_cal else 'raw'} zero-shot NLL={best_nll:.4f}) -> Exporting Trainable BF16 Checkpoint ===",
+        flush=True,
+    )
     _, e_keep, k_keep, w_keep = best_tuple
     winner = build_pruned_model(teacher, stats, n_experts_keep=e_keep, top_k_keep=k_keep, inter_keep=w_keep, device=device)
-    alphas = calibrate_moe_output_scales(winner, stats["teacher_moe_rms"], calib_tokens, n_seqs=24, bs=args.bs, device=device)
+    if best_use_cal:
+        alphas = calibrate_moe_output_scales(winner, stats["teacher_moe_rms"], calib_tokens, n_seqs=24, bs=args.bs, device=device)
+    else:
+        alphas = [1.0] * int(winner.config.num_hidden_layers)
 
     # Free teacher before backward smoke test & save!
     del teacher
@@ -466,7 +485,9 @@ def main() -> None:
     tok = AutoTokenizer.from_pretrained(INKLING_MODEL, revision=INKLING_REV, token=token)
     tok.save_pretrained(ckpt_dir)
 
-    # Reload verification (use grouped_mm on CUDA for speed, eager on CPU)
+    # Reload verification:
+    #   (1) 4-domain val NLL parity vs in-memory winner (from_pretrained attaches CUDA kernels vs fallback)
+    #   (2) Bit-exact weight parity across save -> reload (m1 vs winner state_dict)
     reloaded = Inkling2LoopForCausalLM.from_pretrained(
         ckpt_dir,
         dtype=torch.bfloat16,
@@ -474,13 +495,18 @@ def main() -> None:
         experts_implementation="grouped_mm" if device.startswith("cuda") else "eager",
     )
     reloaded.eval()
-    with torch.no_grad():
-        xb = val_by_dom["code"][:2, :128].to(device, dtype=torch.long)
-        l1 = winner(input_ids=xb, use_cache=False).logits.float()
-        l2 = reloaded(input_ids=xb, use_cache=False).logits.float()
-        diff = float((l1 - l2).abs().max().item())
-    assert diff < 1e-3, f"Reload parity FAILED: {diff}"
-    print(f"  [RELOAD VERIFIED] {ckpt_dir} | max_logit_diff={diff:.2e}", flush=True)
+    w_sd = winner.state_dict()
+    r_sd = reloaded.state_dict()
+    max_w_diff = max(float((w_sd[k].float() - r_sd[k].float()).abs().max().item()) for k in w_sd)
+    assert max_w_diff == 0.0, f"Reload weight diff FAILED: {max_w_diff}"
+    reloaded_eval = evaluate_4domain_ppl(reloaded, val_by_dom, device=device, bs=args.bs, max_seqs_per_domain=args.val_seqs_per_domain)
+    nll_gap = abs(reloaded_eval["mean_nll"] - best_nll)
+    assert nll_gap < 0.02, f"Reload NLL parity FAILED: reloaded={reloaded_eval['mean_nll']} vs winner={best_nll}"
+    print(
+        f"  [RELOAD VERIFIED] {ckpt_dir} | max_weight_diff={max_w_diff:.2e} | "
+        f"reloaded_nll={reloaded_eval['mean_nll']:.4f} (PPL {reloaded_eval['mean_ppl']:.2f})",
+        flush=True,
+    )
 
     # Summarize Pass-0/1/2 routing coverage of kept experts on looped layers 6..17
     pass_freq = stats["pass_freq"]  # [L, 3, 128]
@@ -502,7 +528,9 @@ def main() -> None:
         "teacher_revision": INKLING_REV,
         "teacher_eval": teacher_eval,
         "winner": best_name,
+        "winner_variant": "norm_calibrated" if best_use_cal else "raw",
         "winner_ckpt_dir": str(ckpt_dir),
+        "winner_reloaded_eval": reloaded_eval,
         "winner_alphas": alphas,
         "winner_loop_pass_routing_coverage": {"pass0": pass_cov[0], "pass1": pass_cov[1], "pass2": pass_cov[2]},
         "shootout": shootout,
