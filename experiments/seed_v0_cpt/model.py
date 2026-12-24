@@ -4655,7 +4655,7 @@ class RingHourglassBridge(nn.Module):
             s_blk = s_blk.masked_fill(d_blk != end_doc, -1e4)
 
         w_blk = F.softmax(s_blk, dim=-1).to(dt)
-        c_blk = (w_blk.unsqueeze(-1) * h_pad.view(b_sz, m_len, p_s, d_model)).sum(dim=2)
+        c_blk = (w_blk.unsqueeze(-1) * h_pad.view(b_sz, m_len, p_s, d_model)).sum(dim=2).to(dt)
 
         if self.n_rings == 1:
             c_bos = (self.c_bos_rings[0] * self.alpha_cbos[0]).to(dt)
@@ -4666,7 +4666,7 @@ class RingHourglassBridge(nn.Module):
         c_bos_exp = c_bos.view(1, 1, d_model).expand(b_sz, 1, d_model)
         if m_len <= 1:
             return c_bos_exp
-        return torch.cat((c_bos_exp, c_blk[:, :-1, :]), dim=1)
+        return torch.cat((c_bos_exp, c_blk[:, :-1, :]), dim=1).to(dt)
 
     def upsample(self, core_out: torch.Tensor, h_pre: torch.Tensor) -> torch.Tensor:
         """Token-conditioned gated upsampling `[B, M, D] + [B, T, D] -> [B, T, D]`."""
@@ -4688,7 +4688,7 @@ class RingHourglassBridge(nn.Module):
             delta_c = (gate * z_r[:, :, c, :]) * self.alpha_hg_up[c].to(dt)
             parts.append(delta_c)
         delta = parts[0] if self.n_rings == 1 else torch.cat(parts, dim=-1)
-        return h_pre + delta.view(b_sz, t_len, d_model)
+        return (h_pre + delta.view(b_sz, t_len, d_model)).to(dt)
 
 
 class SeedV0Model(nn.Module):
