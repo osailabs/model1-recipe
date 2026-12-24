@@ -13,6 +13,10 @@ from model1.kernels.triton.block_attn_res import (
     block_attn_res_torch_ref,
     block_attn_res_triton,
 )
+from model1.kernels.triton.convnext1d import (
+    convnext1d_gated_norm_torch_ref,
+    convnext1d_gated_norm_triton,
+)
 from model1.kernels.triton.cut_cross_entropy import (
     cut_linear_ce_torch_ref,
     cut_linear_ce_triton,
@@ -85,6 +89,8 @@ __all__ = [
     "causal_dwconv1d_silu_add_triton",
     "chunk_gated_delta_rule_torch_ref",
     "chunk_gated_delta_rule_triton",
+    "convnext1d_gated_norm_torch_ref",
+    "convnext1d_gated_norm_triton",
     "cut_linear_ce_torch_ref",
     "cut_linear_ce_triton",
     "engram_dot_gate_torch_ref",

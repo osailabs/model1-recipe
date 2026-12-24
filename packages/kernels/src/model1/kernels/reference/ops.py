@@ -680,3 +680,72 @@ def spin_delta_rule_ref(
         out[:, :, t, :] = np.einsum("bhk,bhkv->bhv", q64[:, :, t, :], state)
 
     return out.astype(orig_dtype)
+
+
+@register_kernel(
+    "convnext1d_gated_norm",
+    backend=Backend.CPU,
+    framework=Framework.NUMPY,
+    priority=-100,
+    dtypes=("fp64", "fp32", "bf16"),
+    description="Reference float64 Dual-Scale Strictly Causal ConvNeXt-1D + Cross-Pass Carry + RMSNorm + SiLU Gate",
+)
+def convnext1d_gated_norm_ref(
+    uv: np.ndarray,
+    w_fine: np.ndarray,
+    w_med: np.ndarray,
+    norm_w: np.ndarray,
+    prev_h: np.ndarray | None = None,
+    alpha_loop: float | np.ndarray = 0.0,
+    *,
+    med_dilation: int = 4,
+    eps: float = 1e-6,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact float64 reference for Dual-Scale Causal ConvNeXt-1D + Cross-Pass Carry + RMSNorm + SiLU.
+
+    Args:
+        uv: `[B, T, 2 * D]` packed `[u_gate, u_val]`.
+        w_fine: `[D_fine, 1, K]` or `[D_fine, K]` causal depthwise filter (dilation 1).
+        w_med: `[D_med, 1, K]` or `[D_med, K]` causal depthwise filter (dilation `med_dilation`).
+        norm_w: `[D]` RMSNorm weights.
+        prev_h: optional `[B, T, D]` prior-pass convolved state.
+        alpha_loop: scalar gate (`tanh(alpha_loop) * prev_h`).
+    Returns:
+        `(y [B, T, D], h_conv [B, T, D])`.
+    """
+    orig_dtype = uv.dtype
+    uv64 = uv.astype(np.float64)
+    b_sz, t_len, two_d = uv64.shape
+    d_mix = two_d // 2
+    u_gate = uv64[..., :d_mix]
+    u_val = uv64[..., d_mix:]
+
+    d_fine = w_fine.shape[0]
+    d_med = w_med.shape[0]
+    k_sz = w_fine.shape[-1]
+    wf = w_fine.reshape(d_fine, k_sz).astype(np.float64)
+    wm = w_med.reshape(d_med, k_sz).astype(np.float64)
+    nw = norm_w.astype(np.float64)
+
+    h_conv = np.zeros((b_sz, t_len, d_mix), dtype=np.float64)
+    for k in range(k_sz):
+        tap = k_sz - 1 - k
+        if k == 0:
+            h_conv[:, :, :d_fine] += u_val[:, :, :d_fine] * wf[:, tap]
+            h_conv[:, :, d_fine:] += u_val[:, :, d_fine:] * wm[:, tap]
+        else:
+            if k < t_len:
+                h_conv[:, k:, :d_fine] += u_val[:, : t_len - k, :d_fine] * wf[:, tap]
+            lag_m = k * int(med_dilation)
+            if lag_m < t_len:
+                h_conv[:, lag_m:, d_fine:] += u_val[:, : t_len - lag_m, d_fine:] * wm[:, tap]
+
+    if prev_h is not None:
+        gamma = float(np.tanh(np.asarray(alpha_loop, dtype=np.float64)).reshape(()))
+        h_conv = h_conv + gamma * prev_h.astype(np.float64)
+
+    rstd = 1.0 / np.sqrt(np.mean(h_conv * h_conv, axis=-1, keepdims=True) + float(eps))
+    h_norm = h_conv * rstd * nw
+    sg = 1.0 / (1.0 + np.exp(-u_gate))
+    y = (u_gate * sg) * h_norm
+    return y.astype(orig_dtype), h_conv.astype(orig_dtype)

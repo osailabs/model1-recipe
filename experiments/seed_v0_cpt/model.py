@@ -24,6 +24,7 @@ from experiments.seed_v0_cpt.kernels import (
     block_attn_res,
     canon_dwconv1d_silu_add,
     chunked_linear_ce,
+    convnext1d_gated_norm,
     fast_sdpa,
     grouped_expert_mm,
     linear_op,
@@ -2512,37 +2513,23 @@ class RingConvNeXt1D(nn.Module):
                 dim=1,
             )
         uv = linear_op(x, w_in, use_fp8=self.use_fp8)
-        u_gate, u_val = uv.chunk(2, dim=-1)
 
-        # 2. Dual-scale strictly causal pass-specific depthwise conv (K=7 d=1 fine + K=7 d=4 med)
+        # 2-4. Fused Blackwell Triton (or exact PyTorch ref) dual-scale strictly causal pass-specific
+        # depthwise conv (K=7 d=1 fine + K=7 d=4 med) + cross-pass carry + RMSNorm + SiLU gate
         r_idx = min(max(0, int(loop_pass_idx)), len(self.dw_fine_weights) - 1)
-        wf = self.dw_fine_weights[r_idx].to(u_val.dtype)
-        wm = self.dw_med_weights[r_idx].to(u_val.dtype)
-        u_t = u_val.transpose(1, 2)
-        u_fine_t, u_med_t = u_t.split((self.d_fine, self.d_med), dim=1)
-        h_fine = F.conv1d(
-            F.pad(u_fine_t, (self.pad_fine, 0)),
-            wf,
-            groups=self.d_fine,
-            dilation=1,
+        prev_h = prev_qk[0] if prev_qk is not None else None
+        y, h_conv = convnext1d_gated_norm(
+            uv,
+            self.dw_fine_weights[r_idx],
+            self.dw_med_weights[r_idx],
+            self.o_norm.weight,
+            prev_h=prev_h,
+            alpha_loop=self.alpha_loop_conv,
+            med_dilation=self.med_dilation,
+            eps=1e-6,
         )
-        h_med = F.conv1d(
-            F.pad(u_med_t, (self.pad_med, 0)),
-            wm,
-            groups=self.d_med,
-            dilation=self.med_dilation,
-        )
-        h_conv = torch.cat((h_fine, h_med), dim=1).transpose(1, 2)
-
-        # 3. Per-block cross-pass state carry (Sec. 4.3, bounded & zero-init)
-        if prev_qk is not None:
-            h_conv = h_conv + torch.tanh(self.alpha_loop_conv).to(h_conv.dtype) * prev_qk[0].to(
-                h_conv.dtype
-            )
         cur_state = (h_conv, h_conv)
-
-        # 4. Channel-competitive RMSNorm + SiLU gating (100% parallel, 0 causal scan)
-        y = (F.silu(u_gate) * self.o_norm(h_conv)).to(x.dtype)
+        y = y.to(x.dtype)
 
         # 5. Single fused FP8/BF16 ring-factored W_o projection
         if self.n_rings == 1:

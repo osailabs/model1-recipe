@@ -455,3 +455,113 @@ def test_spin_delta_rule_gauge_equivalence_causality_and_parity() -> None:
         chunk_size=16,
     )
     assert_parity(y_plain_t.numpy(), y_plain_ref, atol=2e-4, rtol=2e-4, label="delta_plain_chunk_vs_step")
+
+
+def test_convnext1d_gated_norm_reference_and_triton_parity() -> None:
+    """Verify Dual-Scale Causal ConvNeXt-1D + RMSNorm + SiLU NumPy oracle, causality & Triton fwd+bwd parity."""
+    from model1.kernels.reference import convnext1d_gated_norm_ref
+
+    rng = np.random.default_rng(1313)
+    b_sz, t_len, d_mix, k_sz = 2, 37, 48, 7
+    d_fine = d_mix // 2
+    d_med = d_mix - d_fine
+    uv = rng.standard_normal((b_sz, t_len, 2 * d_mix)).astype(np.float32) * 0.5
+    wf = rng.standard_normal((d_fine, 1, k_sz)).astype(np.float32) * 0.1
+    wm = rng.standard_normal((d_med, 1, k_sz)).astype(np.float32) * 0.1
+    wf[:, 0, -1] = 1.0
+    wm[:, 0, -1] = 1.0
+    nw = (1.0 + 0.1 * rng.standard_normal((d_mix,))).astype(np.float32)
+    prev_h = rng.standard_normal((b_sz, t_len, d_mix)).astype(np.float32) * 0.3
+    alpha_val = 0.25
+
+    # 1. Exact float64 NumPy oracle + strict causality check + registry lookup
+    y_ref, h_ref = convnext1d_gated_norm_ref(uv, wf, wm, nw, prev_h=prev_h, alpha_loop=alpha_val)
+    uv_fut = uv.copy()
+    ph_fut = prev_h.copy()
+    uv_fut[:, 15:, :] += 5.0
+    ph_fut[:, 15:, :] -= 3.0
+    y_fut, h_fut = convnext1d_gated_norm_ref(uv_fut, wf, wm, nw, prev_h=ph_fut, alpha_loop=alpha_val)
+    assert_parity(y_ref[:, :15, :], y_fut[:, :15, :], atol=1e-6, rtol=1e-6, label="convnext1d_y_causality")
+    assert_parity(h_ref[:, :15, :], h_fut[:, :15, :], atol=1e-6, rtol=1e-6, label="convnext1d_h_causality")
+    assert (
+        dispatch_kernel("convnext1d_gated_norm", backend=Backend.CPU, framework=Framework.NUMPY)
+        is convnext1d_gated_norm_ref
+    )
+
+    from model1.kernels.triton._utils import HAS_TORCH, HAS_TRITON
+
+    if not HAS_TORCH:
+        return
+    import torch
+
+    from model1.kernels.triton import (
+        convnext1d_gated_norm_torch_ref,
+        convnext1d_gated_norm_triton,
+    )
+
+    # 2. PyTorch ref vs float64 NumPy oracle (both prev_h=None and prev_h!=None)
+    y_t0, h_t0 = convnext1d_gated_norm_torch_ref(
+        torch.tensor(uv), torch.tensor(wf), torch.tensor(wm), torch.tensor(nw)
+    )
+    y_r0, h_r0 = convnext1d_gated_norm_ref(uv, wf, wm, nw)
+    assert_parity(y_t0.numpy(), y_r0, atol=1e-5, rtol=1e-5, label="convnext1d_torch_vs_np_noprev")
+    assert_parity(h_t0.numpy(), h_r0, atol=1e-5, rtol=1e-5, label="convnext1d_h_torch_vs_np_noprev")
+
+    y_t1, h_t1 = convnext1d_gated_norm_torch_ref(
+        torch.tensor(uv),
+        torch.tensor(wf),
+        torch.tensor(wm),
+        torch.tensor(nw),
+        prev_h=torch.tensor(prev_h),
+        alpha_loop=torch.tensor([alpha_val], dtype=torch.float32),
+    )
+    assert_parity(y_t1.numpy(), y_ref, atol=1e-5, rtol=1e-5, label="convnext1d_torch_vs_np_prev")
+    assert_parity(h_t1.numpy(), h_ref, atol=1e-5, rtol=1e-5, label="convnext1d_h_torch_vs_np_prev")
+
+    # 3. On CUDA + Triton: verify exact fwd & bwd gradient parity (with & without prev_h and grad_h_conv)
+    if not (HAS_TRITON and torch.cuda.is_available()):
+        return
+
+    dev = torch.device("cuda")
+    for use_prev in (False, True):
+        uv_r = torch.tensor(uv, device=dev, requires_grad=True)
+        wf_r = torch.tensor(wf, device=dev, requires_grad=True)
+        wm_r = torch.tensor(wm, device=dev, requires_grad=True)
+        nw_r = torch.tensor(nw, device=dev, requires_grad=True)
+        ph_r = torch.tensor(prev_h, device=dev, requires_grad=True) if use_prev else None
+        al_r = torch.tensor([alpha_val], device=dev, dtype=torch.float32, requires_grad=True) if use_prev else None
+
+        uv_k = uv_r.detach().clone().requires_grad_(True)
+        wf_k = wf_r.detach().clone().requires_grad_(True)
+        wm_k = wm_r.detach().clone().requires_grad_(True)
+        nw_k = nw_r.detach().clone().requires_grad_(True)
+        ph_k = ph_r.detach().clone().requires_grad_(True) if ph_r is not None else None
+        al_k = al_r.detach().clone().requires_grad_(True) if al_r is not None else None
+
+        yr, hr = convnext1d_gated_norm_torch_ref(uv_r, wf_r, wm_r, nw_r, prev_h=ph_r, alpha_loop=al_r)
+        yk, hk = convnext1d_gated_norm_triton(uv_k, wf_k, wm_k, nw_k, prev_h=ph_k, alpha_loop=al_k)
+        assert_parity(yk.detach().cpu().numpy(), yr.detach().cpu().numpy(), atol=1e-4, rtol=1e-4, label=f"triton_y_prev{use_prev}")
+        assert_parity(hk.detach().cpu().numpy(), hr.detach().cpu().numpy(), atol=1e-4, rtol=1e-4, label=f"triton_h_prev{use_prev}")
+
+        gy = torch.randn_like(yr)
+        gh = torch.randn_like(hr) if use_prev else None
+        loss_r = (yr * gy).sum() + ((hr * gh).sum() if gh is not None else 0.0)
+        loss_k = (yk * gy).sum() + ((hk * gh).sum() if gh is not None else 0.0)
+        loss_r.backward()
+        loss_k.backward()
+
+        for nm, gr, gk in (
+            ("duv", uv_r.grad, uv_k.grad),
+            ("dwf", wf_r.grad, wf_k.grad),
+            ("dwm", wm_r.grad, wm_k.grad),
+            ("dnw", nw_r.grad, nw_k.grad),
+        ):
+            assert gr is not None and gk is not None
+            assert_parity(gk.cpu().numpy(), gr.cpu().numpy(), atol=5e-4, rtol=5e-4, label=f"triton_{nm}_prev{use_prev}")
+        if use_prev:
+            assert ph_r is not None and ph_k is not None and al_r is not None and al_k is not None
+            assert ph_r.grad is not None and ph_k.grad is not None
+            assert al_r.grad is not None and al_k.grad is not None
+            assert_parity(ph_k.grad.cpu().numpy(), ph_r.grad.cpu().numpy(), atol=5e-4, rtol=5e-4, label="triton_dprev")
+            assert_parity(al_k.grad.cpu().numpy(), al_r.grad.cpu().numpy(), atol=5e-4, rtol=5e-4, label="triton_dalpha")
+

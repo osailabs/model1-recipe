@@ -27,6 +27,10 @@ from model1.kernels.triton import (
     chunk_gated_delta_rule_torch_ref as chunk_gated_delta_rule_ref,
 )
 from model1.kernels.triton import chunk_gated_delta_rule_triton as chunk_gated_delta_rule
+from model1.kernels.triton import (
+    convnext1d_gated_norm_torch_ref as convnext1d_gated_norm_ref,
+)
+from model1.kernels.triton import convnext1d_gated_norm_triton as convnext1d_gated_norm
 from model1.kernels.triton import cut_linear_ce_torch_ref as cut_linear_ce_ref
 from model1.kernels.triton import cut_linear_ce_triton as cut_linear_ce
 from model1.kernels.triton import engram_dot_gate_torch_ref as engram_dot_gate_ref
@@ -74,6 +78,8 @@ __all__ = [
     "chunk_gated_delta_rule_ref",
     "chunked_linear_ce",
     "chunked_weighted_linear_ce",
+    "convnext1d_gated_norm",
+    "convnext1d_gated_norm_ref",
     "cut_linear_ce",
     "cut_linear_ce_ref",
     "engram_dot_gate",
