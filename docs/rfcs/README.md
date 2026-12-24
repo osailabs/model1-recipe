@@ -14,3 +14,4 @@ Use RFCs for decisions that affect multiple teams or **Layer 0–2 contracts**:
 
 ## Index
 - [`RFC 0001`](0001-developmental-stem-english-rung-curriculum.md) — **Developmental STEM-in-Plain-English Synthetic Corpora & Zero-Shock Rung-Ladder Curriculum** *(Draft — Proof-of-Concept validated on Blackwell)*
+- [`RFC 0002`](0002-daughter-eim1-forensics-and-experiments.md) — **`Sauers/daughter-eim1` Architectural Forensics & Planned Single-Axis Compute-Multiplier Experiments** *(Draft — Forensics Complete, `D1`/`D2`/`D3` Registered in ReiShI)*
