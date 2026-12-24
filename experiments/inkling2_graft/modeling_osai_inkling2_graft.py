@@ -51,8 +51,9 @@ class OSAIGraftConfig:
     enable_ouro_exit: bool = True
     enable_copy_pointer: bool = True
     d_ptr: int = 128
-    copy_offset_init: float = -5.5
-    copy_qk_scale_init: float = 0.25
+    copy_offset_init: float = -4.2
+    copy_qk_scale_init: float = 0.50
+    copy_ptr_aux_weight: float = 0.10
 
 
 class SharedSwiGLUHub(nn.Module):
@@ -138,7 +139,7 @@ class UnifiedCopyPointerHead(nn.Module):
         nn.init.constant_(self.copy_offset.bias, copy_offset_init)
 
     def compute_scores(self, h: torch.Tensor) -> torch.Tensor:
-        """Compute causal `[B, T, T]` pointer scores (RMS-normalized + zero-centered via `-log(t+1)`)."""
+        """Compute causal `[B, T, T]` pointer scores (RMS-normalized + exact row-normalized recency prior)."""
         _b, t, d = h.shape
         # RMS-normalize input hidden states so Inkling-2 outlier channels (up to 270!) never explode scores
         h_n = F.rms_norm(h.float(), (d,)).to(dtype=h.dtype)
@@ -150,14 +151,14 @@ class UnifiedCopyPointerHead(nn.Module):
         scores = torch.matmul(q, k.transpose(1, 2)) * (self.qk_scale * self.scale)  # [B, T, T]
         # Per-token learned copy log-odds b_copy(h_t) fixes Daughter-EIM1's novel-token copy leak!
         scores = scores + self.copy_offset(h_n).float()
-        # d=1-centered log-recency prior: -c * ln(|t - j - 1| + 1), normalized by -ln(t+1) for length invariance
+        # d=1-centered log-recency prior, EXACTLY row-normalized so sum_j exp(prior_tj) == 1 at every t!
         pos = torch.arange(t, device=h.device)
         dist = pos.unsqueeze(1) - pos.unsqueeze(0)  # t - j
-        c_slope = F.softplus(self.log_slope_raw).clamp(max=4.0)
-        log_bias = -c_slope * torch.log((dist - 1).abs().float() + 1.0)
-        len_norm = -torch.log(pos.float() + 1.0).unsqueeze(1)  # [T, 1]
-        scores = scores + (log_bias + len_norm).unsqueeze(0)
         causal_mask = dist < 0
+        c_slope = F.softplus(self.log_slope_raw).clamp(max=4.0)
+        log_prior = (-c_slope * torch.log((dist - 1).abs().float() + 1.0)).masked_fill(causal_mask, -1e9)
+        log_prior = log_prior - torch.logsumexp(log_prior, dim=-1, keepdim=True)
+        scores = scores + log_prior.unsqueeze(0)
         return scores.masked_fill(causal_mask.unsqueeze(0), -1e9)
 
 
@@ -319,10 +320,13 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
                         assert self.loop_router_bias is not None
                         pass_bias = self.loop_router_bias[p_idx, li - core_s]
                         hs_f = hidden_states.float().reshape(-1, self_g.hidden_dim)
-                        logits = F.linear(hs_f, self_g.weight)
+                        # Add pass_bias to logits BEFORE score_fn so it gets smooth differentiable gradients
+                        # (zero-init -> exact 0.0 step-0 shock, and pass-specific expert specialization at step >= 1!)
+                        logits = F.linear(hs_f, self_g.weight) + pass_bias
                         scores = self_g.score_fn(logits)
-                        tot_bias = self_g.e_score_correction_bias + pass_bias
-                        indices = torch.topk(scores + tot_bias, self_g.top_k, dim=-1, sorted=False).indices
+                        indices = torch.topk(
+                            scores + self_g.e_score_correction_bias, self_g.top_k, dim=-1, sorted=False
+                        ).indices
                         weights = scores.gather(1, indices)
                         weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
                         return logits, weights * self_g.routed_scaling_factor, indices
@@ -486,6 +490,23 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
         if do_backward:
             assert d_h_all is not None
             try:
+                # Detached-backbone conditional pointer alignment aux loss (teaches Q/K induction immediately on
+                # repeat tokens with zero backbone distortion and zero bias on copy_offset!)
+                if (
+                    self.copy_pointer is not None
+                    and self.graft_cfg.copy_ptr_aux_weight > 0.0
+                ):
+                    p_det = self.copy_pointer.compute_scores(h_s.detach())  # [B, T-1, T-1]
+                    eq_all = ctx_ids.unsqueeze(1) == tgt.unsqueeze(2)  # [B, T-1, T-1]
+                    pos_all = torch.arange(t_len, device=input_ids.device)
+                    vm_all = eq_all & (pos_all.unsqueeze(0) <= pos_all.unsqueeze(1)).unsqueeze(0)
+                    hm_all = vm_all.any(dim=-1)
+                    if hm_all.any():
+                        lz_p = torch.logsumexp(p_det, dim=-1)
+                        sm_p = torch.logsumexp(p_det.masked_fill(~vm_all, -1e9), dim=-1)
+                        ptr_aux = (lz_p - sm_p)[hm_all].mean()
+                        (ptr_aux * (self.graft_cfg.copy_ptr_aux_weight / grad_accum)).backward()
+
                 if ptr_scores_full is not None:
                     assert d_ptr_all is not None
                     torch.autograd.backward([h_s, ptr_scores_full], [d_h_all, d_ptr_all])

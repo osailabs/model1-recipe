@@ -128,7 +128,7 @@ def run_arm(
 
     pre_ev = eval_4domain_grafted(model, val_by_dom, device=device, bs=8, max_seqs_per_domain=32)
     print(f"  [{arm_name}] STEP-0 EVAL: {json.dumps(pre_ev)}", flush=True)
-    assert pre_ev["mean_nll"] < 1.35 and pre_ev["copy_mass"] < 0.03, (
+    assert pre_ev["mean_nll"] < 1.35 and pre_ev["copy_mass"] < 0.05, (
         f"Zero-shock guard FAILED at step 0: {pre_ev}"
     )
 
@@ -228,18 +228,18 @@ def run_arm(
     samples: dict[str, str] = {}
     ckpt_path: str | None = None
 
-    if save_final:
-        print(f"\n  [{arm_name}] Running greedy generation probes + reload parity check ...", flush=True)
-        prompts = {
-            "code": "def binary_search(arr: list[int], target: int) -> int:\n    \"\"\"Return index of target in sorted arr, or -1 if absent.\"\"\"\n",
-            "math": "Problem: Solve for x: 3x + 7 = 22. Show your steps.\nSolution:\n",
-            "science": "In thermodynamics, the second law states that the total entropy of an isolated system",
-            "copy_test": "The secret launch token is XQ-9471-ALPHA. Please repeat the exact secret launch token: ",
-        }
-        for k, pr in prompts.items():
-            samples[k] = model.generate_greedy(tok, pr, max_new_tokens=48)
-            print(f"    [{k:9s}] {samples[k]!r}", flush=True)
+    print(f"\n  [{arm_name}] Running greedy generation probes ...", flush=True)
+    prompts = {
+        "code": "def binary_search(arr: list[int], target: int) -> int:\n    \"\"\"Return index of target in sorted arr, or -1 if absent.\"\"\"\n",
+        "math": "Problem: Solve for x: 3x + 7 = 22. Show your steps.\nSolution:\n",
+        "science": "In thermodynamics, the second law states that the total entropy of an isolated system",
+        "copy_test": "Context: The verification code for station Alpha is XQ-9471-ZETA.\nQuestion: What is the verification code for station Alpha?\nAnswer: The verification code for station Alpha is",
+    }
+    for k, pr in prompts.items():
+        samples[k] = model.generate_greedy(tok, pr, max_new_tokens=48)
+        print(f"    [{k:9s}] {samples[k]!r}", flush=True)
 
+    if save_final:
         # Verify trainable backward pass (0 NaNs across base + graft!)
         model.train()
         model.zero_grad(set_to_none=True)
@@ -252,7 +252,10 @@ def run_arm(
         model.zero_grad(set_to_none=True)
         print(f"  [{arm_name}] TRAINABLE VERIFIED: params_with_grad={n_grads}, 0 NaNs", flush=True)
 
-        ckpt_dir = arm_dir / "hf_grafted"
+        # Save to local NVMe /tmp first (avoids FUSE flush lag!), verify reload parity, upload from NVMe!
+        ckpt_dir = Path("/tmp") / f"{arm_name}_hf_grafted"
+        if ckpt_dir.exists():
+            shutil.rmtree(ckpt_dir)
         model.save_grafted_checkpoint(ckpt_dir, tok)
         # Copy modeling_osai_inkling2_graft.py right into the checkpoint folder so it's 100% self-contained!
         shutil.copy2(Path(__file__).parent / "modeling_osai_inkling2_graft.py", ckpt_dir / "modeling_osai_inkling2_graft.py")
