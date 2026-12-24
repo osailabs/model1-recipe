@@ -5511,6 +5511,16 @@ class SeedV0Model(nn.Module):
                         [nn.Parameter(cloned.attn.dw_med_weights[r_idx].data.clone())]
                     )
                     cloned.attn.max_passes = 1
+                if (
+                    self.cfg.use_loop_moe_bias
+                    and isinstance(cloned.moe, SparseQuatMoE)
+                    and len(ad.alpha_loop_router_biases) > i
+                ):
+                    cloned.moe.router_bias.add_(
+                        (2.0 * torch.tanh(ad.alpha_loop_router_biases[i].float())).to(
+                            cloned.moe.router_bias.dtype
+                        )
+                    )
                 if i == 0 and not (is_extrap and self.cfg.loop_extrap_skip_step_bias):
                     cloned.pre_add_rings = nn.ParameterList(
                         [nn.Parameter(sr.data.clone()) for sr in ad.step_emb_rings]
