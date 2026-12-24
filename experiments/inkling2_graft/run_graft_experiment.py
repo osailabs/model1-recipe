@@ -314,7 +314,61 @@ def main() -> None:
     val_by_dom: dict[str, torch.Tensor] = val_d["by_domain"]
     tok = AutoTokenizer.from_pretrained(args.base_ckpt)
 
-    # Arm A: Strict Control (zero graft modules enabled!)
+    # Arm 1 FIRST: Full Zero-Shock OSAI Frontier Graft (verified + uploaded immediately to model1-seed-ckpt!)
+    graft_cfg = OSAIGraftConfig()
+    res_graft = run_arm(
+        "osai_graft_3.76b",
+        base_ckpt=args.base_ckpt,
+        graft_cfg=graft_cfg,
+        train_tokens=train_tokens,
+        val_by_dom=val_by_dom,
+        out_dir=args.out_dir,
+        target_tokens_m=args.target_tokens_m,
+        micro_bs=args.micro_bs,
+        grad_accum=args.grad_accum,
+        lr_base=args.lr_base,
+        lr_graft=args.lr_graft,
+        eval_every=args.eval_every,
+        save_final=True,
+        tok=tok,
+    )
+
+    hf_seed_sha = ""
+    if args.upload_seed_repo and res_graft["ckpt_dir"]:
+        ckpt_dir = Path(res_graft["ckpt_dir"])
+        readme = (
+            f"# Inkling-2-3.6B + OSAI Frontier Graft v1 (`3.76B` Trainable BF16)\n\n"
+            f"- **Untouched Base:** `OSAILABS/Inkling-2-3.6B-Base` @ `dd755c7c30` (`3.640B` BF16, 4-dom PPL `3.48`)\n"
+            f"- **Zero-Shock Grafts (`+{res_graft['n_graft_params']/1e6:.1f}M` params):** Always-On `SharedSwiGLUHub` (`d=384` x 24L) + "
+            f"3-Tier `MultiScaleEngrams` (sites `0,6,18`) + `PerLayerUnigramPLE` (24L) + "
+            f"`LoopMoE` Pass-Specific Router Bias + `X0`/`Backout` + `OuroExitHead` + "
+            f"`RFC-0002 D1` Unified Copy-Pointer Head (Half-Shifted Keys + learned scale-invariant `b_copy`)\n"
+            f"- **Step-0 Eval:** `mean_nll={res_graft['pre_eval']['mean_nll']:.4f}` (PPL `{res_graft['pre_eval']['mean_ppl']:.2f}`)\n"
+            f"- **Post-{res_graft['tokens_m']}M Graft CPT Eval:** `mean_nll={res_graft['post_eval']['mean_nll']:.4f}` "
+            f"(PPL `{res_graft['post_eval']['mean_ppl']:.2f}` | repeats `{res_graft['post_eval']['rep_nll']:.4f}` | "
+            f"novel `{res_graft['post_eval']['nov_nll']:.4f}` | copy_mass `{res_graft['post_eval']['copy_mass']*100:.1f}%`)\n"
+        )
+        (ckpt_dir / "README.md").write_text(readme, encoding="utf-8")
+        print(f"\n>>> Uploading grafted 3.76B checkpoint to {args.upload_seed_repo}/{args.upload_subdir} ...", flush=True)
+        t_up = time.perf_counter()
+        api = HfApi()
+        api.upload_folder(
+            folder_path=str(ckpt_dir),
+            repo_id=args.upload_seed_repo,
+            path_in_repo=args.upload_subdir,
+            repo_type="model",
+            commit_message=(
+                f"Upload Inkling-2-3.6B OSAI Frontier Graft v1 "
+                f"(3.76B BF16, {res_graft['tokens_m']}M fresh tok, 4-dom PPL {res_graft['post_eval']['mean_ppl']:.2f})"
+            ),
+        )
+        hf_seed_sha = str(api.model_info(args.upload_seed_repo).sha)
+        print(
+            f"PUBLISHED {args.upload_seed_repo}/{args.upload_subdir} @ {hf_seed_sha} in {time.perf_counter()-t_up:.1f}s",
+            flush=True,
+        )
+
+    # Arm 2 SECOND: Strict Control (plain Inkling-2-3.6B-Base on identical fresh tokens!)
     ctrl_cfg = OSAIGraftConfig(
         enable_shared_hub=False,
         enable_engrams=False,
@@ -341,25 +395,6 @@ def main() -> None:
         tok=tok,
     )
 
-    # Arm B: Full Zero-Shock OSAI Frontier Graft!
-    graft_cfg = OSAIGraftConfig()
-    res_graft = run_arm(
-        "osai_graft_3.76b",
-        base_ckpt=args.base_ckpt,
-        graft_cfg=graft_cfg,
-        train_tokens=train_tokens,
-        val_by_dom=val_by_dom,
-        out_dir=args.out_dir,
-        target_tokens_m=args.target_tokens_m,
-        micro_bs=args.micro_bs,
-        grad_accum=args.grad_accum,
-        lr_base=args.lr_base,
-        lr_graft=args.lr_graft,
-        eval_every=args.eval_every,
-        save_final=True,
-        tok=tok,
-    )
-
     step0_shock = round(res_graft["pre_eval"]["mean_nll"] - res_ctrl["pre_eval"]["mean_nll"], 4)
     final_delta = round(res_graft["post_eval"]["mean_nll"] - res_ctrl["post_eval"]["mean_nll"], 4)
     rep_delta = round(res_graft["post_eval"]["rep_nll"] - res_ctrl["post_eval"]["rep_nll"], 4)
@@ -370,53 +405,22 @@ def main() -> None:
         "final_graft_vs_ctrl_delta_nll": final_delta,
         "final_repeat_delta_nll": rep_delta,
         "final_novel_delta_nll": nov_delta,
+        "hf_seed_repo": args.upload_seed_repo,
+        "hf_seed_subdir": args.upload_subdir,
+        "hf_seed_sha": hf_seed_sha,
         "ctrl": res_ctrl,
         "graft": res_graft,
     }
-
-    # Upload grafted checkpoint cleanly to OSAILABS/model1-seed-ckpt (NEVER touches Inkling-2-3.6B-Base!)
-    if args.upload_seed_repo and res_graft["ckpt_dir"]:
-        ckpt_dir = Path(res_graft["ckpt_dir"])
-        readme = (
-            f"# Inkling-2-3.6B + OSAI Frontier Graft v1 (`3.76B` Trainable BF16)\n\n"
-            f"- **Untouched Base:** `OSAILABS/Inkling-2-3.6B-Base` @ `dd755c7c30` (`3.640B` BF16)\n"
-            f"- **Zero-Shock Grafts (`+118M` params):** Always-On `SharedSwiGLUHub` (`d=384` x 24L) + "
-            f"3-Tier `MultiScaleEngrams` (sites `0,6,18`) + `PerLayerUnigramPLE` (24L) + "
-            f"`LoopMoE` Pass-Specific Router Bias + `X0`/`Backout` + `OuroExitHead` + "
-            f"`RFC-0002 D1` Unified Copy-Pointer Head (Half-Shifted Keys + learned scale-invariant `b_copy`)\n"
-            f"- **Step-0 Zero-Shock ΔNLL:** `{step0_shock:+.4f}` nats\n"
-            f"- **Iso-{res_graft['tokens_m']}M Controlled A/B vs Plain Base CPT:** "
-            f"`{res_graft['post_eval']['mean_nll']:.4f}` (PPL `{res_graft['post_eval']['mean_ppl']:.2f}`) vs "
-            f"`{res_ctrl['post_eval']['mean_nll']:.4f}` (PPL `{res_ctrl['post_eval']['mean_ppl']:.2f}`) "
-            f"(`{final_delta:+.4f}` nats overall | repeats `{rep_delta:+.4f}` | novel `{nov_delta:+.4f}`)\n"
-        )
-        (ckpt_dir / "README.md").write_text(readme, encoding="utf-8")
-        (ckpt_dir / "graft_ab_report.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-
-        print(f"\n>>> Uploading grafted 3.76B checkpoint to {args.upload_seed_repo}/{args.upload_subdir} ...", flush=True)
-        t_up = time.perf_counter()
-        api = HfApi()
-        api.upload_folder(
-            folder_path=str(ckpt_dir),
-            repo_id=args.upload_seed_repo,
-            path_in_repo=args.upload_subdir,
-            repo_type="model",
-            commit_message=(
-                f"Upload Inkling-2-3.6B OSAI Frontier Graft v1 "
-                f"(PPL {res_graft['post_eval']['mean_ppl']:.2f} vs ctrl {res_ctrl['post_eval']['mean_ppl']:.2f}, "
-                f"delta={final_delta:+.4f} nats)"
-            ),
-        )
-        info = api.model_info(args.upload_seed_repo)
-        summary["hf_seed_repo"] = args.upload_seed_repo
-        summary["hf_seed_subdir"] = args.upload_subdir
-        summary["hf_seed_sha"] = info.sha
-        print(
-            f"PUBLISHED {args.upload_seed_repo}/{args.upload_subdir} @ {info.sha} in {time.perf_counter()-t_up:.1f}s",
-            flush=True,
-        )
-
     (args.out_dir / "graft_ab_report.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    if args.upload_seed_repo and hf_seed_sha:
+        api = HfApi()
+        api.upload_file(
+            path_or_fileobj=str(args.out_dir / "graft_ab_report.json"),
+            path_in_repo=f"{args.upload_subdir}/graft_ab_report.json",
+            repo_id=args.upload_seed_repo,
+            repo_type="model",
+            commit_message=f"Add controlled A/B graft report (delta={final_delta:+.4f} nats vs plain base CPT)",
+        )
     print("\n=== GRAFT A/B COMPLETE ===", flush=True)
     print(
         json.dumps(
