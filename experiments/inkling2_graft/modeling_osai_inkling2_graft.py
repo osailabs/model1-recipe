@@ -272,10 +272,25 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
 
         self.base.model.embed_tokens.register_forward_hook(_embed_hook)
 
-        # Hook each layer's MLP & DecoderLayer cleanly (zero monkey-patch of weights!)
+        # Hook each layer's MLP & DecoderLayer cleanly (100% activation-checkpointing safe via stateless cache_offset!)
+        num_loop_layers = core_e - core_s
         for l_idx in range(n_layers):
             layer = self.base.model.layers[l_idx]
             is_loop = core_s <= l_idx < core_e
+
+            if is_loop:
+                def _make_pre_hook(li: int) -> Any:
+                    def _pre_hook(_mod: nn.Module, _args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+                        co = int(kwargs.get("cache_offset", 0))
+                        if co == 0:
+                            p_idx = 0
+                        else:
+                            p_idx = 1 + (co - (n_layers - core_s)) // max(1, num_loop_layers)
+                        self._ctx["cur_pass"][li] = max(0, min(n_passes - 1, p_idx))
+
+                    return _pre_hook
+
+                layer.self_attn.register_forward_pre_hook(_make_pre_hook(l_idx), with_kwargs=True)
 
             # (a) Shared SwiGLU Hub + Loop-MoE Pass-Specific Router Bias on MLP!
             if self.graft_cfg.enable_loop_moe_bias and is_loop:
@@ -284,8 +299,7 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
 
                 def _make_loop_gate(orig_fn: Any, li: int) -> Any:
                     def _loop_gate(self_g: nn.Module, hidden_states: torch.Tensor) -> tuple[torch.Tensor, ...]:
-                        p_idx = self._ctx["pass_ctr"][li] % n_passes
-                        self._ctx["pass_ctr"][li] += 1
+                        p_idx = self._ctx["cur_pass"][li]
                         assert self.loop_router_bias is not None
                         pass_bias = self.loop_router_bias[p_idx, li - core_s]
                         hs_f = hidden_states.float().reshape(-1, self_g.hidden_dim)
@@ -324,11 +338,8 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
                     if self.alpha_x0 is not None and "x0" in self._ctx:
                         h = h + self.alpha_x0[li].to(dtype=h.dtype) * self._ctx["x0"]
                     # Capture end of loop pass 0 on layer core_e - 1 for Backout subtraction at Coda!
-                    if li == core_e - 1:
-                        c_end = self._ctx["core_end_calls"]
-                        if c_end == 0:
-                            self._ctx["h_pass0"] = h
-                        self._ctx["core_end_calls"] = c_end + 1
+                    if li == core_e - 1 and self._ctx["cur_pass"][li] == 0 and "h_pass0" not in self._ctx:
+                        self._ctx["h_pass0"] = h
                     if li == n_layers - 1 and self.alpha_backout is not None and "h_pass0" in self._ctx:
                         h = h - self.alpha_backout[0].to(dtype=h.dtype) * self._ctx["h_pass0"]
                     return h
@@ -340,8 +351,7 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
     def _prepare_ctx(self, input_ids: torch.Tensor) -> None:
         n_layers = int(self.base.config.num_hidden_layers)
         self._ctx = {
-            "pass_ctr": [0] * n_layers,
-            "core_end_calls": 0,
+            "cur_pass": [0] * n_layers,
         }
         if self.graft_cfg.enable_engrams:
             h_bi, h_tri, h_skip = _compute_engram_hashes(input_ids, self.graft_cfg.engram_buckets)
@@ -349,15 +359,15 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
             self._ctx["h_tri"] = h_tri
             self._ctx["h_skip"] = h_skip
         if self.graft_cfg.enable_ple:
-            # Exact collision-free for top `ple_buckets` token IDs, deterministic mod fold for rare tail
             self._ctx["ple_ids"] = input_ids.to(torch.int64) & (self.graft_cfg.ple_buckets - 1)
 
-    def forward_hidden(self, input_ids: torch.Tensor) -> torch.Tensor:
+    def forward_hidden(self, input_ids: torch.Tensor, *, keep_ctx: bool = False) -> torch.Tensor:
         self._prepare_ctx(input_ids)
         try:
             out = self.base.model(input_ids=input_ids, use_cache=False).last_hidden_state
         finally:
-            self._ctx.clear()
+            if not keep_ctx:
+                self._ctx.clear()
         return out
 
     def compute_exact_loss_and_metrics(
@@ -373,7 +383,7 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
         Never materializes `[B, T, V]` for the whole sequence; mathematically 100% identical to
         `both = softmax(cat([vocab_logits, pointer_scores])); (p + scatter_add(copy)).log()`.
         """
-        h_all = self.forward_hidden(input_ids)
+        h_all = self.forward_hidden(input_ids, keep_ctx=do_backward)
         h_s = h_all[:, :-1, :]  # [B, T-1, D]
         tgt = input_ids[:, 1:]  # [B, T-1]
         _b, t_len, _ = h_s.shape
@@ -459,11 +469,14 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
 
         if do_backward:
             assert d_h_all is not None
-            if ptr_scores_full is not None:
-                assert d_ptr_all is not None
-                torch.autograd.backward([h_s, ptr_scores_full], [d_h_all, d_ptr_all])
-            else:
-                h_s.backward(d_h_all)
+            try:
+                if ptr_scores_full is not None:
+                    assert d_ptr_all is not None
+                    torch.autograd.backward([h_s, ptr_scores_full], [d_h_all, d_ptr_all])
+                else:
+                    h_s.backward(d_h_all)
+            finally:
+                self._ctx.clear()
 
         return {
             "nll": nll_sum / max(1, tok_cnt),

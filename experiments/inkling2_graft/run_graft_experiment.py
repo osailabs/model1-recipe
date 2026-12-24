@@ -115,6 +115,10 @@ def run_arm(
         device_map=device,
         experts_implementation="grouped_mm",
     )
+    if hasattr(base, "activation_checkpointing_enable"):
+        base.activation_checkpointing_enable()
+    else:
+        base.gradient_checkpointing_enable()
     enable_inkling2_fast_kernels(base, seq_len=seq_len, compile_experts=True)
     model = OSAIInkling2GraftedForCausalLM(base, graft_cfg)
 
