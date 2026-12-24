@@ -292,7 +292,7 @@ def main() -> None:
     )
     ap.add_argument("--out-dir", type=Path, default=Path("/teamspace/studios/this_studio/inkling2_graft_work"))
     ap.add_argument("--target-tokens-m", type=float, default=5.0, help="Fresh tokens per arm (5M = ~5-6m per arm)")
-    ap.add_argument("--seq-offset", type=int, default=16000, help="Start offset in heal_tokens.pt (>13.1M seen -> 100% fresh!)")
+    ap.add_argument("--seq-offset", type=int, default=16000, help="Start offset in heal_tokens.pt (>13.1M seen -> fresh!)")
     ap.add_argument("--micro-bs", type=int, default=4)
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--lr-base", type=float, default=1.0e-4)
