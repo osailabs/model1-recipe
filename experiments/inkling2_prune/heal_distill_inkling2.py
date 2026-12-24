@@ -20,6 +20,7 @@ import json
 import math
 import os
 import time
+import types
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +28,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoTokenizer
-from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForCausalLM
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+from transformers.models.inkling2_loop.modeling_inkling2_loop import (
+    Inkling2LoopForCausalLM,
+    eager_attention_forward,
+)
 
 from experiments.inkling2_prune.reap_prune_inkling2 import (
     INKLING_MODEL,
@@ -258,6 +263,128 @@ class AuxFreeRouterBalancer:
         self._hooks.clear()
 
 
+_FLEX_CACHE: dict[tuple[int, str], tuple[Any, Any]] = {}
+
+
+def enable_inkling2_fast_kernels(
+    model: Inkling2LoopForCausalLM,
+    *,
+    seq_len: int = 1024,
+    compile_experts: bool = True,
+) -> None:
+    """Enable exact Flash-style FlexAttention + closed-form sink scaling + compiled MoE experts.
+
+    Replaces Inkling-2's unfused O(T^2) eager attention + relative-position gather with PyTorch's
+    fused `flex_attention` (enable_gqa=True, causal block_mask, return_lse=True) and exact closed-form
+    per-token sink scaling `out * sigmoid(lse - sink)`, plus in-place `.compile()` on MoE experts
+    (preserving exact `state_dict` keys for `save_pretrained`).
+    """
+    from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+
+    device = next(model.parameters()).device
+    if device.type != "cuda":
+        return
+
+    cache_key = (seq_len, str(device))
+    if cache_key not in _FLEX_CACHE:
+        bmask = create_block_mask(
+            lambda b, h, q_idx, kv_idx: q_idx >= kv_idx,
+            B=None,
+            H=None,
+            Q_LEN=seq_len,
+            KV_LEN=seq_len,
+            device=device,
+        )
+        flex_c = torch.compile(flex_attention)
+        _FLEX_CACHE[cache_key] = (bmask, flex_c)
+    bmask, flex_c = _FLEX_CACHE[cache_key]
+
+    # Register exact FlexAttention + closed-form sink handler for fixed seq_len (falls back to eager otherwise)
+    def inkling2_flex_attention(
+        module: nn.Module,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        scaling: float,
+        dropout: float = 0.0,
+        position_bias: torch.Tensor | None = None,
+        sinks: torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if (
+            query.shape[2] == seq_len
+            and key.shape[2] == seq_len
+            and position_bias is not None
+            and sinks is not None
+            and dropout == 0.0
+        ):
+            rel_logits = position_bias  # [B, H, T, rel_extent] directly from fast rpb.forward!
+            max_d = int(rel_logits.shape[-1]) - 1
+
+            def smod(score: torch.Tensor, b: Any, h: Any, q_idx: Any, kv_idx: Any) -> torch.Tensor:
+                dist = (q_idx - kv_idx).clamp(0, max_d)
+                return score + rel_logits[b, h, q_idx, dist]
+
+            out, lse = flex_c(
+                query,
+                key,
+                value,
+                score_mod=smod,
+                block_mask=bmask,
+                scale=scaling,
+                enable_gqa=True,
+                return_lse=True,
+            )
+            gate = torch.sigmoid(lse.float() - sinks.squeeze(-1).float()).unsqueeze(-1)
+            out = (out.float() * gate).to(query.dtype).transpose(1, 2).contiguous()
+            return out, None
+        return eager_attention_forward(
+            module,
+            query,
+            key,
+            value,
+            attention_mask,
+            scaling=scaling,
+            dropout=dropout,
+            position_bias=position_bias,
+            sinks=sinks,
+            **kwargs,
+        )
+
+    ALL_ATTENTION_FUNCTIONS["inkling2_flex"] = inkling2_flex_attention
+    model.config._attn_implementation = "inkling2_flex"
+
+    # Patch each layer's relative_position_bias to skip O(T^2) gather/masked_fill at seq_len (flex score_mod indexes directly!)
+    for layer in model.model.layers:
+        rpb = layer.self_attn.relative_position_bias
+        orig_rpb_fwd = rpb.forward
+
+        def _make_fast_rpb(orig_fn: Any) -> Any:
+            def _fast_rpb(
+                self_rpb: nn.Module,
+                hidden_states: torch.Tensor,
+                relative_distance: torch.Tensor,
+                position_ids: torch.Tensor,
+            ) -> torch.Tensor:
+                if (
+                    hidden_states.shape[1] == seq_len
+                    and relative_distance.shape[-1] == seq_len
+                    and getattr(model.config, "_attn_implementation", None) == "inkling2_flex"
+                ):
+                    rs = self_rpb.linear(hidden_states).view(*hidden_states.shape[:-1], self_rpb.num_heads, -1)
+                    rs = self_rpb.norm(rs, position_ids)
+                    return (rs @ self_rpb.proj).transpose(1, 2).contiguous()
+                return orig_fn(hidden_states, relative_distance, position_ids)
+
+            return _fast_rpb
+
+        rpb.forward = types.MethodType(_make_fast_rpb(orig_rpb_fwd), rpb)
+        if compile_experts:
+            # In-place compile preserves exact state_dict keys (zero `_orig_mod.` prefix!)
+            layer.mlp.experts.compile()
+
+
 def _chunked_kl_ce_backward(
     student: Inkling2LoopForCausalLM,
     s_hidden: torch.Tensor,
@@ -269,9 +396,9 @@ def _chunked_kl_ce_backward(
     kl_alpha: float = 0.70,
     kl_temp: float = 1.5,
     top_k: int = 64,
-    slice_t: int = 128,
+    slice_t: int = 256,
 ) -> tuple[float, float, float]:
-    """Exact chunked-backward Top-K KL + CE over 200K vocab (<1.0 GB peak logits instead of ~16 GB!).
+    """Exact chunked-backward Top-K KL + CE over 200K vocab (<1.5 GB peak logits instead of ~16 GB!).
 
     Backpropagates each `slice_t` chunk through `lm_head` + `logit_softcap` immediately so the
     200K-vocab FP32 logit graph is freed before the next slice allocates, then runs a single
@@ -295,11 +422,13 @@ def _chunked_kl_ce_backward(
 
         if teacher is not None and t_hidden is not None and kl_alpha > 0.0:
             with torch.no_grad():
-                t_logits = teacher.logit_softcap(teacher.lm_head(t_hidden[:, c0:c1, :]).float())
-                t_top_v, t_top_i = torch.topk(t_logits, k=top_k, dim=-1)
+                # Softcap tanh(x/30)*30 is strictly monotonic -> topk in BF16 gives identical top-64 indices at 2x less HBM!
+                t_logits_bf = teacher.lm_head(t_hidden[:, c0:c1, :])
+                t_top_bf, t_top_i = torch.topk(t_logits_bf, k=top_k, dim=-1)
+                t_top_v = teacher.logit_softcap(t_top_bf.float())
                 t_probs = F.softmax(t_top_v / kl_temp, dim=-1)
                 t_logp = torch.log(t_probs.clamp(min=1e-9))
-                del t_logits, t_top_v
+                del t_logits_bf, t_top_bf, t_top_v
             s_top_v = s_logits.gather(-1, t_top_i)
             s_logp = F.log_softmax(s_top_v / kl_temp, dim=-1)
             kl = (t_probs * (t_logp - s_logp)).sum(dim=-1).mean() * (kl_temp * kl_temp)
@@ -335,6 +464,7 @@ def main() -> None:
     ap.add_argument("--kl-temp", type=float, default=1.5)
     ap.add_argument("--router-bias-gamma", type=float, default=1e-3, help="DeepSeek-V3 aux-free router balance gamma")
     ap.add_argument("--grad-ckpt", action="store_true", help="Enable activation checkpointing (recommended on 96GB)")
+    ap.add_argument("--no-fast-kernels", action="store_true", help="Disable FlexAttention+sink & compiled MoE speedup")
     ap.add_argument("--eval-every", type=int, default=100)
     ap.add_argument("--save-every", type=int, default=250, help="Save rolling best/latest HF checkpoint every N steps")
     ap.add_argument("--publish-repo", type=str, default="", help="Optional HF repo ID to publish healed checkpoint")
@@ -381,6 +511,12 @@ def main() -> None:
         teacher.eval()
         for p in teacher.parameters():
             p.requires_grad_(False)
+
+    if device == "cuda" and not args.no_fast_kernels:
+        print("Enabling Inkling-2 FlexAttention+Sink + compiled MoE experts on student & teacher ...", flush=True)
+        enable_inkling2_fast_kernels(student, seq_len=seq_len, compile_experts=True)
+        if teacher is not None:
+            enable_inkling2_fast_kernels(teacher, seq_len=seq_len, compile_experts=True)
 
     # Differential LR groups: full LR on pruned MoE experts & routers, gentler LR on untouched 26B shared backbone
     moe_params: list[nn.Parameter] = []
@@ -429,8 +565,13 @@ def main() -> None:
 
     def _save_snapshot(dst: Path, step_idx: int, ev_rec: dict[str, Any]) -> None:
         dst.mkdir(parents=True, exist_ok=True)
-        student.save_pretrained(dst, safe_serialization=True)
-        tok_cache.save_pretrained(dst)
+        prev_attn = student.config._attn_implementation
+        student.config._attn_implementation = "eager"
+        try:
+            student.save_pretrained(dst, safe_serialization=True)
+            tok_cache.save_pretrained(dst)
+        finally:
+            student.config._attn_implementation = prev_attn
         snap_rep = {
             "mode": args.mode,
             "optimizer": opt_name,
@@ -553,6 +694,7 @@ def main() -> None:
         if device == "cuda":
             torch.cuda.empty_cache()
 
+    student.config._attn_implementation = "eager"
     verify_trainable_backward(student, device=device)
     ckpt_out = args.out_dir / "hf_model"
     ckpt_out.mkdir(parents=True, exist_ok=True)
