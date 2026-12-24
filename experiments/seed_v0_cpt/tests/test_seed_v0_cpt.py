@@ -3242,6 +3242,108 @@ def test_batched_soap_parity_and_dead_slice_safety() -> None:
         assert err_l < 1e-4 and err_r < 1e-4, f"SOAP basis orthogonality drift: L={err_l}, R={err_r}"
 
 
+def test_rung0_convnext_3_1_full_zero_shock_scalability_and_roundtrip(tmp_path: Path) -> None:
+    """Verify scalable Rung-0 convnext_3_1 + OCA-v1 + Loop-MoE + PLE + Engrams grows with 0 shock."""
+    torch = pytest.importorskip("torch")
+    from experiments.seed_v0_cpt.engram import EngramBankSpec
+    from experiments.seed_v0_cpt.model import SeedV0Budget, SeedV0Config, SeedV0Model
+    from experiments.seed_v0_cpt.ple import PerLayerEmbeddingBank, PLEConfig
+
+    torch.manual_seed(1701)
+    cfg = SeedV0Config(
+        vocab_size=128,
+        d_vocab=16,
+        n_vocab_rings=1,
+        n_rings=1,
+        d_ring=32,
+        n_heads=4,
+        n_kv_heads=2,
+        n_head_groups=1,
+        k_hub=2,
+        d_hub=16,
+        n_experts=4,
+        active_k=1,
+        d_exp=16,
+        max_seq_len=32,
+        mlp_mode="quat_gp",
+        moe_every=1,
+        n_preamble=1,
+        n_core=4,
+        n_coda=1,
+        n_loops=2,
+        max_loop_adapters=4,
+        use_value_residual=True,
+        use_pin4_norm=True,
+        n_spin4_heads=2,
+        spin4_pos_mode="hybrid_rope",
+        attn_gate_mode="headwise",
+        use_canon_conv=True,
+        canon_kernel=4,
+        use_x0_residual=True,
+        use_backout=True,
+        use_mhc=True,
+        mhc_dyn_dim=4,
+        attn_pattern="convnext_3_1",
+        use_canon_b=True,
+        use_key_residual=True,
+        use_diff_attn=True,
+        use_cross_loop_attn=True,
+        use_gaussian_lens=True,
+        use_oca_freeslot=True,
+        use_loop_moe_bias=True,
+    )
+    engrams = (
+        EngramBankSpec(
+            name="hot_bigram", ngrams=((0, 1),), n_heads=2, n_buckets=64, d_head=8,
+            dropout_p=0.0, tier="hot", alpha_init=0.05, conv_kernel=4, seed_offset=11,
+        ),
+        EngramBankSpec(
+            name="skip_bigram", ngrams=((0, 2), (0, 3)), n_heads=2, n_buckets=64, d_head=8,
+            dropout_p=0.0, tier="skip", alpha_init=0.05, conv_kernel=4, seed_offset=37,
+        ),
+    )
+    model = SeedV0Model(cfg, budget=SeedV0Budget.unlimited(), engram_specs=engrams)
+    model.activate_all_rings_()
+    ple = PerLayerEmbeddingBank(
+        PLEConfig(vocab_size=128, n_physical_layers=len(model.all_layers()), d_ple=8, dropout_p=0.0, alpha_init=0.05),
+        n_rings=1,
+        d_ring=32,
+    )
+    model.attach_ple_bank_(ple)
+    model.eval()
+
+    x = torch.randint(0, 128, (2, 16))
+    with torch.no_grad():
+        ref_logits, _ = model(x, n_loops=3)
+
+    # Grow across width, vocab rank, heads (incl. RingConvNeXt1D extra_groups!), hub, experts, depth, loops
+    assert model.grow_width_(1)
+    assert model.grow_vocab_rank_(1)
+    assert model.grow_heads_(1)
+    assert model.grow_hub_(2)
+    assert model.add_experts_(2) == 12
+    assert model.graft_experts_() > 0
+    assert model.grow_depth_("core", 1)
+    assert model.grow_loop_adapters_(1) == 1
+
+    model.eval()
+    with torch.no_grad():
+        grown_logits, _ = model(x, n_loops=3)
+    drift = float((grown_logits - ref_logits).abs().max().item())
+    assert drift < 1e-4, f"Zero-shock multi-axis growth drift too large on convnext_3_1: {drift}"
+
+    # Verify SafeTensors save/load round-trip preserves exact grown convnext_3_1 topology & logits
+    ckpt_dir = tmp_path / "grown_cn31"
+    model.save_safetensors_dir(ckpt_dir, tag="test-grown", stage="r1", tokens_seen=100, step=10)
+    reloaded, _ = SeedV0Model.load_safetensors_dir(ckpt_dir, device="cpu", load_engrams=True)
+    reloaded.eval()
+    with torch.no_grad():
+        reloaded_logits, _ = reloaded(x, n_loops=3)
+    rt_drift = float((reloaded_logits - grown_logits).abs().max().item())
+    assert rt_drift < 1e-5, f"SafeTensors round-trip drift: {rt_drift}"
+
+
+
 
 
 

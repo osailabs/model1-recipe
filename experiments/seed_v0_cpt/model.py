@@ -2364,6 +2364,140 @@ class RingSpinDeltaAttn(nn.Module):
         return out, []
 
 
+class _ConvNeXtGroup(nn.Module):
+    """Zero-shock channel group appended to `RingConvNeXt1D` during `grow_heads_()`."""
+
+    def __init__(
+        self,
+        n_rings: int,
+        d_ring: int,
+        d_mix: int,
+        n_layers: int,
+        *,
+        kernel_size: int = 7,
+        med_dilation: int = 4,
+        max_passes: int = 4,
+        use_fp8: bool = False,
+    ) -> None:
+        super().__init__()
+        self.n_rings = int(n_rings)
+        self.d_ring = int(d_ring)
+        self.d_mix = int(d_mix)
+        self.d_fine = self.d_mix // 2
+        self.d_med = self.d_mix - self.d_fine
+        self.n_layers = int(n_layers)
+        self.kernel_size = int(kernel_size)
+        self.med_dilation = int(med_dilation)
+        self.max_passes = max(1, int(max_passes))
+        self.use_fp8 = bool(use_fp8)
+
+        res_std = 0.02 / math.sqrt(2.0 * max(1, self.n_layers))
+        # Outer group gate zero-init -> exact 0.000e+00 Step-0 drift; active alpha_in=1 -> Step-1 slope
+        self.group_alpha = nn.Parameter(torch.zeros((1,), dtype=torch.float32))
+        self.alpha_in = nn.ParameterList(
+            [nn.Parameter(torch.ones((1,), dtype=torch.float32)) for _ in range(self.n_rings)]
+        )
+        self.w_in_rings = nn.ModuleList()
+        self.w_o_rings = nn.ModuleList()
+        for _ in range(self.n_rings):
+            w_in = nn.Linear(self.d_ring, 2 * self.d_mix, bias=False)
+            w_o = nn.Linear(self.d_mix, self.d_ring, bias=False)
+            nn.init.normal_(w_in.weight, std=0.02)
+            nn.init.normal_(w_o.weight, std=res_std)
+            self.w_in_rings.append(w_in)
+            self.w_o_rings.append(w_o)
+
+        w_f0 = torch.empty((self.d_fine, 1, self.kernel_size), dtype=torch.float32)
+        w_m0 = torch.empty((self.d_med, 1, self.kernel_size), dtype=torch.float32)
+        nn.init.normal_(w_f0, std=0.02)
+        nn.init.normal_(w_m0, std=0.02)
+        w_f0[:, 0, -1] = 1.0
+        w_m0[:, 0, -1] = 1.0
+        self.dw_fine_weights = nn.ParameterList(
+            [nn.Parameter(w_f0.clone()) for _ in range(self.max_passes)]
+        )
+        self.dw_med_weights = nn.ParameterList(
+            [nn.Parameter(w_m0.clone()) for _ in range(self.max_passes)]
+        )
+        self.alpha_loop_conv = nn.Parameter(torch.zeros((1,), dtype=torch.float32))
+        self.o_norm = nn.RMSNorm(self.d_mix, eps=1e-6)
+
+    def grow_rings_(
+        self, delta_c: int, optimizer: torch.optim.Optimizer | None = None
+    ) -> list[tuple[nn.Parameter, str]]:
+        dev = self.w_in_rings[0].weight.device
+        dt = self.w_in_rings[0].weight.dtype
+        res_std = 0.02 / math.sqrt(2.0 * max(1, self.n_layers))
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(int(delta_c)):
+            a = nn.Parameter(torch.zeros(1, device=dev, dtype=torch.float32))
+            w_in = nn.Linear(self.d_ring, 2 * self.d_mix, bias=False).to(device=dev, dtype=dt)
+            w_o = nn.Linear(self.d_mix, self.d_ring, bias=False).to(device=dev, dtype=dt)
+            nn.init.normal_(w_in.weight, std=0.02)
+            nn.init.normal_(w_o.weight, std=res_std)
+            self.alpha_in.append(a)
+            self.w_in_rings.append(w_in)
+            self.w_o_rings.append(w_o)
+            added.extend([(a, "gate"), (w_in.weight, "muon"), (w_o.weight, "muon")])
+        self.n_rings += int(delta_c)
+        register_new_params_in_optimizer(optimizer, added)
+        return added
+
+    def grow_loop_passes_(
+        self, delta_loops: int, optimizer: torch.optim.Optimizer | None = None
+    ) -> list[tuple[nn.Parameter, str]]:
+        dl = int(delta_loops)
+        if dl <= 0:
+            return []
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(dl):
+            wf = nn.Parameter(self.dw_fine_weights[-1].data.clone())
+            wm = nn.Parameter(self.dw_med_weights[-1].data.clone())
+            self.dw_fine_weights.append(wf)
+            self.dw_med_weights.append(wm)
+            added.extend([(wf, "adamw"), (wm, "adamw")])
+        self.max_passes = len(self.dw_fine_weights)
+        register_new_params_in_optimizer(optimizer, added)
+        return added
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        prev_h: torch.Tensor | None = None,
+        loop_pass_idx: int = 0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.n_rings == 1:
+            w_in = self.w_in_rings[0].weight * self.alpha_in[0].to(self.w_in_rings[0].weight.dtype)
+        else:
+            w_in = torch.cat(
+                [
+                    r.weight * a.to(r.weight.dtype)
+                    for r, a in zip(self.w_in_rings, self.alpha_in, strict=True)
+                ],
+                dim=1,
+            )
+        uv = linear_op(x, w_in, use_fp8=self.use_fp8)
+        r_idx = min(max(0, int(loop_pass_idx)), len(self.dw_fine_weights) - 1)
+        y, h_conv = convnext1d_gated_norm(
+            uv,
+            self.dw_fine_weights[r_idx],
+            self.dw_med_weights[r_idx],
+            self.o_norm.weight,
+            prev_h=prev_h,
+            alpha_loop=self.alpha_loop_conv,
+            med_dilation=self.med_dilation,
+            eps=1e-6,
+        )
+        y = y.to(x.dtype)
+        if self.n_rings == 1:
+            w_o = self.w_o_rings[0].weight
+        else:
+            w_o = torch.cat([r.weight for r in self.w_o_rings], dim=0)
+        out = linear_op(y, w_o, use_fp8=self.use_fp8)
+        return out * self.group_alpha.to(out.dtype), h_conv
+
+
 class RingConvNeXt1D(nn.Module):
     """Ring-isolated Dual-Scale Strictly Causal Pass-Specific ConvNeXt-1D ("Fuzzy Skim", EXP-0013).
 
@@ -2379,7 +2513,8 @@ class RingConvNeXt1D(nn.Module):
          Sec. 4.3, bounded & zero-initialized for `0.000e+00` Step-0 parity).
       4. Instantaneous channel-competitive RMSNorm (`o_norm`) + SiLU gating (`100%` parallel,
          `0` prefix scan, `0` future leakage).
-      5. Ring-factored output projection `W_o: d_mix -> d_model` (FP8-capable).
+      5. Ring-factored output projection `W_o: d_mix -> d_model` (FP8-capable), plus exact
+         zero-shock channel-group expansion via `grow_heads_()` (`extra_groups`).
     """
 
     def __init__(
@@ -2395,6 +2530,7 @@ class RingConvNeXt1D(nn.Module):
         med_dilation: int = 4,
         max_passes: int = 4,
         use_fp8: bool = False,
+        base_d_mix_override: int | None = None,
     ) -> None:
         super().__init__()
         self.n_rings = int(n_rings)
@@ -2404,7 +2540,14 @@ class RingConvNeXt1D(nn.Module):
         self.d_head = int(d_ring) // int(n_heads)
         self.d_base = int(n_heads) * int(n_head_groups) * self.d_head
         self.conv_expand = float(conv_expand)
-        self.d_mix = max(16, round((self.conv_expand * float(self.d_base)) / 16.0) * 16)
+        self.d_group_unit = max(
+            16, round((self.conv_expand * float(self.n_heads_per_group * self.d_head)) / 16.0) * 16
+        )
+        self.d_mix = (
+            int(base_d_mix_override)
+            if base_d_mix_override is not None
+            else max(16, round((self.conv_expand * float(self.d_base)) / 16.0) * 16)
+        )
         self.d_fine = self.d_mix // 2
         self.d_med = self.d_mix - self.d_fine
         self.n_layers = int(n_layers)
@@ -2447,6 +2590,7 @@ class RingConvNeXt1D(nn.Module):
         # Per-block cross-pass state carry gate (Sec. 4.3, bounded via tanh, zero-init)
         self.alpha_loop_conv = nn.Parameter(torch.zeros((1,), dtype=torch.float32))
         self.o_norm = nn.RMSNorm(self.d_mix, eps=1e-6)
+        self.extra_groups = nn.ModuleList()
 
     @property
     def n_head_groups(self) -> int:
@@ -2473,6 +2617,60 @@ class RingConvNeXt1D(nn.Module):
             added.extend([(a, "gate"), (w_in.weight, "muon"), (w_o.weight, "muon")])
         self.n_rings += int(delta_c)
         register_new_params_in_optimizer(optimizer, added)
+        for eg in self.extra_groups:
+            assert isinstance(eg, _ConvNeXtGroup)
+            eg.grow_rings_(delta_c, optimizer=optimizer)
+
+    def grow_heads_(
+        self,
+        delta_groups: int = 1,
+        optimizer: torch.optim.Optimizer | None = None,
+        *,
+        group_d_mix: int | None = None,
+    ) -> None:
+        """Zero-shock append `delta_groups` channel groups (`0.000e+00` Step-0 drift)."""
+        dg = int(delta_groups)
+        if dg <= 0:
+            return
+        dev = self.w_in_rings[0].weight.device
+        dt = self.w_in_rings[0].weight.dtype
+        d_new = int(self.d_group_unit if group_d_mix is None else group_d_mix)
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(dg):
+            eg = _ConvNeXtGroup(
+                self.n_rings,
+                self.d_ring,
+                d_new,
+                self.n_layers,
+                kernel_size=self.kernel_size,
+                med_dilation=self.med_dilation,
+                max_passes=len(self.dw_fine_weights),
+                use_fp8=self.use_fp8,
+            ).to(device=dev, dtype=dt)
+            eg.group_alpha.data = eg.group_alpha.data.float()
+            eg.alpha_loop_conv.data = eg.alpha_loop_conv.data.float()
+            for a in eg.alpha_in:
+                a.data = a.data.float()
+            for wf in eg.dw_fine_weights:
+                wf.data = wf.data.float()
+            for wm in eg.dw_med_weights:
+                wm.data = wm.data.float()
+            self.extra_groups.append(eg)
+            added.append((eg.group_alpha, "gate"))
+            for a in eg.alpha_in:
+                added.append((a, "gate"))
+            for r in eg.w_in_rings:
+                added.append((r.weight, "muon"))
+            for r in eg.w_o_rings:
+                added.append((r.weight, "muon"))
+            for wf in eg.dw_fine_weights:
+                added.append((wf, "adamw"))
+            for wm in eg.dw_med_weights:
+                added.append((wm, "adamw"))
+            added.append((eg.alpha_loop_conv, "gate"))
+            added.append((eg.o_norm.weight, "nodecay"))
+        self._n_head_groups += dg
+        register_new_params_in_optimizer(optimizer, added)
 
     def grow_loop_passes_(
         self, delta_loops: int, optimizer: torch.optim.Optimizer | None = None
@@ -2490,6 +2688,9 @@ class RingConvNeXt1D(nn.Module):
             added.extend([(wf, "adamw"), (wm, "adamw")])
         self.max_passes = len(self.dw_fine_weights)
         register_new_params_in_optimizer(optimizer, added)
+        for eg in self.extra_groups:
+            assert isinstance(eg, _ConvNeXtGroup)
+            added.extend(eg.grow_loop_passes_(dl, optimizer=optimizer))
         return added
 
     def forward(
@@ -2521,18 +2722,22 @@ class RingConvNeXt1D(nn.Module):
         # 2-4. Fused Blackwell Triton (or exact PyTorch ref) dual-scale strictly causal pass-specific
         # depthwise conv (K=7 d=1 fine + K=7 d=4 med) + cross-pass carry + RMSNorm + SiLU gate
         r_idx = min(max(0, int(loop_pass_idx)), len(self.dw_fine_weights) - 1)
-        prev_h = prev_qk[0] if prev_qk is not None else None
+        prev_h_all = prev_qk[0] if prev_qk is not None else None
+        prev_h0 = (
+            prev_h_all[..., : self.d_mix]
+            if (prev_h_all is not None and len(self.extra_groups) > 0)
+            else prev_h_all
+        )
         y, h_conv = convnext1d_gated_norm(
             uv,
             self.dw_fine_weights[r_idx],
             self.dw_med_weights[r_idx],
             self.o_norm.weight,
-            prev_h=prev_h,
+            prev_h=prev_h0,
             alpha_loop=self.alpha_loop_conv,
             med_dilation=self.med_dilation,
             eps=1e-6,
         )
-        cur_state = (h_conv, h_conv)
         y = y.to(x.dtype)
 
         # 5. Single fused FP8/BF16 ring-factored W_o projection
@@ -2541,6 +2746,25 @@ class RingConvNeXt1D(nn.Module):
         else:
             w_o = torch.cat([r.weight for r in self.w_o_rings], dim=0)
         out = linear_op(y, w_o, use_fp8=self.use_fp8)
+
+        if len(self.extra_groups) > 0:
+            h_list = [h_conv]
+            off = self.d_mix
+            for eg in self.extra_groups:
+                assert isinstance(eg, _ConvNeXtGroup)
+                p_eg = (
+                    prev_h_all[..., off : off + eg.d_mix]
+                    if prev_h_all is not None
+                    else None
+                )
+                off += eg.d_mix
+                eg_out, eg_h = eg(x, prev_h=p_eg, loop_pass_idx=loop_pass_idx)
+                out = out + eg_out
+                h_list.append(eg_h)
+            h_all = torch.cat(h_list, dim=-1)
+            cur_state = (h_all, h_all)
+        else:
+            cur_state = (h_conv, h_conv)
         if return_aux:
             return out, [], [], cur_state
         return out, []
@@ -3968,6 +4192,14 @@ class SeedV0Layer(nn.Module):
                     a.fill_(1.0)
                 if grp.n_spin4_heads > 0:
                     grp.alpha_rot.fill_(0.25)
+        elif isinstance(self.attn, RingConvNeXt1D):
+            for a in self.attn.alpha_in:
+                a.fill_(1.0)
+            for eg in self.attn.extra_groups:
+                assert isinstance(eg, _ConvNeXtGroup)
+                eg.group_alpha.fill_(1.0)
+                for a in eg.alpha_in:
+                    a.fill_(1.0)
         else:
             for a in self.attn.alpha_in:
                 a.fill_(1.0)
@@ -5804,11 +6036,11 @@ class SeedV0Model(nn.Module):
     def grow_heads_(
         self, delta_groups: int = 1, optimizer: torch.optim.Optimizer | None = None
     ) -> bool:
-        """Zero-shock attention head-group expansion (`n_head_groups -> n_head_groups + delta_groups`)."""
+        """Zero-shock attention / ConvNeXt group expansion (`n_head_groups -> n_head_groups + delta_groups`)."""
         if not SeedV0Budget.within(self.budget.max_head_groups, self.cfg.n_head_groups + delta_groups):
             return False
         for ly in self.all_layers():
-            if isinstance(ly.attn, RingGQA):
+            if isinstance(ly.attn, (RingGQA, RingConvNeXt1D)):
                 ly.attn.grow_heads_(delta_groups, optimizer=optimizer)
         self.cfg.n_head_groups += delta_groups
         return True
@@ -6570,6 +6802,11 @@ class SeedV0Model(nn.Module):
                 }
                 if isinstance(ly.attn, RingConvNeXt1D):
                     l_meta["conv_max_passes"] = len(ly.attn.dw_fine_weights)
+                    l_meta["conv_base_d_mix"] = int(ly.attn.d_mix)
+                    if len(ly.attn.extra_groups) > 0:
+                        l_meta["conv_extra_d_mix"] = [
+                            int(eg.d_mix) for eg in ly.attn.extra_groups
+                        ]
                 if use_moe:
                     assert isinstance(ly.moe, SparseQuatMoE)
                     l_meta["experts"] = [{"kind": "leaf", "in_rings": e.in_rings} for e in ly.moe.experts]
@@ -6688,6 +6925,23 @@ class SeedV0Model(nn.Module):
                     )
                     model.block_layers[bi][li] = ly
                 if isinstance(ly.attn, RingConvNeXt1D):
+                    saved_base_dmix = l_meta.get("conv_base_d_mix")
+                    saved_extra_dmix = list(l_meta.get("conv_extra_d_mix", []))
+                    if (
+                        saved_base_dmix is not None
+                        and int(saved_base_dmix) != int(ly.attn.d_mix)
+                    ):
+                        ly.attn = RingConvNeXt1D(
+                            cfg.n_rings,
+                            cfg.d_ring,
+                            cfg.n_heads,
+                            cfg.n_layers,
+                            n_head_groups=max(1, int(l_meta.get("n_head_groups", cfg.n_head_groups)) - len(saved_extra_dmix)),
+                            conv_expand=cfg.convnext_expand,
+                            max_passes=int(l_meta.get("conv_max_passes", len(ly.attn.dw_fine_weights))),
+                            use_fp8=cfg.use_fp8,
+                            base_d_mix_override=int(saved_base_dmix),
+                        )
                     saved_mp = int(l_meta.get("conv_max_passes", len(ly.attn.dw_fine_weights)))
                     if saved_mp > len(ly.attn.dw_fine_weights):
                         ly.attn.grow_loop_passes_(saved_mp - len(ly.attn.dw_fine_weights))
@@ -6699,6 +6953,8 @@ class SeedV0Model(nn.Module):
                             list(ly.attn.dw_med_weights)[:saved_mp]
                         )
                         ly.attn.max_passes = saved_mp
+                    for eg_dmix in saved_extra_dmix:
+                        ly.attn.grow_heads_(1, group_d_mix=int(eg_dmix))
                 if l_meta.get("has_pre_add", False) and len(ly.pre_add_rings) == 0:
                     ly.pre_add_rings = nn.ParameterList(
                         [nn.Parameter(torch.zeros(cfg.d_ring, dtype=torch.float32)) for _ in range(cfg.n_rings)]
