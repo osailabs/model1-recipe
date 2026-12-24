@@ -120,6 +120,7 @@ class SeedV0Config:
     use_loop_prelude: bool = False
     use_ouro_exit: bool = False
     attn_pattern: str = "gqa"
+    convnext_expand: float = 1.0
     delta_rank: int = 1
     spin_delta_rotors: int = 4
     use_canon_b: bool = False
@@ -2358,6 +2359,202 @@ class RingSpinDeltaAttn(nn.Module):
         return out, []
 
 
+class RingConvNeXt1D(nn.Module):
+    """Ring-isolated Dual-Scale Strictly Causal Pass-Specific ConvNeXt-1D ("Fuzzy Skim", EXP-0013).
+
+    Implements the five arXiv:2612.37755 findings folded into `LOOPED_CONVNEXT_OCA_SPEC.md`:
+      1. Ring-factored `W_in: d_model -> 2 * d_mix` with per-ring `alpha_in` (exact `0.000e+00`
+         Step-0 `grow_width_` parity) and Blackwell Rowwise FP8 support.
+      2. Dual-scale strictly causal pass-specific depthwise conv banks:
+         - Fine local branch (`K=7, dilation=1`, left-pad `6`)
+         - Medium horizon branch (`K=7, dilation=4`, left-pad `24`)
+         indexed by `min(loop_pass_idx, len(dw_fine_weights) - 1)` (`0.00%` extra FLOPs, `<0.08%`
+         extra params, stationary for test-time loop extrapolation `R > max_loop_adapters`).
+      3. Per-block cross-pass state carry (`h_conv + tanh(alpha_loop_conv) * prev_h_conv`,
+         Sec. 4.3, bounded & zero-initialized for `0.000e+00` Step-0 parity).
+      4. Instantaneous channel-competitive RMSNorm (`o_norm`) + SiLU gating (`100%` parallel,
+         `0` prefix scan, `0` future leakage).
+      5. Ring-factored output projection `W_o: d_mix -> d_model` (FP8-capable).
+    """
+
+    def __init__(
+        self,
+        n_rings: int,
+        d_ring: int,
+        n_heads: int,
+        n_layers: int,
+        *,
+        n_head_groups: int = 1,
+        conv_expand: float = 1.0,
+        kernel_size: int = 7,
+        med_dilation: int = 4,
+        max_passes: int = 4,
+        use_fp8: bool = False,
+    ) -> None:
+        super().__init__()
+        self.n_rings = int(n_rings)
+        self.d_ring = int(d_ring)
+        self.n_heads_per_group = int(n_heads)
+        self._n_head_groups = int(n_head_groups)
+        self.d_head = int(d_ring) // int(n_heads)
+        self.d_base = int(n_heads) * int(n_head_groups) * self.d_head
+        self.conv_expand = float(conv_expand)
+        self.d_mix = max(16, round((self.conv_expand * float(self.d_base)) / 16.0) * 16)
+        self.d_fine = self.d_mix // 2
+        self.d_med = self.d_mix - self.d_fine
+        self.n_layers = int(n_layers)
+        self.kernel_size = int(kernel_size)
+        self.med_dilation = int(med_dilation)
+        self.pad_fine = self.kernel_size - 1
+        self.pad_med = (self.kernel_size - 1) * self.med_dilation
+        self.max_passes = max(1, int(max_passes))
+        self.use_fp8 = bool(use_fp8)
+
+        res_std = 0.02 / math.sqrt(2.0 * max(1, self.n_layers))
+        self.alpha_in = nn.ParameterList(
+            [nn.Parameter(torch.ones(1) if c == 0 else torch.zeros(1)) for c in range(self.n_rings)]
+        )
+        self.w_in_rings = nn.ModuleList()
+        self.w_o_rings = nn.ModuleList()
+        for _ in range(self.n_rings):
+            w_in = nn.Linear(self.d_ring, 2 * self.d_mix, bias=False)
+            w_o = nn.Linear(self.d_mix, self.d_ring, bias=False)
+            nn.init.normal_(w_in.weight, std=0.02)
+            nn.init.normal_(w_o.weight, std=res_std)
+            self.w_in_rings.append(w_in)
+            self.w_o_rings.append(w_o)
+
+        # Pass-specific depthwise spatial filter banks (Sec. 6: <0.08% params, 0% extra FLOPs).
+        # Anchor tap t=0 (last kernel slot) at 1.0 and clone identically across passes at Step 0.
+        w_f0 = torch.empty((self.d_fine, 1, self.kernel_size), dtype=torch.float32)
+        w_m0 = torch.empty((self.d_med, 1, self.kernel_size), dtype=torch.float32)
+        nn.init.normal_(w_f0, std=0.02)
+        nn.init.normal_(w_m0, std=0.02)
+        w_f0[:, 0, -1] = 1.0
+        w_m0[:, 0, -1] = 1.0
+        self.dw_fine_weights = nn.ParameterList(
+            [nn.Parameter(w_f0.clone()) for _ in range(self.max_passes)]
+        )
+        self.dw_med_weights = nn.ParameterList(
+            [nn.Parameter(w_m0.clone()) for _ in range(self.max_passes)]
+        )
+
+        # Per-block cross-pass state carry gate (Sec. 4.3, bounded via tanh, zero-init)
+        self.alpha_loop_conv = nn.Parameter(torch.zeros((1,), dtype=torch.float32))
+        self.o_norm = nn.RMSNorm(self.d_mix, eps=1e-6)
+
+    @property
+    def n_head_groups(self) -> int:
+        return self._n_head_groups
+
+    def attach_cross_loop_attn_(self, optimizer: torch.optim.Optimizer | None = None) -> int:
+        del optimizer
+        return 0
+
+    def grow_rings_(self, delta_c: int, optimizer: torch.optim.Optimizer | None = None) -> None:
+        dev = self.w_in_rings[0].weight.device
+        dt = self.w_in_rings[0].weight.dtype
+        res_std = 0.02 / math.sqrt(2.0 * max(1, self.n_layers))
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(int(delta_c)):
+            a = nn.Parameter(torch.zeros(1, device=dev, dtype=torch.float32))
+            w_in = nn.Linear(self.d_ring, 2 * self.d_mix, bias=False).to(device=dev, dtype=dt)
+            w_o = nn.Linear(self.d_mix, self.d_ring, bias=False).to(device=dev, dtype=dt)
+            nn.init.normal_(w_in.weight, std=0.02)
+            nn.init.normal_(w_o.weight, std=res_std)
+            self.alpha_in.append(a)
+            self.w_in_rings.append(w_in)
+            self.w_o_rings.append(w_o)
+            added.extend([(a, "gate"), (w_in.weight, "muon"), (w_o.weight, "muon")])
+        self.n_rings += int(delta_c)
+        register_new_params_in_optimizer(optimizer, added)
+
+    def grow_loop_passes_(
+        self, delta_loops: int, optimizer: torch.optim.Optimizer | None = None
+    ) -> list[tuple[nn.Parameter, str]]:
+        """Append cloned pass-specific spatial filter banks with exact `0.000e+00` Step-0 drift."""
+        dl = int(delta_loops)
+        if dl <= 0:
+            return []
+        added: list[tuple[nn.Parameter, str]] = []
+        for _ in range(dl):
+            wf = nn.Parameter(self.dw_fine_weights[-1].data.clone())
+            wm = nn.Parameter(self.dw_med_weights[-1].data.clone())
+            self.dw_fine_weights.append(wf)
+            self.dw_med_weights.append(wm)
+            added.extend([(wf, "adamw"), (wm, "adamw")])
+        self.max_passes = len(self.dw_fine_weights)
+        register_new_params_in_optimizer(optimizer, added)
+        return added
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        v0_list: list[torch.Tensor] | None = None,
+        block_mask: Any = None,
+        *,
+        k0_list: list[torch.Tensor] | None = None,
+        prev_qk: tuple[torch.Tensor, torch.Tensor] | None = None,
+        c_plan: torch.Tensor | None = None,
+        loop_pass_idx: int = 0,
+        return_aux: bool = False,
+    ) -> Any:
+        del v0_list, block_mask, k0_list, c_plan
+        # 1. Single fused FP8/BF16 ring-factored W_in GEMM with alpha_in folded into weights
+        if self.n_rings == 1:
+            w_in = self.w_in_rings[0].weight * self.alpha_in[0].to(self.w_in_rings[0].weight.dtype)
+        else:
+            w_in = torch.cat(
+                [
+                    r.weight * a.to(r.weight.dtype)
+                    for r, a in zip(self.w_in_rings, self.alpha_in, strict=True)
+                ],
+                dim=1,
+            )
+        uv = linear_op(x, w_in, use_fp8=self.use_fp8)
+        u_gate, u_val = uv.chunk(2, dim=-1)
+
+        # 2. Dual-scale strictly causal pass-specific depthwise conv (K=7 d=1 fine + K=7 d=4 med)
+        r_idx = min(max(0, int(loop_pass_idx)), len(self.dw_fine_weights) - 1)
+        wf = self.dw_fine_weights[r_idx].to(u_val.dtype)
+        wm = self.dw_med_weights[r_idx].to(u_val.dtype)
+        u_t = u_val.transpose(1, 2)
+        u_fine_t, u_med_t = u_t.split((self.d_fine, self.d_med), dim=1)
+        h_fine = F.conv1d(
+            F.pad(u_fine_t, (self.pad_fine, 0)),
+            wf,
+            groups=self.d_fine,
+            dilation=1,
+        )
+        h_med = F.conv1d(
+            F.pad(u_med_t, (self.pad_med, 0)),
+            wm,
+            groups=self.d_med,
+            dilation=self.med_dilation,
+        )
+        h_conv = torch.cat((h_fine, h_med), dim=1).transpose(1, 2)
+
+        # 3. Per-block cross-pass state carry (Sec. 4.3, bounded & zero-init)
+        if prev_qk is not None:
+            h_conv = h_conv + torch.tanh(self.alpha_loop_conv).to(h_conv.dtype) * prev_qk[0].to(
+                h_conv.dtype
+            )
+        cur_state = (h_conv, h_conv)
+
+        # 4. Channel-competitive RMSNorm + SiLU gating (100% parallel, 0 causal scan)
+        y = (F.silu(u_gate) * self.o_norm(h_conv)).to(x.dtype)
+
+        # 5. Single fused FP8/BF16 ring-factored W_o projection
+        if self.n_rings == 1:
+            w_o = self.w_o_rings[0].weight
+        else:
+            w_o = torch.cat([r.weight for r in self.w_o_rings], dim=0)
+        out = linear_op(y, w_o, use_fp8=self.use_fp8)
+        if return_aux:
+            return out, [], [], cur_state
+        return out, []
+
+
 class RingNCMAttn(nn.Module):
     """OSAI Labs Next-Concept Modeling Attention (`NCM-Attention`).
 
@@ -3631,7 +3828,7 @@ class SeedV0Layer(nn.Module):
             else 0
         )
         if self.attn_kind == "spin_delta":
-            self.attn: RingGQA | RingSpinDeltaAttn | RingNCMAttn = RingSpinDeltaAttn(
+            self.attn: RingGQA | RingSpinDeltaAttn | RingNCMAttn | RingConvNeXt1D = RingSpinDeltaAttn(
                 cfg.n_rings,
                 cfg.d_ring,
                 cfg.n_heads,
@@ -3642,6 +3839,17 @@ class SeedV0Layer(nn.Module):
                 n_rotors=cfg.spin_delta_rotors,
                 use_cross_loop_attn=cfg.use_cross_loop_attn,
                 ncm_plan_dim=ncm_plan_dim,
+            )
+        elif self.attn_kind == "convnext":
+            self.attn = RingConvNeXt1D(
+                cfg.n_rings,
+                cfg.d_ring,
+                cfg.n_heads,
+                cfg.n_layers,
+                n_head_groups=cfg.n_head_groups,
+                conv_expand=cfg.convnext_expand,
+                max_passes=(max(cfg.max_loop_adapters, cfg.n_loops) if cfg.n_core > 0 else 1),
+                use_fp8=cfg.use_fp8,
             )
         elif self.attn_kind == "ncm":
             self.attn = RingNCMAttn(
@@ -3738,6 +3946,8 @@ class SeedV0Layer(nn.Module):
             return self.attn.head_groups[0].wqkv_rings[0].weight.dtype
         if isinstance(self.attn, RingNCMAttn):
             return self.attn.w_fold_rings[0].weight.dtype
+        if isinstance(self.attn, RingConvNeXt1D):
+            return self.attn.w_in_rings[0].weight.dtype
         return self.attn.w_qkv_rings[0].weight.dtype
 
     @torch.no_grad()
@@ -3880,6 +4090,7 @@ class SeedV0Layer(nn.Module):
         rope_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
         is_causal: bool = True,
         attn_mask: torch.Tensor | None = None,
+        loop_pass_idx: int = 0,
         return_aux: bool = False,
         return_ncm_loss: bool = False,
         return_c_plan: bool = False,
@@ -3937,6 +4148,8 @@ class SeedV0Layer(nn.Module):
                 extra_kw["rope_cos_sin"] = rope_cos_sin
                 extra_kw["is_causal"] = is_causal
                 extra_kw["attn_mask"] = attn_mask
+            elif isinstance(self.attn, RingConvNeXt1D):
+                extra_kw["loop_pass_idx"] = loop_pass_idx
             attn_y, v_raws, k_raws, cur_qk = self.attn(
                 x_ln1,
                 v0_list=v0_list,
@@ -3953,6 +4166,8 @@ class SeedV0Layer(nn.Module):
                 extra_kw["rope_cos_sin"] = rope_cos_sin
                 extra_kw["is_causal"] = is_causal
                 extra_kw["attn_mask"] = attn_mask
+            elif isinstance(self.attn, RingConvNeXt1D):
+                extra_kw["loop_pass_idx"] = loop_pass_idx
             attn_y, v_raws = self.attn(
                 x_ln1,
                 v0_list=v0_list,
@@ -4368,10 +4583,17 @@ class SeedV0Model(nn.Module):
                     return "spin_delta" if (in_blk_idx % 2 == 1) else "ncm"
                 rem = global_li % 4
                 return "gqa" if rem == 3 else ("spin_delta" if rem == 1 else "ncm")
+            if pat == "convnext_3_1":
+                if cfg.n_core > 0:
+                    # EXP-0013 Looped 3:1 ConvNeXt-1D + OCA-v1 Hybrid:
+                    # Core(4): [ConvNeXt1D, ConvNeXt1D, ConvNeXt1D, OSAI-Softmax+OCA-v1];
+                    # Preamble/Coda: OSAI-Softmax+OCA-v1
+                    return "convnext" if (blk_idx == 1 and in_blk_idx < blk_len - 1) else "gqa"
+                return "convnext" if ((global_li + 1) % 4 != 0) else "gqa"
             raise ValueError(
                 f"Unsupported attn_pattern={pat!r}; expected one of "
                 "'gqa', 'hybrid_3_1', 'all_spin_delta', 'ncm_3_1', 'all_ncm', "
-                "'ncm_spin_delta', 'ncm_spin_211'"
+                "'ncm_spin_delta', 'ncm_spin_211', 'convnext_3_1'"
             )
 
         self.block_layers = nn.ModuleList()
@@ -4475,6 +4697,10 @@ class SeedV0Model(nn.Module):
     @property
     def has_ncm_attn(self) -> bool:
         return any(isinstance(ly.attn, RingNCMAttn) for ly in self.all_layers())
+
+    @property
+    def has_convnext_attn(self) -> bool:
+        return any(isinstance(ly.attn, RingConvNeXt1D) for ly in self.all_layers())
 
     def all_layers(self) -> list[SeedV0Layer]:
         return [ly for blk in self.block_layers for ly in blk]
@@ -4942,6 +5168,8 @@ class SeedV0Model(nn.Module):
                 for grp in ly.attn.head_groups:
                     assert isinstance(grp, _RingGQAGroup)
                     grp.use_fp8 = flag
+            elif isinstance(ly.attn, RingConvNeXt1D):
+                ly.attn.use_fp8 = flag
             if isinstance(ly.moe, SparseQuatMoE):
                 ly.moe.use_fp8 = flag
                 ly.moe.shared_hub.use_fp8 = flag
@@ -5085,6 +5313,9 @@ class SeedV0Model(nn.Module):
                 else:
                     added.append((p, "nodecay"))
         self.cfg.max_loop_adapters = len(self.loop_adapters)
+        for ly in self.all_layers():
+            if isinstance(ly.attn, RingConvNeXt1D):
+                ly.attn.grow_loop_passes_(dl, optimizer=optimizer)
         if self.loop_prelude is not None:
             for _ in range(dl):
                 r_al = nn.ParameterList(
@@ -5145,14 +5376,21 @@ class SeedV0Model(nn.Module):
             insert_pos = sum(len(self.block_layers[b]) for b in range(blk_idx + 1))
 
         added: list[tuple[nn.Parameter, str]] = []
+        new_attn_kind = (
+            "convnext"
+            if (self.cfg.attn_pattern == "convnext_3_1" and block == "core")
+            else "gqa"
+        )
         for _ in range(dl):
             use_moe = self.cfg.moe_every > 0
-            ly = SeedV0Layer(self.cfg, use_moe=use_moe, zero_init_gates=True, attn_kind="gqa").to(
-                device=dev, dtype=dt
-            )
+            ly = SeedV0Layer(
+                self.cfg, use_moe=use_moe, zero_init_gates=True, attn_kind=new_attn_kind
+            ).to(device=dev, dtype=dt)
             # Keep float32 precision on scalar gates/norms/biases just like base model
             ly.alpha_attn.data = ly.alpha_attn.data.float()
             ly.alpha_moe.data = ly.alpha_moe.data.float()
+            if isinstance(ly.attn, RingConvNeXt1D):
+                ly.attn.alpha_loop_conv.data = ly.attn.alpha_loop_conv.data.float()
             ly.activate_inner_gates_()
             self.block_layers[blk_idx].append(ly)
             for nm, p in ly.named_parameters():
@@ -5264,6 +5502,15 @@ class SeedV0Model(nn.Module):
                 if cloned.use_x0_residual and scale != 1.0:
                     for a in cloned.x0_alphas:
                         a.mul_(float(scale))
+                if isinstance(cloned.attn, RingConvNeXt1D):
+                    r_idx = min(int(ad_idx), len(cloned.attn.dw_fine_weights) - 1)
+                    cloned.attn.dw_fine_weights = nn.ParameterList(
+                        [nn.Parameter(cloned.attn.dw_fine_weights[r_idx].data.clone())]
+                    )
+                    cloned.attn.dw_med_weights = nn.ParameterList(
+                        [nn.Parameter(cloned.attn.dw_med_weights[r_idx].data.clone())]
+                    )
+                    cloned.attn.max_passes = 1
                 if i == 0 and not (is_extrap and self.cfg.loop_extrap_skip_step_bias):
                     cloned.pre_add_rings = nn.ParameterList(
                         [nn.Parameter(sr.data.clone()) for sr in ad.step_emb_rings]
@@ -5525,7 +5772,8 @@ class SeedV0Model(nn.Module):
         h_mid: torch.Tensor | None = None
         v0_list: list[torch.Tensor] | None = None
         k0_list: list[torch.Tensor] | None = None
-        need_attn_aux = bool(self.cfg.use_key_residual or self.cfg.use_cross_loop_attn)
+        carry_loop_state = bool(self.cfg.use_cross_loop_attn or self.has_convnext_attn)
+        need_attn_aux = bool(self.cfg.use_key_residual or carry_loop_state)
         collect_ncm = bool(return_attn_aux and self.has_ncm_attn)
         carry_c_plan = bool(self.cfg.use_ncm_plan_steer and self.has_ncm_attn)
         c_plan: torch.Tensor | None = None
@@ -5553,6 +5801,7 @@ class SeedV0Model(nn.Module):
             accum_moe_counts: bool = False,
             x0_scale: float = 1.0,
             prev_qk: tuple[torch.Tensor, torch.Tensor] | None = None,
+            loop_pass_idx: int = 0,
             want_aux: bool = False,
             want_ncm: bool = False,
             cp_in: torch.Tensor | None = None,
@@ -5587,6 +5836,7 @@ class SeedV0Model(nn.Module):
                 rope_cos_sin=rope_cos_sin,
                 is_causal=is_causal,
                 attn_mask=attn_mask,
+                loop_pass_idx=loop_pass_idx,
                 return_aux=want_aux,
                 return_ncm_loss=r_ncm,
                 return_c_plan=r_cp,
@@ -5669,6 +5919,9 @@ class SeedV0Model(nn.Module):
                         if (self.cfg.use_loop_moe_bias and len(ad.alpha_loop_router_biases) > i)
                         else None
                     )
+                    use_prev_state = bool(
+                        self.cfg.use_cross_loop_attn or isinstance(ly.attn, RingConvNeXt1D)
+                    )
                     partial, v_raws, k_raws, cur_qk, nl, c_plan = _call_layer(
                         ly,
                         partial,
@@ -5680,7 +5933,8 @@ class SeedV0Model(nn.Module):
                         loop_router_bias_ov=lrb,
                         accum_moe_counts=(r > 0),
                         x0_scale=scale,
-                        prev_qk=loop_qk_cache[i] if self.cfg.use_cross_loop_attn else None,
+                        prev_qk=loop_qk_cache[i] if use_prev_state else None,
+                        loop_pass_idx=ad_idx,
                         want_aux=need_attn_aux,
                         want_ncm=collect_ncm,
                         cp_in=c_plan,
@@ -5690,7 +5944,7 @@ class SeedV0Model(nn.Module):
                         ncm_losses.append(nl)
                     if self.cfg.use_key_residual and k0_list is None and len(k_raws) > 0:
                         k0_list = k_raws
-                    if self.cfg.use_cross_loop_attn:
+                    if use_prev_state:
                         loop_qk_cache[i] = cur_qk
                     if self.cfg.use_value_residual and v0_list is None and len(v_raws) > 0:
                         v0_list = v_raws
@@ -5758,13 +6012,23 @@ class SeedV0Model(nn.Module):
             )
             phys_idx = 0
             prev_blk_qks: list[tuple[torch.Tensor, torch.Tensor] | None] = []
+            prev_blk_kinds: list[str] = []
             for bi, blk in enumerate(self.block_layers):
                 same_len = (len(blk) == len(prev_blk_qks)) and len(blk) > 0
                 cur_blk_qks: list[tuple[torch.Tensor, torch.Tensor] | None] = []
+                cur_blk_kinds: list[str] = []
                 for loc_i, ly in enumerate(blk):
+                    use_prev_state = bool(
+                        self.cfg.use_cross_loop_attn or isinstance(ly.attn, RingConvNeXt1D)
+                    )
                     pqk = (
                         prev_blk_qks[loc_i]
-                        if (self.cfg.use_cross_loop_attn and same_len)
+                        if (
+                            use_prev_state
+                            and same_len
+                            and loc_i < len(prev_blk_kinds)
+                            and prev_blk_kinds[loc_i] == ly.attn_kind
+                        )
                         else None
                     )
                     partial, v_raws, k_raws, cur_qk, nl, c_plan = _call_layer(
@@ -5777,7 +6041,8 @@ class SeedV0Model(nn.Module):
                         cp_in=c_plan,
                         want_cp=carry_c_plan,
                     )
-                    cur_blk_qks.append(cur_qk if self.cfg.use_cross_loop_attn else None)
+                    cur_blk_qks.append(cur_qk if use_prev_state else None)
+                    cur_blk_kinds.append(ly.attn_kind)
                     if nl is not None:
                         ncm_losses.append(nl)
                     if self.cfg.use_key_residual and k0_list is None and len(k_raws) > 0:
@@ -5794,6 +6059,7 @@ class SeedV0Model(nn.Module):
                         )
                     phys_idx += 1
                 prev_blk_qks = cur_blk_qks
+                prev_blk_kinds = cur_blk_kinds
                 block_hist.append(partial)
                 if bi in site_map:
                     partial = self._apply_engram_site(
@@ -5979,11 +6245,14 @@ class SeedV0Model(nn.Module):
             for ly in blk:
                 use_moe = isinstance(ly.moe, SparseQuatMoE)
                 l_meta: dict[str, Any] = {
+                    "attn_kind": ly.attn_kind,
                     "n_head_groups": ly.attn.n_head_groups,
                     "has_pre_add": len(ly.pre_add_rings) > 0,
                     "use_moe": use_moe,
                     "k_hub": ly.moe.shared_hub.k_hub if use_moe else ly.moe.k_hub,
                 }
+                if isinstance(ly.attn, RingConvNeXt1D):
+                    l_meta["conv_max_passes"] = len(ly.attn.dw_fine_weights)
                 if use_moe:
                     assert isinstance(ly.moe, SparseQuatMoE)
                     l_meta["experts"] = [{"kind": "leaf", "in_rings": e.in_rings} for e in ly.moe.experts]
@@ -6078,7 +6347,7 @@ class SeedV0Model(nn.Module):
                             model.cfg,
                             use_moe=bool(l_meta.get("use_moe", True)),
                             zero_init_gates=False,
-                            attn_kind="gqa",
+                            attn_kind=str(l_meta.get("attn_kind", "gqa")),
                         )
                     )
                 rebuilt.append(bl)
@@ -6092,6 +6361,27 @@ class SeedV0Model(nn.Module):
         for bi, b_meta in enumerate(topo_blocks):
             for li, l_meta in enumerate(b_meta):
                 ly = model.block_layers[bi][li]
+                saved_ak = l_meta.get("attn_kind")
+                if saved_ak is not None and str(saved_ak) != ly.attn_kind:
+                    ly = SeedV0Layer(
+                        model.cfg,
+                        use_moe=bool(l_meta.get("use_moe", True)),
+                        zero_init_gates=False,
+                        attn_kind=str(saved_ak),
+                    )
+                    model.block_layers[bi][li] = ly
+                if isinstance(ly.attn, RingConvNeXt1D):
+                    saved_mp = int(l_meta.get("conv_max_passes", len(ly.attn.dw_fine_weights)))
+                    if saved_mp > len(ly.attn.dw_fine_weights):
+                        ly.attn.grow_loop_passes_(saved_mp - len(ly.attn.dw_fine_weights))
+                    elif saved_mp < len(ly.attn.dw_fine_weights):
+                        ly.attn.dw_fine_weights = nn.ParameterList(
+                            list(ly.attn.dw_fine_weights)[:saved_mp]
+                        )
+                        ly.attn.dw_med_weights = nn.ParameterList(
+                            list(ly.attn.dw_med_weights)[:saved_mp]
+                        )
+                        ly.attn.max_passes = saved_mp
                 if l_meta.get("has_pre_add", False) and len(ly.pre_add_rings) == 0:
                     ly.pre_add_rings = nn.ParameterList(
                         [nn.Parameter(torch.zeros(cfg.d_ring, dtype=torch.float32)) for _ in range(cfg.n_rings)]

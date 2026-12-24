@@ -245,6 +245,7 @@ class StreamingHFMixLoader:
         prefetch_batches: int = 16,
         pack_docs: bool = False,
         iclm_pack: bool = False,
+        iclm_mix_prob: float = 1.0,
         mask_eod_cross_doc: bool = False,
         min_cursors_per_domain: int = 4,
         sluice_top_frac: float = 1.0,
@@ -259,6 +260,7 @@ class StreamingHFMixLoader:
         self.tok_threads = int(tok_threads)
         self.pack_docs = bool(pack_docs)
         self.iclm_pack = bool(iclm_pack)
+        self.iclm_mix_prob = max(0.0, min(1.0, float(iclm_mix_prob)))
         self.mask_eod_cross_doc = bool(mask_eod_cross_doc)
         self.min_cursors_per_domain = max(1, int(min_cursors_per_domain))
         self.sluice_top_frac = float(sluice_top_frac)
@@ -397,7 +399,9 @@ class StreamingHFMixLoader:
                         docs.extend(streams[s_i].take_docs(per_sub_docs))
                     rng.shuffle(docs)
                     encoded = self.tokenizer.encode_ordinary_batch(docs, num_threads=self.tok_threads)
-                    if self.iclm_pack:
+                    if self.iclm_pack and (
+                        self.iclm_mix_prob >= 0.999 or rng.random() < self.iclm_mix_prob
+                    ):
                         pp = domain_pack_pools[name]
                         for ids in encoded:
                             if ids:
@@ -409,7 +413,7 @@ class StreamingHFMixLoader:
                         if packed:
                             rng.shuffle(packed)
                             ready.extend(packed)
-                    elif self.pack_docs:
+                    elif self.pack_docs or self.iclm_pack:
                         pp = domain_pack_pools[name]
                         for ids in encoded:
                             if ids:
@@ -1878,9 +1882,16 @@ def parse_args() -> argparse.Namespace:
             "all_ncm",
             "ncm_spin_delta",
             "ncm_spin_211",
+            "convnext_3_1",
         ],
         default="gqa",
         help="Attention pattern for --from-scratch models",
+    )
+    p.add_argument(
+        "--convnext-expand",
+        type=float,
+        default=1.0,
+        help="Channel expansion ratio d_mix / d_base for RingConvNeXt1D (1.0=param-matched 3d^2, 1.5=wider FLOP reinvest)",
     )
     p.add_argument(
         "--use-gaussian-lens",
@@ -1906,6 +1917,12 @@ def parse_args() -> argparse.Namespace:
         "--iclm-pack",
         action="store_true",
         help="Enable 0%%-GPU-FLOP online semantic buffer packing (ICLM rare-token topical chaining before chunking)",
+    )
+    p.add_argument(
+        "--iclm-mix-prob",
+        type=float,
+        default=1.0,
+        help="Probability of using ICLM topical chaining vs Best-Fit Decreasing per refill batch when --iclm-pack is active (e.g. 0.75 for 75/25 ablation)",
     )
     p.add_argument(
         "--ncm-chunk-size",
@@ -2167,6 +2184,7 @@ def main() -> int:
             use_mhc=True,
             mhc_dyn_dim=args.mhc_dyn_dim,
             attn_pattern=args.attn_pattern,
+            convnext_expand=float(args.convnext_expand),
             delta_rank=args.delta_rank,
             spin_delta_rotors=args.spin_delta_rotors,
             use_canon_b=args.attach_canon_b,
@@ -2727,6 +2745,7 @@ def main() -> int:
             tok_threads=args.tok_threads,
             pack_docs=args.pack_docs,
             iclm_pack=args.iclm_pack,
+            iclm_mix_prob=args.iclm_mix_prob,
             mask_eod_cross_doc=args.mask_eod_cross_doc,
             min_cursors_per_domain=args.min_shard_cursors,
             sluice_top_frac=args.sluice_top_frac,

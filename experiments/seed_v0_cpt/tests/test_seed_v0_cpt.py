@@ -2634,6 +2634,227 @@ def test_iclm_semantic_packing_coherence_and_bounds() -> None:
     assert pure_chunks >= len(packed) - 3, f"Expected strong topical clustering, got {pure_chunks}/{len(packed)} pure"
 
 
+def test_convnext_3_1_strict_causality() -> None:
+    """EXP-0013 Gate 1: Strict causality across T=19 & T=37, R=3 loops, pass-specific filters & cross-pass state."""
+    torch = pytest.importorskip("torch")
+    from experiments.seed_v0_cpt.model import RingConvNeXt1D, SeedV0Config, SeedV0Model
+
+    torch.manual_seed(13)
+    cfg = SeedV0Config(
+        vocab_size=128,
+        d_vocab=16,
+        n_vocab_rings=1,
+        n_rings=2,
+        d_ring=32,
+        n_heads=4,
+        n_kv_heads=2,
+        n_head_groups=2,
+        k_hub=1,
+        d_hub=16,
+        n_experts=4,
+        active_k=1,
+        d_exp=16,
+        max_seq_len=64,
+        n_preamble=1,
+        n_core=4,
+        n_coda=1,
+        n_loops=2,
+        max_loop_adapters=4,
+        attn_pattern="convnext_3_1",
+        use_value_residual=True,
+        use_pin4_norm=True,
+        n_spin4_heads=2,
+        attn_gate_mode="headwise",
+        use_canon_conv=True,
+        use_canon_b=True,
+        use_key_residual=True,
+        use_diff_attn=True,
+        use_cross_loop_attn=True,
+        use_gaussian_lens=True,
+        use_oca_freeslot=True,
+        use_loop_moe_bias=True,
+        use_x0_residual=True,
+        use_backout=True,
+        use_mhc=True,
+    )
+    model = SeedV0Model(cfg)
+    model.activate_all_rings_()
+
+    # Verify exact 3:1 Core topology: [ConvNeXt1D, ConvNeXt1D, ConvNeXt1D, RingGQA]
+    core_kinds = [ly.attn_kind for ly in model.block_layers[1]]
+    assert core_kinds == ["convnext", "convnext", "convnext", "gqa"]
+    assert model.block_layers[0][0].attn_kind == "gqa"
+    assert model.block_layers[2][0].attn_kind == "gqa"
+
+    # Give non-zero cross-pass gates & distinct per-pass spatial filters to exercise full multi-pass causality
+    with torch.no_grad():
+        for ly in model.block_layers[1]:
+            if isinstance(ly.attn, RingConvNeXt1D):
+                ly.attn.alpha_loop_conv.fill_(0.35)
+                for r_i in range(len(ly.attn.dw_fine_weights)):
+                    ly.attn.dw_fine_weights[r_i].add_(0.05 * (r_i + 1))
+                    ly.attn.dw_med_weights[r_i].add_(-0.04 * (r_i + 1))
+    model.eval()
+
+    for t_len in (19, 37):
+        x = torch.randint(0, cfg.vocab_size, (2, t_len), dtype=torch.long)
+        x_mut = x.clone()
+        x_mut[:, 10:] = (x_mut[:, 10:] + 7) % cfg.vocab_size
+        with torch.no_grad():
+            lg_base, _ = model(x, return_logits=True, n_loops=3)
+            lg_mut, _ = model(x_mut, return_logits=True, n_loops=3)
+        assert lg_base is not None and lg_mut is not None
+        max_leak = float((lg_base[:, :10] - lg_mut[:, :10]).abs().max().item())
+        assert max_leak < 1e-5, f"Future token leakage at T={t_len}: max_leak={max_leak}"
+        # Sanity: suffix must actually change
+        assert float((lg_base[:, 10:] - lg_mut[:, 10:]).abs().max().item()) > 1e-3
+
+
+def test_convnext_3_1_zero_shock_growth_unroll_optim_and_roundtrip(tmp_path: Path) -> None:
+    """EXP-0013 Gate 2: Optimizer routing, Step-1 wakeup, 6-axis zero-shock growth, unroll & SafeTensors."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("safetensors")
+    from experiments.seed_v0_cpt.model import (
+        RingConvNeXt1D,
+        SeedV0Budget,
+        SeedV0Config,
+        SeedV0Model,
+    )
+    from experiments.seed_v0_cpt.optim import BatchedMuonAdamW
+    from experiments.seed_v0_cpt.ple import PerLayerEmbeddingBank, PLEConfig
+
+    torch.manual_seed(131)
+    cfg = SeedV0Config(
+        vocab_size=128,
+        d_vocab=16,
+        n_vocab_rings=1,
+        n_rings=1,
+        d_ring=32,
+        n_heads=4,
+        n_kv_heads=2,
+        n_head_groups=1,
+        k_hub=1,
+        d_hub=16,
+        n_experts=4,
+        active_k=1,
+        d_exp=16,
+        max_seq_len=32,
+        n_preamble=1,
+        n_core=4,
+        n_coda=1,
+        n_loops=2,
+        max_loop_adapters=3,
+        attn_pattern="convnext_3_1",
+        convnext_expand=1.5,
+        use_value_residual=True,
+        use_pin4_norm=True,
+        n_spin4_heads=2,
+        attn_gate_mode="headwise",
+        use_canon_conv=True,
+        use_canon_b=True,
+        use_key_residual=True,
+        use_diff_attn=True,
+        use_cross_loop_attn=True,
+        use_gaussian_lens=True,
+        use_oca_freeslot=True,
+        use_loop_moe_bias=True,
+        use_x0_residual=True,
+        use_backout=True,
+        use_mhc=True,
+    )
+    model = SeedV0Model(cfg, budget=SeedV0Budget.unlimited())
+    model.activate_all_rings_()
+    ple = PerLayerEmbeddingBank(
+        PLEConfig(vocab_size=128, n_physical_layers=len(model.all_layers()), d_ple=16, alpha_init=0.1, dropout_p=0.0),
+        n_rings=1,
+        d_ring=32,
+    )
+    model.attach_ple_bank_(ple)
+
+    cn0 = model.block_layers[1][0].attn
+    assert isinstance(cn0, RingConvNeXt1D)
+    assert cn0.d_mix == 48  # round(1.5 * 32 / 16) * 16
+
+    # 1. Verify BatchedMuonAdamW routes 2D W_in/W_o to Muon, 3D conv weights to AdamW, gates to gate, o_norm to nodecay
+    opt = BatchedMuonAdamW(model, lr_muon=2e-3, lr_adamw=2e-3, cautious_wd=True, use_normuon=True)
+    muon_ids = {id(p) for pg in opt.param_groups if pg["kind"] == "muon_2d" for p in pg["params"]}
+    adamw_ids = {id(p) for pg in opt.param_groups if pg["tag"] == "adamw" for p in pg["params"]}
+    gate_ids = {id(p) for pg in opt.param_groups if pg["tag"] == "gate" for p in pg["params"]}
+    nodecay_ids = {id(p) for pg in opt.param_groups if pg["tag"] == "nodecay" for p in pg["params"]}
+    assert id(cn0.w_in_rings[0].weight) in muon_ids
+    assert id(cn0.w_o_rings[0].weight) in muon_ids
+    assert id(cn0.dw_fine_weights[0]) in adamw_ids and id(cn0.dw_fine_weights[0]) not in muon_ids
+    assert id(cn0.dw_med_weights[0]) in adamw_ids and id(cn0.dw_med_weights[0]) not in muon_ids
+    assert id(cn0.alpha_loop_conv) in gate_ids
+    assert id(cn0.alpha_in[0]) in gate_ids
+    assert id(cn0.o_norm.weight) in nodecay_ids
+
+    # 2. Step-1 gradient wakeup across cross-pass gate and pass-specific filters (R=3)
+    x = torch.randint(0, 128, (2, 18), dtype=torch.long)
+    y = torch.randint(0, 128, (2, 18), dtype=torch.long)
+    model.train()
+    opt.zero_grad(set_to_none=True)
+    _, loss0 = model(x, targets=y, return_logits=False, n_loops=3)
+    assert loss0 is not None and torch.isfinite(loss0)
+    loss0.backward()
+    assert cn0.alpha_loop_conv.grad is not None and float(cn0.alpha_loop_conv.grad.abs().max()) > 0.0
+    for r_i in range(3):
+        assert cn0.dw_fine_weights[r_i].grad is not None and float(cn0.dw_fine_weights[r_i].grad.abs().max()) > 0.0
+        assert cn0.dw_med_weights[r_i].grad is not None and float(cn0.dw_med_weights[r_i].grad.abs().max()) > 0.0
+    opt.step()
+
+    # 3. Exact zero-shock growth across ALL axes (`< 1e-4` FP32 drift)
+    model.eval()
+    with torch.no_grad():
+        lg_pre, _ = model(x, return_logits=True, n_loops=3)
+    assert lg_pre is not None
+
+    assert model.grow_width_(1, optimizer=opt)
+    assert model.grow_hub_(1, optimizer=opt)
+    assert model.add_experts_(2, optimizer=opt) > 0
+    assert model.grow_depth_("core", 1, optimizer=opt)
+    assert model.grow_loop_adapters_(1, optimizer=opt) == 1
+    assert len(cn0.dw_fine_weights) == 4
+    assert model.block_layers[1][-1].attn_kind == "convnext"
+
+    with torch.no_grad():
+        lg_post, _ = model(x, return_logits=True, n_loops=3)
+    assert lg_post is not None
+    drift = float((lg_pre - lg_post).abs().max().item())
+    assert drift < 1e-4, f"Zero-shock growth drift violated for convnext_3_1: drift={drift}"
+
+    # 4. FP8 flag wiring + SafeTensors save/load roundtrip on grown looped model
+    model.set_fp8_(True)
+    assert cn0.use_fp8 is True
+    ckpt_looped = tmp_path / "convnext_looped"
+    model.save_safetensors_dir(ckpt_looped, tag="cn_loop", stage="test", tokens_seen=64, step=1)
+    rel, _ = SeedV0Model.load_safetensors_dir(ckpt_looped, load_engrams=False)
+    rel.eval()
+    with torch.no_grad():
+        lg_rel, _ = rel(x, return_logits=True, n_loops=3)
+    assert lg_rel is not None
+    assert float((lg_post - lg_rel).abs().max().item()) < 1e-5
+
+    # 5. Unroll loops (bakes pass-specific spatial filters + preserves cross-pass state) & SafeTensors roundtrip
+    assert rel.unroll_loops_(target_loops=2)
+    assert not rel.is_looped
+    with torch.no_grad():
+        lg_ref2, _ = model(x, return_logits=True, n_loops=2)
+        lg_unr, _ = rel(x, return_logits=True)
+    assert lg_ref2 is not None and lg_unr is not None
+    assert float((lg_ref2 - lg_unr).abs().max().item()) < 1e-4
+
+    ckpt_unr = tmp_path / "convnext_unrolled"
+    rel.save_safetensors_dir(ckpt_unr, tag="cn_unr", stage="test", tokens_seen=64, step=1)
+    rel2, _ = SeedV0Model.load_safetensors_dir(ckpt_unr, load_engrams=False)
+    rel2.eval()
+    with torch.no_grad():
+        lg_rel2, _ = rel2(x, return_logits=True)
+    assert lg_rel2 is not None
+    assert float((lg_unr - lg_rel2).abs().max().item()) < 1e-5
+
+
+
 
 
 
