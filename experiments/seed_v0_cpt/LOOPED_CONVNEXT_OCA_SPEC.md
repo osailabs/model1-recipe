@@ -1,6 +1,6 @@
 # Looped 3:1 Multi-Scale Causal ConvNeXt-1D + OCA-v1 Hybrid — Research Specification (`EXP-0013`)
 
-> **Status:** Registered in ReiShI (`EXP-0013`, `0d4c7596-bcc7-44c8-8969-1ad3953701d2`, `novel`) — Ready for Implementation & Controlled Blackwell Bake-Off  
+> **Status:** **Phase 1 CONFIRMED** in ReiShI (`EXP-0013`, `0d4c7596-bcc7-44c8-8969-1ad3953701d2`) — `C5` (`convnext_3_1` + Fused Blackwell Triton + `k_hub=4`) hit **`1.0696 BPB`** at exact iso-wallclock (`229.1s` vs `C0` `229.9s / 1.0790 BPB`), **`-7.1 GB` VRAM**, **`4×` Core KV compression**, **`1.83×` OOD reasoning**, and **`6.50×` block speedup at `T=4096`** (`README.md` §9); Phase 2 (Long-Context `T=2048..4096` + 1D Hourglass) ready next.  
 > **Primary Inspiration:** Yang, Moon & Bhattad (JHU, Dec 2026), *"ConvNets Beat Transformers in Parameter-Matched Looped Vision Models"* ([arXiv:2612.37755](https://arxiv.org/abs/2612.37755)) + Human *"Fuzzy Skim + Sharp Click"* Reading Cognition  
 > **Baseline Champion to Beat:** `exp12-s1-zeroflop-stack` (`1.0749 BPB`, `2.2910` R3 loss, `ppl 9.88`, ReiShI Gen-6 cumulative `M_FLOP = 8.71×`, `M_wallclock = 48.40×`)  
 > **Integration Target:** `experiments/seed_v0_cpt/{model.py,train_cpt.py,tests/test_seed_v0_cpt.py}` (`SeedV0Model`, `attn_pattern="convnext_3_1"`)
