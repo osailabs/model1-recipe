@@ -3196,6 +3196,53 @@ def test_exp0014_composite_muon_router_muon_and_soap_optimizer() -> None:
         assert losses[-1] < losses[0], f"{name} failed to decrease loss: {losses}"
 
 
+def test_batched_soap_parity_and_dead_slice_safety() -> None:
+    """Verify 3D batched Cholesky-QR2 SOAP matches single-matrix SOAP and handles dead slices."""
+    torch = pytest.importorskip("torch")
+    from experiments.seed_v0_cpt.optim import _batched_soap_step, _soap_matrix_step
+
+    torch.manual_seed(1601)
+    b_dim, m_dim, n_dim = 4, 16, 12
+    bucket_st: dict[str, torch.Tensor | int] = {}
+    ref_sts: list[dict[str, torch.Tensor | int]] = [{} for _ in range(b_dim)]
+    m_ema = torch.zeros(b_dim, m_dim, n_dim)
+
+    for step in range(1, 7):
+        g = torch.randn(b_dim, m_dim, n_dim) * 0.05
+        # Slice 3 is a dead/unrouted expert with identically zero gradient
+        g[3].zero_()
+        m_ema.mul_(0.95).add_(g, alpha=0.05)
+
+        u_batched = _batched_soap_step(
+            g, m_ema, bucket_st, beta1=0.95, beta2=0.95, precond_every=2
+        )
+        assert torch.isfinite(u_batched).all(), f"Non-finite batched SOAP update at step {step}"
+        assert float(u_batched[3].abs().max().item()) == 0.0, "Dead slice must produce zero update"
+
+        for i in range(b_dim - 1):
+            u_ref = _soap_matrix_step(
+                g[i], m_ema[i], ref_sts[i], beta1=0.95, beta2=0.95, precond_every=2
+            )
+            # Entry RMS must match exact Moonlight 0.200 calibration
+            rms = float(u_batched[i].square().mean().sqrt().item())
+            assert abs(rms - 0.2) < 1e-4, f"Expected RMS 0.2, got {rms}"
+            # Batched Cholesky-QR2 and Householder QR match closely (up to numerical jitter)
+            cos = float(
+                torch.nn.functional.cosine_similarity(
+                    u_batched[i].flatten(), u_ref.flatten(), dim=0
+                ).item()
+            )
+            assert cos > 0.999, f"Batched vs single SOAP cosine {cos} at step {step} slice {i}"
+
+        ql = bucket_st["QL"]
+        qr = bucket_st["QR"]
+        assert isinstance(ql, torch.Tensor) and isinstance(qr, torch.Tensor)
+        err_l = float((torch.bmm(ql.transpose(1, 2), ql) - torch.eye(m_dim)).abs().max().item())
+        err_r = float((torch.bmm(qr.transpose(1, 2), qr) - torch.eye(n_dim)).abs().max().item())
+        assert err_l < 1e-4 and err_r < 1e-4, f"SOAP basis orthogonality drift: L={err_l}, R={err_r}"
+
+
+
 
 
 
