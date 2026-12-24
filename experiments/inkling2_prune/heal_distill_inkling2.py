@@ -55,14 +55,15 @@ class StochasticBF16FactoredAdamW:
 
     def __init__(
         self,
-        params: list[nn.Parameter],
+        param_groups: list[dict[str, Any]],
         *,
-        lr: float = 1.5e-4,
         betas: tuple[float, float] = (0.9, 0.95),
         weight_decay: float = 0.01,
         eps: float = 1e-8,
     ) -> None:
-        self.param_groups: list[dict[str, Any]] = [{"params": [p for p in params if p.requires_grad], "lr": lr}]
+        self.param_groups: list[dict[str, Any]] = [
+            {**pg, "params": [p for p in pg["params"] if p.requires_grad]} for pg in param_groups
+        ]
         self.betas = betas
         self.weight_decay = weight_decay
         self.eps = eps
@@ -143,30 +144,33 @@ class MasterFP32AdamW:
 
     def __init__(
         self,
-        params: list[nn.Parameter],
+        param_groups: list[dict[str, Any]],
         *,
-        lr: float = 1.5e-4,
         betas: tuple[float, float] = (0.9, 0.95),
         weight_decay: float = 0.01,
     ) -> None:
         self._pairs: list[tuple[nn.Parameter, nn.Parameter]] = []
-        decay_master: list[nn.Parameter] = []
-        nodecay_master: list[nn.Parameter] = []
-        for p in params:
-            if not p.requires_grad:
-                continue
-            mp = nn.Parameter(p.detach().float().clone())
-            self._pairs.append((p, mp))
-            if p.ndim >= 2:
-                decay_master.append(mp)
-            else:
-                nodecay_master.append(mp)
+        opt_groups: list[dict[str, Any]] = []
+        for pg in param_groups:
+            lr_g = float(pg["lr"])
+            lr_mult = float(pg.get("lr_mult", 1.0))
+            decay_m: list[nn.Parameter] = []
+            nodecay_m: list[nn.Parameter] = []
+            for p in pg["params"]:
+                if not p.requires_grad:
+                    continue
+                mp = nn.Parameter(p.detach().float().clone())
+                self._pairs.append((p, mp))
+                if p.ndim >= 2:
+                    decay_m.append(mp)
+                else:
+                    nodecay_m.append(mp)
+            if decay_m:
+                opt_groups.append({"params": decay_m, "lr": lr_g, "lr_mult": lr_mult, "weight_decay": weight_decay})
+            if nodecay_m:
+                opt_groups.append({"params": nodecay_m, "lr": lr_g, "lr_mult": lr_mult, "weight_decay": 0.0})
         self._opt = torch.optim.AdamW(
-            [
-                {"params": decay_master, "weight_decay": weight_decay},
-                {"params": nodecay_master, "weight_decay": 0.0},
-            ],
-            lr=lr,
+            opt_groups,
             betas=betas,
             fused=torch.cuda.is_available(),
         )
@@ -309,12 +313,14 @@ def main() -> None:
     ap.add_argument("--target-tokens-m", type=float, default=20.0, help="Healing token budget in millions")
     ap.add_argument("--micro-bs", type=int, default=2, help="Microbatch sequences (1024 tok each)")
     ap.add_argument("--grad-accum", type=int, default=16, help="Grad accumulation steps (2x16x1024 = 32,768 tok/step)")
-    ap.add_argument("--lr", type=float, default=1.5e-4, help="Peak healing LR")
+    ap.add_argument("--lr", type=float, default=2.0e-4, help="Peak healing LR for pruned MoE experts & routers")
+    ap.add_argument("--lr-backbone-mult", type=float, default=0.5, help="LR multiplier for untouched shared backbone")
     ap.add_argument("--kl-alpha", type=float, default=0.70, help="KL vs CE blend in online mode")
     ap.add_argument("--kl-temp", type=float, default=1.5)
     ap.add_argument("--router-bias-gamma", type=float, default=1e-3, help="DeepSeek-V3 aux-free router balance gamma")
     ap.add_argument("--grad-ckpt", action="store_true", help="Enable activation checkpointing (recommended on 96GB)")
     ap.add_argument("--eval-every", type=int, default=100)
+    ap.add_argument("--save-every", type=int, default=250, help="Save rolling best/latest HF checkpoint every N steps")
     ap.add_argument("--publish-repo", type=str, default="", help="Optional HF repo ID to publish healed checkpoint")
     ap.add_argument("--private", action="store_true", help="Keep HF upload private if --publish-repo is set")
     args = ap.parse_args()
@@ -360,12 +366,27 @@ def main() -> None:
         for p in teacher.parameters():
             p.requires_grad_(False)
 
+    # Differential LR groups: full LR on pruned MoE experts & routers, gentler LR on untouched 26B shared backbone
+    moe_params: list[nn.Parameter] = []
+    bb_params: list[nn.Parameter] = []
+    for name, p in student.named_parameters():
+        if not p.requires_grad:
+            continue
+        if ".mlp." in name:
+            moe_params.append(p)
+        else:
+            bb_params.append(p)
+    param_groups = [
+        {"params": moe_params, "lr": args.lr, "lr_mult": 1.0},
+        {"params": bb_params, "lr": args.lr * args.lr_backbone_mult, "lr_mult": args.lr_backbone_mult},
+    ]
+
     free_vram_gb = (torch.cuda.mem_get_info()[0] / 1e9) if device == "cuda" else 0.0
     if device == "cuda" and free_vram_gb >= 60.0:
-        opt: Any = MasterFP32AdamW(list(student.parameters()), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
+        opt: Any = MasterFP32AdamW(param_groups, betas=(0.9, 0.95), weight_decay=0.01)
         opt_name = "MasterFP32AdamW(fused)"
     else:
-        opt = StochasticBF16FactoredAdamW(list(student.parameters()), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.01)
+        opt = StochasticBF16FactoredAdamW(param_groups, betas=(0.9, 0.95), weight_decay=0.01)
         opt_name = "StochasticBF16FactoredAdamW(low-VRAM)"
 
     balancer = AuxFreeRouterBalancer(student, gamma=args.router_bias_gamma, device=device)
@@ -375,7 +396,9 @@ def main() -> None:
     warmup_steps = max(10, int(total_steps * 0.06))
     print(
         f"=== Healing Inkling-2-3.6B ({args.mode} | {opt_name} | free_VRAM={free_vram_gb:.1f} GB) ===\n"
-        f"  steps={total_steps} | tok/step={toks_per_step:,} | target={total_steps * toks_per_step / 1e6:.2f}M tok | lr={args.lr:.2e}",
+        f"  steps={total_steps} | tok/step={toks_per_step:,} | target={total_steps * toks_per_step / 1e6:.2f}M tok | "
+        f"lr_moe={args.lr:.2e} lr_bb={args.lr * args.lr_backbone_mult:.2e} "
+        f"(moe={sum(p.numel() for p in moe_params)/1e9:.2f}B, bb={sum(p.numel() for p in bb_params)/1e9:.2f}B)",
         flush=True,
     )
 
@@ -384,6 +407,30 @@ def main() -> None:
 
     metrics_f = (args.out_dir / "train_metrics.jsonl").open("w", encoding="utf-8")
     eval_history: list[dict[str, Any]] = [{"step": 0, "tokens_m": 0.0, **pre_eval}]
+    best_val_nll = float(pre_eval["mean_nll"])
+    tok_cache = AutoTokenizer.from_pretrained(args.student_ckpt)
+    ckpt_best_dir = args.out_dir / "hf_model_best"
+
+    def _save_snapshot(dst: Path, step_idx: int, ev_rec: dict[str, Any]) -> None:
+        dst.mkdir(parents=True, exist_ok=True)
+        student.save_pretrained(dst, safe_serialization=True)
+        tok_cache.save_pretrained(dst)
+        snap_rep = {
+            "mode": args.mode,
+            "optimizer": opt_name,
+            "student_source": str(args.student_ckpt),
+            "n_params": sum(p.numel() for p in student.parameters()),
+            "step": step_idx,
+            "tokens_healed_m": round(step_idx * toks_per_step / 1e6, 2),
+            "wall_minutes": round((time.perf_counter() - t0) / 60.0, 2),
+            "peak_vram_gb": round((torch.cuda.max_memory_allocated() / 1e9) if device == "cuda" else 0.0, 2),
+            "pre_eval": pre_eval,
+            "latest_eval": ev_rec,
+            "eval_history": eval_history,
+            "hf_export_dir": str(dst),
+        }
+        (args.out_dir / "heal_report.json").write_text(json.dumps(snap_rep, indent=2), encoding="utf-8")
+        print(f"  [CKPT SAVED] {dst} @ step={step_idx} (mean_ppl={ev_rec['mean_ppl']:.2f})", flush=True)
 
     n_seqs = heal_tokens.shape[0]
     ptr = 0
@@ -397,7 +444,7 @@ def main() -> None:
                 prog = (step - warmup_steps) / max(1, total_steps - warmup_steps)
                 lr_cur = args.lr * (0.10 + 0.90 * 0.5 * (1.0 + math.cos(math.pi * prog)))
             for pg in opt.param_groups:
-                pg["lr"] = lr_cur
+                pg["lr"] = lr_cur * float(pg.get("lr_mult", 1.0))
 
             student.train()
             opt.zero_grad(set_to_none=True)
@@ -470,6 +517,16 @@ def main() -> None:
                 ev = evaluate_4domain_ppl(student, val_by_dom, device=device, bs=8, max_seqs_per_domain=32)
                 eval_history.append({"step": step, "tokens_m": round(tok_seen / 1e6, 2), **ev})
                 print(f"  [EVAL step={step:4d}] {json.dumps(ev)}", flush=True)
+                if float(ev["mean_nll"]) < best_val_nll and (step % args.save_every == 0 or step == total_steps):
+                    best_val_nll = float(ev["mean_nll"])
+                    _save_snapshot(ckpt_best_dir, step, ev)
+            elif args.save_every > 0 and step % args.save_every == 0:
+                ev = evaluate_4domain_ppl(student, val_by_dom, device=device, bs=8, max_seqs_per_domain=32)
+                eval_history.append({"step": step, "tokens_m": round(tok_seen / 1e6, 2), **ev})
+                print(f"  [EVAL step={step:4d}] {json.dumps(ev)}", flush=True)
+                if float(ev["mean_nll"]) < best_val_nll:
+                    best_val_nll = float(ev["mean_nll"])
+                    _save_snapshot(ckpt_best_dir, step, ev)
     finally:
         balancer.close()
         metrics_f.close()
