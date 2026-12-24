@@ -51,7 +51,8 @@ class OSAIGraftConfig:
     enable_ouro_exit: bool = True
     enable_copy_pointer: bool = True
     d_ptr: int = 128
-    copy_offset_init: float = -4.5
+    copy_offset_init: float = -5.5
+    copy_qk_scale_init: float = 0.25
 
 
 class SharedSwiGLUHub(nn.Module):
@@ -113,7 +114,13 @@ class PerLayerUnigramPLE(nn.Module):
 class UnifiedCopyPointerHead(nn.Module):
     """RFC-0002 D1: Unified [V + T] Vocab + Copy-Pointer Head with Half-Shifted Keys & Learned Offset."""
 
-    def __init__(self, d_model: int, d_ptr: int = 128, copy_offset_init: float = -6.0) -> None:
+    def __init__(
+        self,
+        d_model: int,
+        d_ptr: int = 128,
+        copy_offset_init: float = -5.5,
+        qk_scale_init: float = 0.25,
+    ) -> None:
         super().__init__()
         self.d_ptr = d_ptr
         self.half = d_ptr // 2
@@ -121,6 +128,8 @@ class UnifiedCopyPointerHead(nn.Module):
         self.q_proj = nn.Linear(d_model, d_ptr, bias=False)
         self.k_proj = nn.Linear(d_model, d_ptr, bias=False)
         self.copy_offset = nn.Linear(d_model, 1, bias=True)
+        # Learnable QK scale (bounds step-0 std to qk_scale_init regardless of base RMS(h)!)
+        self.qk_scale = nn.Parameter(torch.tensor(qk_scale_init, dtype=torch.float32))
         # Learned log-recency slope c > 0 initialized to Daughter-EIM1's exact 0.45!
         self.log_slope_raw = nn.Parameter(torch.tensor(math.log(math.exp(0.45) - 1.0), dtype=torch.float32))
         nn.init.normal_(self.q_proj.weight, std=0.02)
@@ -129,16 +138,18 @@ class UnifiedCopyPointerHead(nn.Module):
         nn.init.constant_(self.copy_offset.bias, copy_offset_init)
 
     def compute_scores(self, h: torch.Tensor) -> torch.Tensor:
-        """Compute causal `[B, T, T]` pointer scores (zero-centered per row via `-log(t+1)`)."""
-        _b, t, _ = h.shape
-        q = self.q_proj(h).float()
-        k_raw = self.k_proj(h).float()
+        """Compute causal `[B, T, T]` pointer scores (RMS-normalized + zero-centered via `-log(t+1)`)."""
+        _b, t, d = h.shape
+        # RMS-normalize input hidden states so Inkling-2 outlier channels (up to 270!) never explode scores
+        h_n = F.rms_norm(h.float(), (d,)).to(dtype=h.dtype)
+        q = F.rms_norm(self.q_proj(h_n).float(), (self.d_ptr,))
+        k_raw = F.rms_norm(self.k_proj(h_n).float(), (self.d_ptr,))
         # Half-shifted keys: first half from t-1 (1-layer induction!), second half from t (content!)
         k_lag = F.pad(k_raw[:, :-1, : self.half], (0, 0, 1, 0))
         k = torch.cat([k_lag, k_raw[:, :, self.half :]], dim=-1)
-        scores = torch.matmul(q, k.transpose(1, 2)) * self.scale  # [B, T, T]
+        scores = torch.matmul(q, k.transpose(1, 2)) * (self.qk_scale * self.scale)  # [B, T, T]
         # Per-token learned copy log-odds b_copy(h_t) fixes Daughter-EIM1's novel-token copy leak!
-        scores = scores + self.copy_offset(h).float()
+        scores = scores + self.copy_offset(h_n).float()
         # d=1-centered log-recency prior: -c * ln(|t - j - 1| + 1), normalized by -ln(t+1) for length invariance
         pos = torch.arange(t, device=h.device)
         dist = pos.unsqueeze(1) - pos.unsqueeze(0)  # t - j
@@ -227,7 +238,9 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
 
         # 5. RFC-0002 D1 Unified Vocab + Copy-Pointer Head (Half-Shifted Keys + learned b_copy)
         self.copy_pointer: UnifiedCopyPointerHead | None = (
-            UnifiedCopyPointerHead(d_model, graft_cfg.d_ptr, graft_cfg.copy_offset_init)
+            UnifiedCopyPointerHead(
+                d_model, graft_cfg.d_ptr, graft_cfg.copy_offset_init, graft_cfg.copy_qk_scale_init
+            )
             if graft_cfg.enable_copy_pointer
             else None
         )
@@ -255,6 +268,9 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
             self.ouro_exit_head.to(device=device, dtype=torch.bfloat16)
         if self.copy_pointer is not None:
             self.copy_pointer.to(device=device, dtype=torch.bfloat16)
+            self.copy_pointer.qk_scale.data = self.copy_pointer.qk_scale.data.to(
+                device=device, dtype=torch.float32
+            )
             self.copy_pointer.log_slope_raw.data = self.copy_pointer.log_slope_raw.data.to(
                 device=device, dtype=torch.float32
             )
@@ -541,6 +557,7 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
             diag["alpha_backout"] = round(float(self.alpha_backout[0].item()), 5)
         if self.copy_pointer is not None:
             diag["ptr_offset_bias"] = round(float(self.copy_pointer.copy_offset.bias[0].item()), 4)
+            diag["ptr_qk_scale"] = round(float(self.copy_pointer.qk_scale.item()), 4)
             diag["ptr_log_slope"] = round(float(F.softplus(self.copy_pointer.log_slope_raw).item()), 4)
         return diag
 

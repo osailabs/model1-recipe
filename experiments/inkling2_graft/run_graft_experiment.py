@@ -128,6 +128,9 @@ def run_arm(
 
     pre_ev = eval_4domain_grafted(model, val_by_dom, device=device, bs=8, max_seqs_per_domain=32)
     print(f"  [{arm_name}] STEP-0 EVAL: {json.dumps(pre_ev)}", flush=True)
+    assert pre_ev["mean_nll"] < 1.35 and pre_ev["copy_mass"] < 0.03, (
+        f"Zero-shock guard FAILED at step 0: {pre_ev}"
+    )
 
     pgs: list[dict[str, Any]] = [{"params": model.base_parameters(), "lr": lr_base, "lr_mult": 1.0}]
     if n_graft > 0:
