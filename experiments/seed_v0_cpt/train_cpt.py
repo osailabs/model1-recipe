@@ -3008,7 +3008,7 @@ def main() -> int:
     if args.compile and device.type == "cuda":
         torch._dynamo.config.cache_size_limit = 64
     trunk_ce_fn: Any = (
-        torch.compile(_run_trunk_and_ce, mode=args.compile_mode)
+        torch.compile(_run_trunk_and_ce, mode=args.compile_mode, dynamic=False)
         if (args.compile and device.type == "cuda")
         else _run_trunk_and_ce
     )

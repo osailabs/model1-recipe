@@ -7,6 +7,7 @@ while supporting 6-axis zero-shock progressive growth (`grow_width_`, `grow_voca
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import math
@@ -6157,13 +6158,10 @@ class SeedV0Model(nn.Module):
             )
             outer_grad = torch.is_grad_enabled()
             bptt_k = int(loop_bptt_depth)
-            no_grad_until = (
-                max(0, cur_loops - bptt_k) if (outer_grad and bptt_k > 0 and cur_loops > bptt_k) else 0
-            )
             for r in range(cur_loops):
                 ad_idx, is_extrap, scale = self.resolve_loop_pass(r)
-                pass_grad = outer_grad and (r >= no_grad_until)
-                with torch.set_grad_enabled(pass_grad):
+                skip_grad = outer_grad and bptt_k > 0 and (r < (cur_loops - bptt_k))
+                with torch.no_grad() if skip_grad else contextlib.nullcontext():
                     if pre_val_gate is not None and r >= 1:
                         core_partial = self.loop_prelude.inject(
                             core_partial, pre_val_gate[0], pre_val_gate[1], ad_idx, scale=scale
