@@ -178,7 +178,13 @@ def _batched_soap_step(
                 .clone()
             )
 
-    refresh = (step_n == 1) or (step_n % max(1, int(precond_every)) == 0)
+    # Warm in Kronecker covariances (L, R) over the first `precond_every` batches with Q = I
+    # before running the first `eigh`. Running `eigh` on step 1 causes `Q_L^T G_1 Q_R = diag(S)`,
+    # where FP32 roundoff (~1e-8) in off-diagonal zeros gets amplified to O(1) by `m / (sqrt(v)+eps)`.
+    p_every = max(1, int(precond_every))
+    use_rot = step_n >= p_every
+    first_eigh = step_n == p_every
+    refresh_qr = (step_n > p_every) and (step_n % p_every == 0)
     v_rot = bucket_state["v_rot"]
     assert isinstance(v_rot, torch.Tensor)
 
@@ -189,46 +195,50 @@ def _batched_soap_step(
         q_l_cur = bucket_state["QL"]
         assert isinstance(l_cov, torch.Tensor) and isinstance(q_l_cur, torch.Tensor)
         l_cov.mul_(beta2).baddbmm_(g32, g32.transpose(1, 2), beta=1.0, alpha=1.0 - beta2)
-        if refresh:
-            if step_n == 1:
-                tr = (
-                    l_cov.diagonal(dim1=1, dim2=2)
-                    .mean(dim=1, keepdim=True)
-                    .unsqueeze(-1)
-                    .clamp_min(1e-12)
-                )
-                eye_m = torch.eye(m_dim, device=dev, dtype=torch.float32).unsqueeze(0)
-                _, q_l_new = torch.linalg.eigh(l_cov + (1e-6 * tr) * eye_m)
-                q_l_cur.copy_(q_l_new.flip(dims=(2,)))
-            else:
-                q_l_new, order_l = _batched_qr_power_update(l_cov, q_l_cur)
-                q_l_cur.copy_(q_l_new)
-                v_rot = v_rot.gather(1, order_l.unsqueeze(2).expand(-1, -1, n_dim))
-                bucket_state["v_rot"] = v_rot
-        q_l = q_l_cur
+        if first_eigh:
+            tr = (
+                l_cov.diagonal(dim1=1, dim2=2)
+                .mean(dim=1, keepdim=True)
+                .unsqueeze(-1)
+                .clamp_min(1e-12)
+            )
+            eye_m = torch.eye(m_dim, device=dev, dtype=torch.float32).unsqueeze(0)
+            _, q_l_new = torch.linalg.eigh(l_cov + (1e-6 * tr) * eye_m)
+            q_l_cur.copy_(q_l_new.flip(dims=(2,)))
+        elif refresh_qr:
+            q_l_new, order_l = _batched_qr_power_update(l_cov, q_l_cur)
+            q_l_cur.copy_(q_l_new)
+            v_rot = v_rot.gather(1, order_l.unsqueeze(2).expand(-1, -1, n_dim))
+            bucket_state["v_rot"] = v_rot
+        if use_rot:
+            q_l = q_l_cur
 
     if use_r:
         r_cov = bucket_state["R"]
         q_r_cur = bucket_state["QR"]
         assert isinstance(r_cov, torch.Tensor) and isinstance(q_r_cur, torch.Tensor)
         r_cov.mul_(beta2).baddbmm_(g32.transpose(1, 2), g32, beta=1.0, alpha=1.0 - beta2)
-        if refresh:
-            if step_n == 1:
-                tr = (
-                    r_cov.diagonal(dim1=1, dim2=2)
-                    .mean(dim=1, keepdim=True)
-                    .unsqueeze(-1)
-                    .clamp_min(1e-12)
-                )
-                eye_n = torch.eye(n_dim, device=dev, dtype=torch.float32).unsqueeze(0)
-                _, q_r_new = torch.linalg.eigh(r_cov + (1e-6 * tr) * eye_n)
-                q_r_cur.copy_(q_r_new.flip(dims=(2,)))
-            else:
-                q_r_new, order_r = _batched_qr_power_update(r_cov, q_r_cur)
-                q_r_cur.copy_(q_r_new)
-                v_rot = v_rot.gather(2, order_r.unsqueeze(1).expand(-1, m_dim, -1))
-                bucket_state["v_rot"] = v_rot
-        q_r = q_r_cur
+        if first_eigh:
+            tr = (
+                r_cov.diagonal(dim1=1, dim2=2)
+                .mean(dim=1, keepdim=True)
+                .unsqueeze(-1)
+                .clamp_min(1e-12)
+            )
+            eye_n = torch.eye(n_dim, device=dev, dtype=torch.float32).unsqueeze(0)
+            _, q_r_new = torch.linalg.eigh(r_cov + (1e-6 * tr) * eye_n)
+            q_r_cur.copy_(q_r_new.flip(dims=(2,)))
+        elif refresh_qr:
+            q_r_new, order_r = _batched_qr_power_update(r_cov, q_r_cur)
+            q_r_cur.copy_(q_r_new)
+            v_rot = v_rot.gather(2, order_r.unsqueeze(1).expand(-1, m_dim, -1))
+            bucket_state["v_rot"] = v_rot
+        if use_rot:
+            q_r = q_r_cur
+
+    if first_eigh and (use_l or use_r):
+        # Reset rotated second moment cleanly when transitioning from Q=I to eigenbasis
+        v_rot.zero_()
 
     g_rot = g32
     m_rot = m32
@@ -242,8 +252,9 @@ def _batched_soap_step(
 
     v_rot.mul_(beta2).addcmul_(g_rot, g_rot, value=1.0 - beta2)
 
+    v_step = (step_n - p_every + 1) if (use_rot and (use_l or use_r)) else step_n
     bc1 = 1.0 - (beta1**step_n)
-    bc2 = 1.0 - (beta2**step_n)
+    bc2 = 1.0 - (beta2**v_step)
     u_rot = (m_rot / max(bc1, 1e-8)) / (torch.sqrt(v_rot / max(bc2, 1e-8)) + eps)
 
     u_mat = u_rot
@@ -297,7 +308,10 @@ def _soap_matrix_step(
             state[r_k] = torch.zeros((n_dim, n_dim), device=dev, dtype=torch.float32)
             state[qr_k] = torch.eye(n_dim, device=dev, dtype=torch.float32)
 
-    refresh = (step_n == 1) or (step_n % max(1, int(precond_every)) == 0)
+    p_every = max(1, int(precond_every))
+    use_rot = step_n >= p_every
+    first_eigh = step_n == p_every
+    refresh_qr = (step_n > p_every) and (step_n % p_every == 0)
     v_rot = state[v_k]
     assert isinstance(v_rot, torch.Tensor)
 
@@ -309,32 +323,39 @@ def _soap_matrix_step(
         l_cov.mul_(beta2).addmm_(g32, g32.t(), beta=1.0, alpha=1.0 - beta2)
         q_l_cur = state[ql_k]
         assert isinstance(q_l_cur, torch.Tensor)
-        if refresh:
-            if step_n == 1:
-                _, q_l_cur = torch.linalg.eigh(l_cov + 1e-6 * torch.eye(m_dim, device=dev))
-                q_l_cur = q_l_cur.flip(dims=(1,))
-            else:
-                q_l_cur, order_l = _qr_power_update(l_cov, q_l_cur)
-                v_rot = v_rot.index_select(0, order_l)
-                state[v_k] = v_rot
+        if first_eigh:
+            tr = l_cov.diagonal().mean().clamp_min(1e-12)
+            _, q_l_cur = torch.linalg.eigh(l_cov + (1e-6 * tr) * torch.eye(m_dim, device=dev))
+            q_l_cur = q_l_cur.flip(dims=(1,))
             state[ql_k] = q_l_cur
-        q_l = q_l_cur
+        elif refresh_qr:
+            q_l_cur, order_l = _qr_power_update(l_cov, q_l_cur)
+            v_rot = v_rot.index_select(0, order_l)
+            state[v_k] = v_rot
+            state[ql_k] = q_l_cur
+        if use_rot:
+            q_l = q_l_cur
     if use_r:
         r_cov = state[r_k]
         assert isinstance(r_cov, torch.Tensor)
         r_cov.mul_(beta2).addmm_(g32.t(), g32, beta=1.0, alpha=1.0 - beta2)
         q_r_cur = state[qr_k]
         assert isinstance(q_r_cur, torch.Tensor)
-        if refresh:
-            if step_n == 1:
-                _, q_r_cur = torch.linalg.eigh(r_cov + 1e-6 * torch.eye(n_dim, device=dev))
-                q_r_cur = q_r_cur.flip(dims=(1,))
-            else:
-                q_r_cur, order_r = _qr_power_update(r_cov, q_r_cur)
-                v_rot = v_rot.index_select(1, order_r)
-                state[v_k] = v_rot
+        if first_eigh:
+            tr = r_cov.diagonal().mean().clamp_min(1e-12)
+            _, q_r_cur = torch.linalg.eigh(r_cov + (1e-6 * tr) * torch.eye(n_dim, device=dev))
+            q_r_cur = q_r_cur.flip(dims=(1,))
             state[qr_k] = q_r_cur
-        q_r = q_r_cur
+        elif refresh_qr:
+            q_r_cur, order_r = _qr_power_update(r_cov, q_r_cur)
+            v_rot = v_rot.index_select(1, order_r)
+            state[v_k] = v_rot
+            state[qr_k] = q_r_cur
+        if use_rot:
+            q_r = q_r_cur
+
+    if first_eigh and (use_l or use_r):
+        v_rot.zero_()
 
     g_rot = g32
     m_rot = m32
@@ -347,8 +368,9 @@ def _soap_matrix_step(
 
     v_rot.mul_(beta2).addcmul_(g_rot, g_rot, value=1.0 - beta2)
 
+    v_step = (step_n - p_every + 1) if (use_rot and (use_l or use_r)) else step_n
     bc1 = 1.0 - (beta1**step_n)
-    bc2 = 1.0 - (beta2**step_n)
+    bc2 = 1.0 - (beta2**v_step)
     u_rot = (m_rot / max(bc1, 1e-8)) / (torch.sqrt(v_rot / max(bc2, 1e-8)) + eps)
 
     u_mat = u_rot
