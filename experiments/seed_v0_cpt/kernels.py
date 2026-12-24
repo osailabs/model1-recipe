@@ -69,6 +69,7 @@ __all__ = [
     "HAS_TRITON",
     "block_attn_res",
     "block_attn_res_ref",
+    "build_coarse_doc_block_mask",
     "build_doc_block_mask",
     "canon_dwconv1d_silu_add",
     "canon_dwconv1d_silu_add_ref",
@@ -136,6 +137,42 @@ def build_doc_block_mask(idx: torch.Tensor, eod_id: int) -> Any:
         H=None,
         Q_LEN=t_len,
         KV_LEN=t_len,
+        device=idx.device,
+        _compile=idx.is_cuda,
+    )
+
+
+def build_coarse_doc_block_mask(idx: torch.Tensor, eod_id: int, stride: int) -> Any:
+    """Build strictly causal coarse document BlockMask for 1D Hourglass Core (`M = ceil(T / stride)`).
+
+    Matches `RingHourglassBridge`'s `C_bos` right-shift: coarse position `b = 0` holds the learned
+    BOS state (attends only to itself), and coarse position `b >= 1` summarizes the active document
+    at the end of token block `b - 1` (`t = b * stride - 1`).
+    """
+    from torch.nn.attention.flex_attention import create_block_mask
+
+    p_stride = max(1, int(stride))
+    b_sz, t_len = idx.shape
+    eod_prev = F.pad((idx[:, :-1] == int(eod_id)).to(torch.int32), (1, 0), value=0)
+    tok_doc_ids = eod_prev.cumsum(dim=1)
+    pad = (p_stride - (t_len % p_stride)) % p_stride
+    if pad > 0:
+        tok_doc_ids = F.pad(tok_doc_ids, (0, pad), value=-2)
+    m_len = tok_doc_ids.shape[1] // p_stride
+    blk_end_doc = tok_doc_ids.view(b_sz, m_len, p_stride)[:, :, -1]
+    bos_doc = torch.full((b_sz, 1), -1, device=idx.device, dtype=blk_end_doc.dtype)
+    coarse_doc_ids = torch.cat((bos_doc, blk_end_doc[:, :-1]), dim=1)
+
+    def _coarse_doc_causal_mask(b: Any, _h: Any, q_idx: Any, kv_idx: Any) -> Any:
+        same_or_bos = (coarse_doc_ids[b, q_idx] == coarse_doc_ids[b, kv_idx]) | (kv_idx == 0)
+        return (q_idx >= kv_idx) & same_or_bos
+
+    return create_block_mask(
+        _coarse_doc_causal_mask,
+        B=b_sz,
+        H=None,
+        Q_LEN=m_len,
+        KV_LEN=m_len,
         device=idx.device,
         _compile=idx.is_cuda,
     )

@@ -44,6 +44,7 @@ from experiments.seed_v0_cpt.hf_sync import (
 )
 from experiments.seed_v0_cpt.jepa import MultiSpanJepaConfig, MultiSpanJepaHead
 from experiments.seed_v0_cpt.kernels import (
+    build_coarse_doc_block_mask,
     build_doc_block_mask,
     chunked_linear_ce,
     chunked_weighted_linear_ce,
@@ -1593,6 +1594,30 @@ def parse_args() -> argparse.Namespace:
         help="Enable NorMuon neuron-wise adaptive normalization on top of Polar Express / NS-5 Muon",
     )
     p.add_argument("--normuon-beta2", type=float, default=0.95, help="NorMuon neuron second-moment EMA beta2")
+    p.add_argument(
+        "--composite-muon",
+        action="store_true",
+        help="Assemble ring- and hub-split linear operators into full composite matrices before Polar Express / SOAP",
+    )
+    p.add_argument(
+        "--muon-routers",
+        action="store_true",
+        help="Optimize MoE router_rings with Polar Express / SOAP instead of AdamW (INTELLECT-4 Sec. 3.3)",
+    )
+    p.add_argument(
+        "--opt-mode",
+        type=str,
+        choices=["muon", "soap"],
+        default="muon",
+        help="2D matrix optimizer geometry: 'muon' (Polar Express / NS-5) or 'soap' (Kronecker-eigenbasis Adam)",
+    )
+    p.add_argument(
+        "--soap-precond-every",
+        type=int,
+        default=10,
+        help="Steps between SOAP Kronecker QR power-iteration eigenbasis refreshes",
+    )
+    p.add_argument("--soap-beta2", type=float, default=0.95, help="SOAP Kronecker & rotated second-moment beta2")
     p.add_argument("--warmup-steps", type=int, default=300)
     p.add_argument(
         "--lr-schedule",
@@ -1854,6 +1879,33 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--scratch-rings", type=int, default=2, help="Initial trunk rings for --from-scratch (1=d256 Rung 0, 2=d512 Rung 1)")
     p.add_argument("--scratch-head-groups", type=int, default=2, help="Initial attention head groups for --from-scratch")
     p.add_argument("--scratch-k-hub", type=int, default=2, help="Initial shared QuatGP hub slices for --from-scratch")
+    p.add_argument("--scratch-n-experts", type=int, default=8, help="Initial routed MoE expert count for --from-scratch")
+    p.add_argument("--scratch-active-k", type=int, default=1, help="Initial routed MoE top-k active experts for --from-scratch")
+    p.add_argument("--scratch-d-exp", type=int, default=256, help="Initial routed MoE expert inner dim for --from-scratch")
+    p.add_argument(
+        "--moe-gate-mode",
+        type=str,
+        choices=["softmax", "sigmoid"],
+        default="softmax",
+        help="MoE top-k gating function: 'softmax' (legacy) or 'sigmoid' (DeepSeek-V3 variance-preserving sigmoid)",
+    )
+    p.add_argument(
+        "--skip-canon-a-on-convnext",
+        action="store_true",
+        help="Skip redundant K=4 Canon-A conv immediately before K=7+d4 RingConvNeXt1D layers",
+    )
+    p.add_argument(
+        "--core-hourglass-stride",
+        type=int,
+        default=1,
+        help="Strictly causal 1D Hourglass Core compression stride P (1=flat token res, 2 or 4=P-fold Core FLOP reduction)",
+    )
+    p.add_argument(
+        "--loop-bptt-depth",
+        type=int,
+        default=0,
+        help="Huginn truncated depth-BPTT window (0=full BPTT, 2=backprop only final 2 loop passes while keeping Preamble direct grads)",
+    )
     p.add_argument("--scratch-spin4-heads", type=int, default=2, help="Initial Spin(4) rotor query heads per group for --from-scratch (0, 2, or 4)")
     p.add_argument("--scratch-d-vocab", type=int, default=256, help="Per-ring vocab rank d_vocab for --from-scratch (128 smallest scalable rung, 256 legacy)")
     p.add_argument("--unbounded-growth", action="store_true", help="Use unlimited SeedV0Budget (0=unbounded across all 6+ growth axes)")
@@ -2161,9 +2213,9 @@ def main() -> int:
             n_head_groups=int(args.scratch_head_groups),
             k_hub=int(args.scratch_k_hub),
             d_hub=128,
-            n_experts=8,
-            active_k=1,
-            d_exp=256,
+            n_experts=int(args.scratch_n_experts),
+            active_k=int(args.scratch_active_k),
+            d_exp=int(args.scratch_d_exp),
             max_seq_len=max(512, int(args.seq_len)),
             mlp_mode="quat_gp",
             moe_every=1,
@@ -2195,6 +2247,9 @@ def main() -> int:
             use_oca_freeslot=args.use_oca_freeslot,
             use_canon_d=args.attach_canon_d,
             use_loop_moe_bias=args.use_loop_moe_bias,
+            moe_gate_mode=args.moe_gate_mode,
+            skip_canon_a_on_convnext=args.skip_canon_a_on_convnext,
+            core_hourglass_stride=int(args.core_hourglass_stride),
             ncm_chunk_size=args.ncm_chunk_size,
             ncm_local_window=args.ncm_local_window,
             use_ncm_plan_steer=args.ncm_plan_steer,
@@ -2779,6 +2834,11 @@ def main() -> int:
         cautious_wd=args.cautious_wd,
         use_normuon=args.normuon,
         normuon_beta2=args.normuon_beta2,
+        composite_muon=args.composite_muon,
+        muon_routers=args.muon_routers,
+        opt_mode=args.opt_mode,
+        soap_precond_every=args.soap_precond_every,
+        soap_beta2=args.soap_beta2,
     )
 
     run_out_dir = args.work_dir / "runs" / args.run_tag
@@ -2854,9 +2914,12 @@ def main() -> int:
     sel_max_nll = float(args.select_max_nll)
     sel_easy_keep = float(args.select_easy_keep)
     ncm_loss_w = float(args.ncm_loss_weight) if model.has_ncm_attn else 0.0
+    loop_bptt_depth = max(0, int(args.loop_bptt_depth))
+    hg_stride = int(model.cfg.core_hourglass_stride)
+    hg_eod_id: int | None = eod_id if (hg_stride > 1 and args.doc_mask) else None
 
     def _run_trunk_and_ce(
-        xb: torch.Tensor, yb: torch.Tensor, cur_r: int, bmask: Any = None
+        xb: torch.Tensor, yb: torch.Tensor, cur_r: int, bmask: Any = None, cbmask: Any = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
             w_lm = model._lm_head_weight()
@@ -2866,6 +2929,9 @@ def main() -> int:
                     xb,
                     n_loops=cur_r,
                     block_mask=bmask,
+                    core_block_mask=cbmask,
+                    eod_id=hg_eod_id,
+                    loop_bptt_depth=loop_bptt_depth,
                     loop_plan_fn=loop_plan_fn,
                     return_early_vocab=True,
                     early_batch_size=early_b,
@@ -2876,6 +2942,9 @@ def main() -> int:
                     xb,
                     n_loops=cur_r,
                     block_mask=bmask,
+                    core_block_mask=cbmask,
+                    eod_id=hg_eod_id,
+                    loop_bptt_depth=loop_bptt_depth,
                     loop_plan_fn=loop_plan_fn,
                     return_attn_aux=True,
                 )
@@ -2885,6 +2954,9 @@ def main() -> int:
                     xb,
                     n_loops=cur_r,
                     block_mask=bmask,
+                    core_block_mask=cbmask,
+                    eod_id=hg_eod_id,
+                    loop_bptt_depth=loop_bptt_depth,
                     loop_plan_fn=loop_plan_fn,
                 )
                 early_h_vocab = None
@@ -2947,13 +3019,16 @@ def main() -> int:
     use_ouro_train = bool(args.attach_ouro_exit and model.ouro_exit_gate is not None)
 
     def _run_trunk_ouro(
-        xb: torch.Tensor, cur_r: int, bmask: Any = None
+        xb: torch.Tensor, cur_r: int, bmask: Any = None, cbmask: Any = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
             _, trunk_partial, loop_vocabs, exit_logits = model.run_trunk(
                 xb,
                 n_loops=cur_r,
                 block_mask=bmask,
+                core_block_mask=cbmask,
+                eod_id=hg_eod_id,
+                loop_bptt_depth=loop_bptt_depth,
                 loop_plan_fn=loop_plan_fn,
                 return_loop_vocabs=True,
                 loop_vocab_min_r=ouro_min_r,
@@ -2971,11 +3046,12 @@ def main() -> int:
         yb: torch.Tensor,
         cur_r: int,
         bmask: Any = None,
+        cbmask: Any = None,
         *,
         run_jepa: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if use_ouro_train and cur_r >= ouro_min_r + 1:
-            trunk_partial, loop_vocabs, exit_logits = trunk_ouro_fn(xb, cur_r, bmask)
+            trunk_partial, loop_vocabs, exit_logits = trunk_ouro_fn(xb, cur_r, bmask, cbmask)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                 w_lm = model._lm_head_weight()
                 q = F.softmax(exit_logits.float(), dim=0)  # [K, B, T]
@@ -2997,7 +3073,7 @@ def main() -> int:
                 ce_det = ouro_ce.detach().float()
                 aux_l = reg_l.detach().float()
         else:
-            total_l, ce_det, aux_l, trunk_partial = trunk_ce_fn(xb, yb, cur_r, bmask)
+            total_l, ce_det, aux_l, trunk_partial = trunk_ce_fn(xb, yb, cur_r, bmask, cbmask)
         if jepa_head is not None and run_jepa:
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                 if jepa_batch_frac < 1.0 and xb.size(0) > 1:
@@ -3112,8 +3188,13 @@ def main() -> int:
                 else:
                     xb, yb = loader.next_batch(device)
                 bmask = build_doc_block_mask(xb, eod_id) if args.doc_mask else None
+                cbmask = (
+                    build_coarse_doc_block_mask(xb, eod_id, hg_stride)
+                    if (args.doc_mask and hg_stride > 1)
+                    else None
+                )
                 total_loss, ce_val, j_val = _run_train_microbatch(
-                    xb, yb, cur_r, bmask, run_jepa=run_jepa_step
+                    xb, yb, cur_r, bmask, cbmask, run_jepa=run_jepa_step
                 )
                 step_ce_t = step_ce_t + ce_val / float(args.grad_accum)
                 if run_jepa_step or mtp_head is not None or args.loop_supervise or use_ouro_train:

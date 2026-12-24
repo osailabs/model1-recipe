@@ -2854,6 +2854,349 @@ def test_convnext_3_1_zero_shock_growth_unroll_optim_and_roundtrip(tmp_path: Pat
     assert float((lg_unr - lg_rel2).abs().max().item()) < 1e-5
 
 
+def test_exp0014_hourglass_causality_eod_zero_shock_growth_and_roundtrip(tmp_path: Path) -> None:
+    """Verify 0.0 future leakage, skip_canon_a, fine-grained sigmoid MoE, zero-shock growth & roundtrip."""
+    torch = pytest.importorskip("torch")
+    from experiments.seed_v0_cpt.engram import EngramBankSpec
+    from experiments.seed_v0_cpt.model import (
+        RingHourglassBridge,
+        SeedV0Budget,
+        SeedV0Config,
+        SeedV0Model,
+        SparseQuatMoE,
+    )
+    from experiments.seed_v0_cpt.optim import BatchedMuonAdamW
+    from experiments.seed_v0_cpt.ple import PerLayerEmbeddingBank, PLEConfig
+
+    for stride in (2, 4):
+        torch.manual_seed(140 + stride)
+        cfg = SeedV0Config(
+            vocab_size=128,
+            d_vocab=16,
+            n_vocab_rings=1,
+            n_rings=1,
+            d_ring=32,
+            n_heads=4,
+            n_kv_heads=2,
+            n_head_groups=1,
+            k_hub=2,
+            d_hub=16,
+            n_experts=8,
+            active_k=2,
+            d_exp=16,
+            max_seq_len=64,
+            mlp_mode="quat_gp",
+            moe_every=1,
+            n_preamble=1,
+            n_core=4,
+            n_coda=1,
+            n_loops=2,
+            max_loop_adapters=4,
+            attn_pattern="convnext_3_1",
+            use_value_residual=True,
+            use_pin4_norm=True,
+            n_spin4_heads=2,
+            attn_gate_mode="headwise",
+            use_canon_conv=True,
+            use_canon_b=True,
+            use_key_residual=True,
+            use_diff_attn=True,
+            use_cross_loop_attn=True,
+            use_gaussian_lens=True,
+            use_oca_freeslot=True,
+            use_loop_moe_bias=True,
+            use_loop_prelude=True,
+            use_x0_residual=True,
+            use_backout=True,
+            use_mhc=True,
+            moe_gate_mode="sigmoid",
+            skip_canon_a_on_convnext=True,
+            core_hourglass_stride=stride,
+        )
+        engrams = [
+            EngramBankSpec(name="hot_bigram", ngrams=((0, 1),), n_heads=2, n_buckets=64, d_head=8, alpha_init=0.1),
+        ]
+        model = SeedV0Model(cfg, budget=SeedV0Budget.unlimited(), engram_specs=engrams)
+        model.activate_all_rings_()
+        ple = PerLayerEmbeddingBank(
+            PLEConfig(vocab_size=128, n_physical_layers=len(model.all_layers()), d_ple=16, alpha_init=0.1, dropout_p=0.0),
+            n_rings=1,
+            d_ring=32,
+        )
+        model.attach_ple_bank_(ple)
+        assert isinstance(model.core_hourglass, RingHourglassBridge)
+
+        # 1. Verify Canon-A skipped ONLY on RingConvNeXt1D layers (Core L0..L2), preserved on GQA layers
+        assert model.block_layers[0][0].canon_a is not None
+        for i_c in range(3):
+            assert model.block_layers[1][i_c].canon_a is None
+            assert model.block_layers[1][i_c].canon_c is not None
+        assert model.block_layers[1][3].canon_a is not None
+        assert model.block_layers[2][0].canon_a is not None
+
+        # 2. Take 1 training step so all Hourglass / LoopPrelude / sigmoid-MoE weights are non-trivial
+        opt = BatchedMuonAdamW(
+            model,
+            lr_muon=2e-3,
+            lr_adamw=2e-3,
+            cautious_wd=True,
+            use_normuon=True,
+            composite_muon=True,
+            muon_routers=True,
+        )
+        x_tr = torch.randint(1, 128, (2, 19), dtype=torch.long)
+        x_tr[:, 7] = 0  # EOD token inside block
+        y_tr = torch.randint(0, 128, (2, 19), dtype=torch.long)
+        model.train()
+        opt.zero_grad(set_to_none=True)
+        _, loss0 = model(x_tr, targets=y_tr, return_logits=False, n_loops=3, eod_id=0)
+        assert loss0 is not None and torch.isfinite(loss0)
+        loss0.backward()
+        opt.step()
+
+        # 3. Strict autoregressive causality + right-pad invariance across odd lengths & EOD boundaries
+        model.eval()
+        for t_len in (19, 37):
+            x_a = torch.randint(1, 128, (2, t_len), dtype=torch.long)
+            x_a[:, 6] = 0
+            x_b = x_a.clone()
+            cutoff = 11
+            x_b[:, cutoff:] = torch.randint(1, 128, (2, t_len - cutoff), dtype=torch.long)
+            with torch.no_grad():
+                lg_a, _ = model(x_a, return_logits=True, n_loops=3, eod_id=0)
+                lg_b, _ = model(x_b, return_logits=True, n_loops=3, eod_id=0)
+            assert lg_a is not None and lg_b is not None
+            max_leak = float((lg_a[:, :cutoff] - lg_b[:, :cutoff]).abs().max().item())
+            assert max_leak < 1e-5, f"Hourglass P={stride} T={t_len} future leakage={max_leak}"
+
+        # 4. Exact zero-shock growth across width, hub, experts, core depth + SafeTensors roundtrip
+        if stride == 2:
+            with torch.no_grad():
+                lg_pre, _ = model(x_tr, return_logits=True, n_loops=3, eod_id=0)
+            assert lg_pre is not None
+            assert model.grow_width_(1, optimizer=opt)
+            assert model.grow_hub_(1, optimizer=opt)
+            assert model.add_experts_(2, optimizer=opt) > 0
+            assert model.grow_depth_("core", 1, optimizer=opt)
+            with torch.no_grad():
+                lg_post, _ = model(x_tr, return_logits=True, n_loops=3, eod_id=0)
+            assert lg_post is not None
+            drift = float((lg_pre - lg_post).abs().max().item())
+            assert drift < 1e-4, f"Hourglass P=2 zero-shock growth drift={drift}"
+
+            moe0 = model.block_layers[1][0].moe
+            assert isinstance(moe0, SparseQuatMoE) and moe0.moe_gate_mode == "sigmoid"
+
+            ckpt_dir = tmp_path / "exp0014_hg2"
+            model.save_safetensors_dir(ckpt_dir, tag="exp14_hg2", stage="test", tokens_seen=64, step=1)
+            rel, _ = SeedV0Model.load_safetensors_dir(ckpt_dir, load_engrams=True)
+            rel.eval()
+            assert rel.cfg.core_hourglass_stride == 2
+            assert rel.cfg.moe_gate_mode == "sigmoid"
+            assert rel.cfg.skip_canon_a_on_convnext is True
+            with torch.no_grad():
+                lg_rel, _ = rel(x_tr, return_logits=True, n_loops=3, eod_id=0)
+            assert lg_rel is not None
+            assert float((lg_post - lg_rel).abs().max().item()) < 1e-5
+
+
+def test_exp0014_huginn_truncated_bptt_gradient_highways() -> None:
+    """Verify loop_bptt_depth=2 skips early pass-0 Core grads at R=3 while keeping Preamble/Hourglass grads."""
+    torch = pytest.importorskip("torch")
+    from experiments.seed_v0_cpt.model import RingConvNeXt1D, SeedV0Config, SeedV0Model
+
+    torch.manual_seed(141)
+    cfg = SeedV0Config(
+        vocab_size=128,
+        d_vocab=16,
+        n_vocab_rings=1,
+        n_rings=2,
+        d_ring=32,
+        n_heads=4,
+        n_kv_heads=2,
+        n_head_groups=2,
+        k_hub=2,
+        d_hub=16,
+        n_experts=8,
+        active_k=2,
+        d_exp=16,
+        max_seq_len=32,
+        attn_pattern="convnext_3_1",
+        use_value_residual=True,
+        use_pin4_norm=True,
+        n_spin4_heads=2,
+        attn_gate_mode="headwise",
+        use_canon_conv=True,
+        use_gaussian_lens=True,
+        use_oca_freeslot=True,
+        use_loop_moe_bias=True,
+        use_loop_prelude=True,
+        use_x0_residual=True,
+        use_backout=True,
+        use_mhc=True,
+        moe_gate_mode="sigmoid",
+        skip_canon_a_on_convnext=True,
+        core_hourglass_stride=2,
+    )
+    model = SeedV0Model(cfg)
+    model.activate_all_rings_()
+    # Wake LoopPrelude alpha so Preamble->Core highway is active from Step 1
+    assert model.loop_prelude is not None
+    with torch.no_grad():
+        for r_al in model.loop_prelude.alpha_pre_loops:
+            for a in r_al:
+                a.fill_(0.2)
+
+    x = torch.randint(0, 128, (2, 16), dtype=torch.long)
+    y = torch.randint(0, 128, (2, 16), dtype=torch.long)
+    cn0 = model.block_layers[1][0].attn
+    assert isinstance(cn0, RingConvNeXt1D)
+    assert model.core_hourglass is not None
+
+    # At R=3 with loop_bptt_depth=2: pass 0 runs no_grad(), passes 1 & 2 get full grads!
+    model.train()
+    model.zero_grad(set_to_none=True)
+    _, loss3 = model(x, targets=y, return_logits=False, n_loops=3, loop_bptt_depth=2)
+    assert loss3 is not None and torch.isfinite(loss3)
+    loss3.backward()
+
+    assert cn0.dw_fine_weights[0].grad is None, "Pass-0 spatial filter must be skipped under loop_bptt_depth=2 at R=3"
+    assert cn0.dw_fine_weights[1].grad is not None and float(cn0.dw_fine_weights[1].grad.abs().max()) > 0.0
+    assert cn0.dw_fine_weights[2].grad is not None and float(cn0.dw_fine_weights[2].grad.abs().max()) > 0.0
+    # Preamble, Hourglass DownPool, LoopPrelude, Coda & Embeddings MUST still get direct grads!
+    pre_w = model.block_layers[0][0].attn.head_groups[0].wqkv_rings[0].weight
+    assert pre_w.grad is not None and float(pre_w.grad.abs().max()) > 0.0
+    assert model.core_hourglass.pool_q_rings[0].weight.grad is not None
+    assert float(model.core_hourglass.pool_q_rings[0].weight.grad.abs().max()) > 0.0
+    assert model.loop_prelude.w_pre_val[0].weight.grad is not None
+    assert float(model.loop_prelude.w_pre_val[0].weight.grad.abs().max()) > 0.0
+
+    # At R=2 with loop_bptt_depth=2: BOTH pass 0 and pass 1 receive full gradients!
+    model.zero_grad(set_to_none=True)
+    _, loss2 = model(x, targets=y, return_logits=False, n_loops=2, loop_bptt_depth=2)
+    assert loss2 is not None and torch.isfinite(loss2)
+    loss2.backward()
+    assert cn0.dw_fine_weights[0].grad is not None and float(cn0.dw_fine_weights[0].grad.abs().max()) > 0.0
+    assert cn0.dw_fine_weights[1].grad is not None and float(cn0.dw_fine_weights[1].grad.abs().max()) > 0.0
+
+
+def test_exp0014_composite_muon_router_muon_and_soap_optimizer() -> None:
+    """Verify Composite-Operator PolarExpress, Muon on MoE routers, and SOAP Kronecker optimizer."""
+    torch = pytest.importorskip("torch")
+    from experiments.seed_v0_cpt.model import SeedV0Config, SeedV0Model, SparseQuatMoE
+    from experiments.seed_v0_cpt.optim import BatchedMuonAdamW
+
+    torch.manual_seed(142)
+    cfg = SeedV0Config(
+        vocab_size=128,
+        d_vocab=16,
+        n_vocab_rings=1,
+        n_rings=2,
+        d_ring=32,
+        n_heads=4,
+        n_kv_heads=2,
+        n_head_groups=2,
+        k_hub=2,
+        d_hub=16,
+        n_experts=8,
+        active_k=2,
+        d_exp=16,
+        max_seq_len=32,
+        attn_pattern="convnext_3_1",
+        use_value_residual=True,
+        use_pin4_norm=True,
+        n_spin4_heads=2,
+        attn_gate_mode="headwise",
+        use_canon_conv=True,
+        use_gaussian_lens=True,
+        use_oca_freeslot=True,
+        use_loop_moe_bias=True,
+        use_loop_prelude=True,
+        use_x0_residual=True,
+        use_backout=True,
+        use_mhc=True,
+        moe_gate_mode="sigmoid",
+        skip_canon_a_on_convnext=True,
+        core_hourglass_stride=2,
+    )
+    m_split = SeedV0Model(cfg)
+    m_split.activate_all_rings_()
+    m_comp = SeedV0Model(cfg)
+    m_comp.load_state_dict(m_split.state_dict())
+    m_soap = SeedV0Model(cfg)
+    m_soap.load_state_dict(m_split.state_dict())
+
+    opt_split = BatchedMuonAdamW(
+        m_split, lr_muon=3e-3, lr_adamw=1.5e-3, cautious_wd=True, use_normuon=True, composite_muon=False
+    )
+    opt_comp = BatchedMuonAdamW(
+        m_comp,
+        lr_muon=3e-3,
+        lr_adamw=1.5e-3,
+        cautious_wd=True,
+        use_normuon=True,
+        composite_muon=True,
+        muon_routers=True,
+    )
+    opt_soap = BatchedMuonAdamW(
+        m_soap,
+        lr_muon=3e-3,
+        lr_adamw=1.5e-3,
+        cautious_wd=True,
+        composite_muon=True,
+        muon_routers=True,
+        opt_mode="soap",
+        soap_precond_every=2,
+    )
+
+    # 1. Verify composite specs discovered for ConvNeXt, GQA, SharedQuatHub, and MoE router_rings
+    spec_names = {s.name for s in opt_comp.composite_specs}
+    assert any("convnext.w_in" in s for s in spec_names)
+    assert any("convnext.w_o" in s for s in spec_names)
+    assert any("gqa.wqkv" in s for s in spec_names)
+    assert any("gqa.wo" in s for s in spec_names)
+    assert any("hub.w_uv" in s for s in spec_names)
+    assert any("hub.w_o" in s for s in spec_names)
+    assert any("moe.router" in s for s in spec_names)
+
+    # Verify router_rings moved into muon_2d when muon_routers=True
+    moe_c = m_comp.block_layers[1][0].moe
+    assert isinstance(moe_c, SparseQuatMoE)
+    muon_ids_c = {id(p) for pg in opt_comp.param_groups if pg["kind"] == "muon_2d" for p in pg["params"]}
+    assert id(moe_c.router_rings[0]) in muon_ids_c and id(moe_c.router_rings[1]) in muon_ids_c
+
+    # 2. Verify composite PolarExpress step differs from ring-fragmented step (true cross-ring orth)
+    x = torch.randint(0, 128, (2, 16), dtype=torch.long)
+    y = torch.randint(0, 128, (2, 16), dtype=torch.long)
+    for m, opt in ((m_split, opt_split), (m_comp, opt_comp)):
+        m.train()
+        opt.zero_grad(set_to_none=True)
+        _, ls = m(x, targets=y, return_logits=False, n_loops=2)
+        assert ls is not None
+        ls.backward()
+        opt.step()
+
+    w_split = torch.cat([r.weight for r in m_split.block_layers[1][0].attn.w_in_rings], dim=1)
+    w_comp = torch.cat([r.weight for r in m_comp.block_layers[1][0].attn.w_in_rings], dim=1)
+    assert float((w_split - w_comp).abs().max().item()) > 1e-5, (
+        "Composite PolarExpress must differ from ring-fragmented orthogonalization"
+    )
+
+    # 3. Verify BOTH Composite PolarExpress and Composite SOAP cleanly reduce loss across 4 steps
+    for name, m, opt in (("composite_muon", m_comp, opt_comp), ("composite_soap", m_soap, opt_soap)):
+        losses: list[float] = []
+        m.train()
+        for _ in range(4):
+            opt.zero_grad(set_to_none=True)
+            _, ls = m(x, targets=y, return_logits=False, n_loops=2)
+            assert ls is not None and torch.isfinite(ls)
+            losses.append(float(ls.item()))
+            ls.backward()
+            opt.step()
+        assert losses[-1] < losses[0], f"{name} failed to decrease loss: {losses}"
+
+
+
 
 
 
