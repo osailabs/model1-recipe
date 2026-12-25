@@ -131,3 +131,49 @@ def test_fused_sr_adamw_cpu_fallback_and_flops() -> None:
     gcfg = SimpleNamespace(enable_shared_hub=True, d_hub=384)
     fpt = compute_inkling2_exact_flops_per_token(cfg, gcfg, 1024)
     assert fpt == pytest.approx(18.37e9, rel=0.05)
+
+
+def test_normuon_partition_update_and_cpu_swa() -> None:
+    torch = pytest.importorskip("torch")
+    import torch.nn as nn
+
+    from experiments.inkling2_graft.fast_inkling2 import (
+        CpuSwaAverager,
+        FusedPolarExpressNorMuonSR,
+        is_inkling2_muon_param,
+    )
+
+    class TinyToy(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_tokens = nn.Parameter(torch.randn(128, 64, dtype=torch.bfloat16))
+            self.q_proj = nn.Linear(64, 64, bias=False, dtype=torch.bfloat16)
+            self.gate_up_proj = nn.Parameter(torch.randn(4, 128, 64, dtype=torch.bfloat16))
+            self.norm_w = nn.Parameter(torch.ones(64, dtype=torch.float32))
+
+    m = TinyToy()
+    assert not is_inkling2_muon_param("embed_tokens", m.embed_tokens)
+    assert is_inkling2_muon_param("layers.0.self_attn.q_proj.weight", m.q_proj.weight)
+    assert is_inkling2_muon_param("layers.0.mlp.experts.gate_up_proj", m.gate_up_proj)
+    assert not is_inkling2_muon_param("layers.0.input_layernorm.weight", m.norm_w)
+
+    opt = FusedPolarExpressNorMuonSR(m, lr_base=1e-3, lr_graft=1e-3, cautious_wd=True)
+    assert opt.n_muon_params == m.q_proj.weight.numel() + m.gate_up_proj.numel()
+    assert opt.n_adam_params == m.embed_tokens.numel() + m.norm_w.numel()
+
+    swa = CpuSwaAverager(m)
+    w_hist = []
+    for _ in range(3):
+        for p in m.parameters():
+            p.grad = torch.randn_like(p) * 0.05
+        opt.step()
+        assert all(torch.isfinite(p).all() for p in m.parameters())
+        w_hist.append(m.q_proj.weight.detach().float().clone())
+        swa.update(m)
+
+    expected_avg = sum(w_hist) / 3.0
+    last_raw = m.q_proj.weight.detach().clone()
+    swa.swap_in(m)
+    assert torch.allclose(m.q_proj.weight.float(), expected_avg, atol=2e-2, rtol=2e-2)
+    swa.restore(m)
+    assert torch.equal(m.q_proj.weight, last_raw)

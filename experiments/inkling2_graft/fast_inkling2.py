@@ -134,7 +134,7 @@ if HAS_TRITON:
         N,
         n_elem,
         lr,
-        wd_mult,
+        wd,
         b1,
         one_minus_b1,
         inv_bc1,
@@ -142,9 +142,10 @@ if HAS_TRITON:
         eps,
         seed_m,
         seed_w,
+        CAUTIOUS_WD: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        """Single-pass fused BF16 momentum + factored AdamW + IEEE-754 Philox stochastic rounding."""
+        """Single-pass fused BF16 momentum + factored AdamW + optional CautiousWD + Philox SR."""
         pid = tl.program_id(0)
         offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         mask = offs < n_elem
@@ -171,7 +172,67 @@ if HAS_TRITON:
         v_est = (vr * vc) / vm
         denom = tl.sqrt(v_est * inv_bc2) + eps
         upd = (m_new * inv_bc1) / denom
-        w_new = p_f * wd_mult - lr * upd
+        if CAUTIOUS_WD:
+            wd_term = tl.where(upd * p_f > 0.0, wd * p_f, 0.0)
+            w_new = p_f - lr * (upd + wd_term)
+        else:
+            w_new = p_f * (1.0 - lr * wd) - lr * upd
+
+        rw_u16 = tl.randint(seed_w, offs.to(tl.uint32)).to(tl.int32) & 0xFFFF
+        w_i32 = (w_new.to(tl.int32, bitcast=True) + rw_u16) & (-65536)
+        tl.store(p_ptr + offs, w_i32.to(tl.float32, bitcast=True).to(tl.bfloat16), mask=mask)
+
+    @triton.jit
+    def _muon_momentum_nesterov_sr_kernel(
+        g_ptr,
+        m_ptr,
+        buf_ptr,
+        n_elem,
+        beta1,
+        one_minus_beta1,
+        seed_m,
+        NESTEROV: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        """Single-pass BF16 Philox SR momentum update + optional Nesterov lookahead buffer."""
+        pid = tl.program_id(0)
+        offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elem
+
+        g_f = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        m_f = tl.load(m_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        m_new = m_f * beta1 + g_f * one_minus_beta1
+
+        rm_u16 = tl.randint(seed_m, offs.to(tl.uint32)).to(tl.int32) & 0xFFFF
+        m_i32 = (m_new.to(tl.int32, bitcast=True) + rm_u16) & (-65536)
+        tl.store(m_ptr + offs, m_i32.to(tl.float32, bitcast=True).to(tl.bfloat16), mask=mask)
+
+        out_f = (m_new * beta1 + g_f * one_minus_beta1) if NESTEROV else m_new
+        tl.store(buf_ptr + offs, out_f.to(tl.bfloat16), mask=mask)
+
+    @triton.jit
+    def _cautious_wd_sr_apply_kernel(
+        p_ptr,
+        u_ptr,
+        n_elem,
+        lr,
+        wd,
+        seed_w,
+        CAUTIOUS_WD: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        """Single-pass Cautious Weight Decay + IEEE-754 Philox SR BF16 parameter update."""
+        pid = tl.program_id(0)
+        offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elem
+
+        p_f = tl.load(p_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        u_f = tl.load(u_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        if CAUTIOUS_WD:
+            wd_term = tl.where(u_f * p_f > 0.0, wd * p_f, 0.0)
+            w_new = p_f - lr * (u_f + wd_term)
+        else:
+            w_new = p_f * (1.0 - lr * wd) - lr * u_f
 
         rw_u16 = tl.randint(seed_w, offs.to(tl.uint32)).to(tl.int32) & 0xFFFF
         w_i32 = (w_new.to(tl.int32, bitcast=True) + rw_u16) & (-65536)
@@ -201,6 +262,7 @@ class FusedStochasticBF16FactoredAdamW:
         weight_decay: float = 0.01,
         eps: float = 1e-8,
         seed: int = 1337,
+        cautious_wd: bool = False,
     ) -> None:
         self.param_groups: list[dict[str, Any]] = [
             {**pg, "params": [p for p in pg["params"] if p.requires_grad]} for pg in param_groups
@@ -211,6 +273,7 @@ class FusedStochasticBF16FactoredAdamW:
         self.state: dict[int, dict[str, Any]] = {}
         self.step_num = 0
         self._seed = int(seed)
+        self.cautious_wd = bool(cautious_wd)
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         for pg in self.param_groups:
@@ -309,7 +372,7 @@ class FusedStochasticBF16FactoredAdamW:
                         n_dim,
                         n_elem,
                         lr,
-                        1.0 - lr * wd,
+                        wd,
                         b1,
                         one_minus_b1,
                         inv_bc1,
@@ -317,6 +380,7 @@ class FusedStochasticBF16FactoredAdamW:
                         self.eps,
                         seed_m,
                         seed_w,
+                        CAUTIOUS_WD=self.cautious_wd,
                         BLOCK=block,
                         num_warps=4,
                     )
@@ -341,12 +405,366 @@ class FusedStochasticBF16FactoredAdamW:
                     eff_wd = wd if p.ndim >= 2 else 0.0
                     w_f = p.float()
                     if eff_wd > 0.0:
-                        w_f.mul_(1.0 - lr * eff_wd)
+                        if self.cautious_wd:
+                            wd_mask = (update * w_f > 0.0).float()
+                            w_f.add_(w_f * wd_mask, alpha=-lr * eff_wd)
+                        else:
+                            w_f.mul_(1.0 - lr * eff_wd)
                     w_f.add_(update, alpha=-lr)
                     if is_bf16:
                         _copy_fp32_to_bf16_sr_ref_(p.data, w_f)
                     else:
                         p.data.copy_(w_f)
+
+
+_MUON_EXCLUDED_SUBSTRS: tuple[str, ...] = (
+    "embed_tokens",
+    "lm_head",
+    "engrams",
+    "ples",
+    "mlp.gate",
+    "relative_position_bias",
+    "sink_proj",
+    "copy_pointer",
+    "conv",
+    "norm",
+)
+
+
+def is_inkling2_muon_param(name: str, p: torch.Tensor) -> bool:
+    """Return True iff `p` is an Inkling-2 hidden 2D/3D weight matrix eligible for PolarExpress NorMuon."""
+    if not p.requires_grad or p.dtype != torch.bfloat16 or p.ndim not in (2, 3):
+        return False
+    if min(int(p.shape[-2]), int(p.shape[-1])) < 64:
+        return False
+    return not any(sub in name for sub in _MUON_EXCLUDED_SUBSTRS)
+
+
+class FusedPolarExpressNorMuonSR:
+    """Low-VRAM Batched PolarExpress-5 NorMuon + CautiousWD + Philox SR-BF16 for 3.76B Looped MoE.
+
+    Uses the exact same `~7.5 GB` BF16 1st-moment footprint as `FusedStochasticBF16FactoredAdamW`
+    (actually ~150 MB LESS state VRAM by replacing `(v_r, v_c)` with tiny per-row FP32 `v_row`!)
+    while applying:
+      1. **Nesterov BF16 Philox SR Momentum** (single-pass Triton kernel).
+      2. **Batched 5-step Polar Express Orthogonalization** (`polar_express_triton`: upper-triangular
+         `symm_xxt_triton` on all `32x` MoE expert slices `[64, 384, 2304]` / `[32, 384, 2304]`
+         with clean gate/up splitting, cuBLAS BF16 Tensor Cores on dense attention projections).
+      3. **NorMuon Per-Row Variance Normalization** + **Exact Moonlight `0.2` Elementwise RMS
+         Matching** (1:1 LR parity with AdamW across all matrix shapes, zero dead-expert noise).
+      4. **Cautious Weight Decay (`(u * w) > 0`) + Philox IEEE-754 SR BF16 Store**, protecting
+         converged pretrained subspaces during Continued Pretraining (CPT).
+      5. **Fused Factored AdamW + CautiousWD** on embeddings, `lm_head`, routers, Engram/PLE
+         tables, Copy-Pointer, and 1D norms/convs/scalars.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        lr_base: float = 1.0e-4,
+        lr_graft: float = 1.0e-3,
+        weight_decay: float = 0.01,
+        muon_beta1: float = 0.95,
+        muon_beta2: float = 0.95,
+        adam_betas: tuple[float, float] = (0.9, 0.95),
+        ns_steps: int = 5,
+        nesterov: bool = True,
+        rms_target: float = 0.20,
+        cautious_wd: bool = True,
+        seed: int = 1337,
+    ) -> None:
+        self.muon_beta1 = float(muon_beta1)
+        self.muon_beta2 = float(muon_beta2)
+        self.ns_steps = int(ns_steps)
+        self.nesterov = bool(nesterov)
+        self.rms_target = float(rms_target)
+        self.cautious_wd = bool(cautious_wd)
+        self._seed = int(seed)
+        self.step_num = 0
+        self.muon_state: dict[int, dict[str, Any]] = {}
+
+        base_ids = {id(p) for p in model.base_parameters()} if hasattr(model, "base_parameters") else set()
+        graft_mult = float(lr_graft) / max(1e-12, float(lr_base))
+
+        muon_base: list[tuple[str, nn.Parameter]] = []
+        muon_graft: list[tuple[str, nn.Parameter]] = []
+        adam_base: list[nn.Parameter] = []
+        adam_graft: list[nn.Parameter] = []
+
+        seen: set[int] = set()
+        for name, p in model.named_parameters():
+            if not p.requires_grad or id(p) in seen:
+                continue
+            seen.add(id(p))
+            is_base = (id(p) in base_ids) if base_ids else True
+            if is_inkling2_muon_param(name, p):
+                (muon_base if is_base else muon_graft).append((name, p))
+            else:
+                (adam_base if is_base else adam_graft).append(p)
+
+        self._muon_groups: list[dict[str, Any]] = []
+        if muon_base:
+            self._muon_groups.append(
+                {
+                    "params": [p for _, p in muon_base],
+                    "names": [n for n, _ in muon_base],
+                    "lr": float(lr_base),
+                    "lr_mult": 1.0,
+                    "weight_decay": float(weight_decay),
+                    "is_muon": True,
+                }
+            )
+        if muon_graft:
+            self._muon_groups.append(
+                {
+                    "params": [p for _, p in muon_graft],
+                    "names": [n for n, _ in muon_graft],
+                    "lr": float(lr_graft),
+                    "lr_mult": graft_mult,
+                    "weight_decay": float(weight_decay),
+                    "is_muon": True,
+                }
+            )
+
+        adam_pgs: list[dict[str, Any]] = []
+        if adam_base:
+            adam_pgs.append(
+                {
+                    "params": adam_base,
+                    "lr": float(lr_base),
+                    "lr_mult": 1.0,
+                    "weight_decay": float(weight_decay),
+                    "is_muon": False,
+                }
+            )
+        if adam_graft:
+            adam_pgs.append(
+                {
+                    "params": adam_graft,
+                    "lr": float(lr_graft),
+                    "lr_mult": graft_mult,
+                    "weight_decay": float(weight_decay),
+                    "is_muon": False,
+                }
+            )
+
+        self.adamw = FusedStochasticBF16FactoredAdamW(
+            adam_pgs,
+            betas=adam_betas,
+            weight_decay=weight_decay,
+            seed=seed + 7919,
+            cautious_wd=cautious_wd,
+        )
+        self.param_groups: list[dict[str, Any]] = [*self._muon_groups, *self.adamw.param_groups]
+        self.n_muon_params = sum(p.numel() for pg in self._muon_groups for p in pg["params"])
+        self.n_adam_params = sum(p.numel() for pg in self.adamw.param_groups for p in pg["params"])
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        for pg in self.param_groups:
+            for p in pg["params"]:
+                if set_to_none:
+                    p.grad = None
+                elif p.grad is not None:
+                    p.grad.zero_()
+
+    @torch.no_grad()
+    def step(self) -> None:
+        from model1.kernels.triton.muon import polar_express_triton
+
+        self.step_num += 1
+        b1 = self.muon_beta1
+        one_m_b1 = 1.0 - b1
+        b2 = self.muon_beta2
+        one_m_b2 = 1.0 - b2
+        bc2 = 1.0 - b2**self.step_num
+        inv_bc2 = 1.0 / bc2
+        use_triton = HAS_TRITON
+
+        p_idx = 0
+        for pg in self._muon_groups:
+            lr = float(pg["lr"])
+            wd = float(pg["weight_decay"])
+            names: list[str] = pg["names"]
+            params: list[nn.Parameter] = pg["params"]
+
+            # Group 2D dense params by exact shape for fast batched PolarExpress (cap batch=4 for <60 MB scratch)
+            dense_buckets: dict[tuple[int, int, bool], list[tuple[int, nn.Parameter]]] = {}
+            moe_list: list[tuple[int, str, nn.Parameter]] = []
+
+            for name, p in zip(names, params, strict=True):
+                if p.grad is None:
+                    continue
+                p_idx += 1
+                pid = id(p)
+                st = self.muon_state.get(pid)
+                split_gu = ("gate_up" in name) and (int(p.shape[-2]) % 2 == 0)
+                if p.ndim == 3:
+                    b_s = int(p.shape[0]) * (2 if split_gu else 1)
+                    m_s = int(p.shape[1]) // (2 if split_gu else 1)
+                else:
+                    b_s = 2 if split_gu else 1
+                    m_s = int(p.shape[0]) // (2 if split_gu else 1)
+                if st is None:
+                    st = {
+                        "m": torch.zeros_like(p, dtype=torch.bfloat16),
+                        "v_row": torch.zeros((b_s, m_s), device=p.device, dtype=torch.float32),
+                    }
+                    self.muon_state[pid] = st
+
+                if p.ndim == 3:
+                    moe_list.append((p_idx, name, p))
+                else:
+                    dense_buckets.setdefault((int(p.shape[0]), int(p.shape[1]), split_gu), []).append((p_idx, p))
+
+            def _make_nesterov_buf(p_tensor: nn.Parameter, idx_i: int) -> torch.Tensor:
+                st_i = self.muon_state[id(p_tensor)]
+                g_c = p_tensor.grad.contiguous()
+                if g_c.dtype != torch.bfloat16:
+                    g_c = g_c.to(torch.bfloat16)
+                buf = torch.empty_like(g_c)
+                n_el = int(p_tensor.numel())
+                seed_m = (self._seed + self.step_num * 1000003 + idx_i * 9176) & 0x7FFFFFFF
+                if use_triton and p_tensor.is_cuda and p_tensor.is_contiguous():
+                    block = 1024
+                    _muon_momentum_nesterov_sr_kernel[(triton.cdiv(n_el, block),)](
+                        g_c,
+                        st_i["m"],
+                        buf,
+                        n_el,
+                        b1,
+                        one_m_b1,
+                        seed_m,
+                        NESTEROV=self.nesterov,
+                        BLOCK=block,
+                        num_warps=4,
+                    )
+                else:
+                    m_f = st_i["m"].float().mul_(b1).add_(g_c.float(), alpha=one_m_b1)
+                    _copy_fp32_to_bf16_sr_ref_(st_i["m"], m_f)
+                    out_f = m_f.mul(b1).add_(g_c.float(), alpha=one_m_b1) if self.nesterov else m_f
+                    buf.copy_(out_f.to(torch.bfloat16))
+                return buf
+
+            def _apply_normuon_update(
+                p_tensor: nn.Parameter,
+                orth_3d: torch.Tensor,
+                raw_norms: torch.Tensor,
+                idx_i: int,
+                lr_val: float,
+                wd_val: float,
+            ) -> None:
+                st_i = self.muon_state[id(p_tensor)]
+                vr = st_i["v_row"]  # [B_s, M_s] FP32
+                of = orth_3d.float()  # [B_s, M_s, N_s]
+                row_sq = of.square().mean(dim=-1)
+                vr.mul_(b2).add_(row_sq, alpha=one_m_b2)
+                v_hat = (vr * inv_bc2).clamp_min(1e-12)
+                o_nor = of * torch.rsqrt(v_hat).unsqueeze(-1)
+                slice_rms = o_nor.square().mean(dim=(-2, -1), keepdim=True).sqrt().clamp_min(1e-8)
+                active = (raw_norms > 1e-9).to(torch.float32)
+                upd = (o_nor * ((self.rms_target / slice_rms) * active)).reshape_as(p_tensor).contiguous()
+
+                seed_w = ((self._seed + self.step_num * 1000003 + idx_i * 9176) ^ 0x5A5A5A5A) & 0x7FFFFFFF
+                if use_triton and p_tensor.is_cuda and p_tensor.is_contiguous():
+                    n_el = int(p_tensor.numel())
+                    block = 1024
+                    _cautious_wd_sr_apply_kernel[(triton.cdiv(n_el, block),)](
+                        p_tensor.data,
+                        upd,
+                        n_el,
+                        lr_val,
+                        wd_val,
+                        seed_w,
+                        CAUTIOUS_WD=self.cautious_wd,
+                        BLOCK=block,
+                        num_warps=4,
+                    )
+                else:
+                    w_f = p_tensor.float()
+                    if wd_val > 0.0:
+                        if self.cautious_wd:
+                            w_f.add_(w_f * (upd * w_f > 0.0).float(), alpha=-lr_val * wd_val)
+                        else:
+                            w_f.mul_(1.0 - lr_val * wd_val)
+                    w_f.add_(upd, alpha=-lr_val)
+                    _copy_fp32_to_bf16_sr_ref_(p_tensor.data, w_f)
+
+            # 1. Process 3D MoE expert tensors one layer at a time (all 32 experts batched in 1 kernel!)
+            for idx_i, name, p in moe_list:
+                split_gu = ("gate_up" in name) and (int(p.shape[1]) % 2 == 0)
+                buf = _make_nesterov_buf(p, idx_i)
+                e_cnt, m_raw, n_raw = int(p.shape[0]), int(p.shape[1]), int(p.shape[2])
+                buf_3d = buf.view(e_cnt * 2, m_raw // 2, n_raw) if split_gu else buf
+                raw_norms = buf_3d.float().pow(2).sum(dim=(1, 2), keepdim=True).sqrt()
+                orth = polar_express_triton(buf_3d, n_steps=self.ns_steps, safety_factor=1.01)
+                _apply_normuon_update(p, orth, raw_norms, idx_i, lr, wd)
+
+            # 2. Process 2D dense hidden matrices in small shape-matched batches (chunk=4 keeps scratch <60 MB!)
+            for (m_raw, n_raw, split_gu), items in dense_buckets.items():
+                chunk_sz = 4 if max(m_raw, n_raw) >= 1536 else 16
+                for c0 in range(0, len(items), chunk_sz):
+                    sub = items[c0 : c0 + chunk_sz]
+                    bufs = []
+                    for idx_i, p in sub:
+                        b_i = _make_nesterov_buf(p, idx_i)
+                        bufs.append(b_i.view(2, m_raw // 2, n_raw) if split_gu else b_i.unsqueeze(0))
+                    stacked = torch.cat(bufs, dim=0)  # [K_sub, M_s, N_s]
+                    raw_norms = stacked.float().pow(2).sum(dim=(1, 2), keepdim=True).sqrt()
+                    orth_all = polar_express_triton(stacked, n_steps=self.ns_steps, safety_factor=1.01)
+                    step_b = 2 if split_gu else 1
+                    for j, (idx_i, p) in enumerate(sub):
+                        s0 = j * step_b
+                        _apply_normuon_update(
+                            p, orth_all[s0 : s0 + step_b], raw_norms[s0 : s0 + step_b], idx_i, lr, wd
+                        )
+
+        # 3. Update AdamW-retained params (embed, lm_head, routers, engrams, PLE, 1D norms/convs)
+        self.adamw.step()
+
+
+class CpuSwaAverager:
+    """Zero-GPU-VRAM CPU-RAM late-stage Stochastic Weight Averaging (SWA) for 3.76B CPT."""
+
+    def __init__(self, model: nn.Module) -> None:
+        self._avg: dict[str, torch.Tensor] = {}
+        self._backup: dict[str, torch.Tensor] = {}
+        self.n_snapshots = 0
+        self._param_names = [n for n, p in model.named_parameters() if p.requires_grad]
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> int:
+        self.n_snapshots += 1
+        inv_n = 1.0 / float(self.n_snapshots)
+        pmap = dict(model.named_parameters())
+        for n in self._param_names:
+            p_cpu = pmap[n].detach().to(device="cpu", dtype=torch.float32)
+            if self.n_snapshots == 1:
+                self._avg[n] = p_cpu
+            else:
+                self._avg[n].mul_(1.0 - inv_n).add_(p_cpu, alpha=inv_n)
+        return self.n_snapshots
+
+    @torch.no_grad()
+    def swap_in(self, model: nn.Module) -> None:
+        if self.n_snapshots == 0:
+            return
+        pmap = dict(model.named_parameters())
+        self._backup = {}
+        for n in self._param_names:
+            p = pmap[n]
+            self._backup[n] = p.detach().to(device="cpu").clone()
+            p.data.copy_(self._avg[n].to(device=p.device, dtype=p.dtype))
+
+    @torch.no_grad()
+    def restore(self, model: nn.Module) -> None:
+        if not self._backup:
+            return
+        pmap = dict(model.named_parameters())
+        for n, orig in self._backup.items():
+            p = pmap[n]
+            p.data.copy_(orig.to(device=p.device, dtype=p.dtype))
+        self._backup = {}
 
 
 # =============================================================================

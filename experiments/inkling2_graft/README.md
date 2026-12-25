@@ -43,3 +43,25 @@ Run via [`train_cpt_inkling2.py`](train_cpt_inkling2.py) from `OSAILABS/model1-s
 
 - **ReiShI Archive:** `EXP-0054` (`c3a8a185-1c68-4a3d-9bfd-4cf26ef67d97`), run `exp54-inkling2-3.76b-fast-wave2-10m` (`midtrain_anneal`, Skeptic `approve_promotion`, Integrity Auditor **`100.0 / verified`**, `40/40` arithmetically consistent eval rows, `305` step metrics, `7` resource profiles, `4` kernel benchmarks).
 - **Private Checkpoint:** `OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.76b-fast-wave2-10m @ e0f6eb9940ca`.
+
+---
+
+## `EXP-0055`: **`1.241×` Iso-FLOP Compute Multiplier** — `FusedPolarExpressNorMuonSR + CautiousWD` (`0%` Extra FLOPs, `0.00 GB` Extra VRAM)
+
+Single-axis optimizer upgrade built directly on `EXP-0054` (identical cached `10M` uniform Wave-2 tokens, identical `262K` frozen holdout `osai_wave2_4dom_holdout_v1`, identical `lr_base=1e-4 / lr_graft=1e-3 / wd=0.01`, exact `1.835×10¹⁷` stage FLOPs): replacing Factored AdamW on `2.739B` hidden 2D/3D attention, `SharedSwiGLUHub`, and `32×` MoE expert slices (`264` tensors, gate/up-split `[64, 384, 2304]` on Blackwell `symm_xxt_triton`) with 5-step **PolarExpress + NorMuon per-row normalization + exact Moonlight `0.2` RMS scaling + Cautious Weight Decay + Philox SR-BF16**.
+
+| Step (`Tokens`) | `EXP-0054` *(Factored AdamW)* | **`EXP-0055` *(PolarExpress NorMuon + CWD)*** | Δ (`EXP-0055 − EXP-0054`) |
+| :--- | :---: | :---: | :---: |
+| **0** (`0.00M`) | `1.4373` (`0.5296 BPB`) | `1.4373` (`0.5296 BPB`) | `0.0000` |
+| **50** (`1.64M`) | `1.4135` (`0.5214 BPB`) | **`1.3917` (`0.5132 BPB`)** | **`-0.0218 NLL` / `-8.2 mBPB`** |
+| **100** (`3.28M`) | `1.4058` (`0.5187 BPB`) | **`1.3778` (`0.5082 BPB`)** | **`-0.0280 NLL` / `-10.5 mBPB`** |
+| **150** (`4.92M`) | `1.3862` (`0.5114 BPB`) | **`1.3639` (`0.5030 BPB`)** | **`-0.0223 NLL` / `-8.4 mBPB`** |
+| **200** (`6.55M`) | `1.3682` (`0.5047 BPB`) | **`1.3534` (`0.4992 BPB`)** | **`-0.0148 NLL` / `-5.5 mBPB`** |
+| **250** (`8.19M`) | `1.3496` (`0.4977 BPB`) | **`1.3408` (`0.4945 BPB`)** *(beats EXP-0054 final!)* | **`-0.0088 NLL` / `-3.2 mBPB`** |
+| **305** (`9.99M`) | `1.3419` (`0.4949 BPB`, `PPL 3.83`) | **`1.3351` (`0.4924 BPB`, `PPL 3.80`)** | **`-0.0068 NLL` / `-2.5 mBPB`** |
+
+- **4-for-4 Domain Sweep (Step 305 vs `EXP-0054`):** `science` **`-11.1 mnat` (`-4.0 mBPB`)**, `math` **`-9.5 mnat` (`-3.6 mBPB`, cutting pretrained math drift by `20.3%`)**, `web` **`-4.6 mnat` (`-1.6 mBPB`)**, `code` **`-2.1 mnat` (`-0.9 mBPB`)**.
+- **Exact Iso-Loss Compute Multiplier:** Crossed `EXP-0054`'s 305-step final BPB (`0.4949` / `1.3419 NLL`) at **Step `245.7` (`8.05M` tok)** → **`M_FLOP = 1.241×`** (`19.4%` fewer FLOPs to same BPB), **`M_wallclock = 1.151×`** vs `EXP-0054` (`5,104 tok/s`, `18.6%` MFU, `87.49 GB` VRAM — `0.00 GB` extra GPU VRAM), **`3.44×` combined wallclock multiplier** vs the `1,843 tok/s` eager control.
+- **Honest SWA Ablation:** 11-snapshot uniform `CpuSwaAverager` (Steps `229..305`) scored `1.3383` (`+3.2 mnat` vs raw Step 305 `1.3351`) on this short cosine decay; automatic guard retained raw Step-305 weights.
+- **ReiShI Archive & Private Checkpoint:** `EXP-0055` (`74e4ea09-1ec3-49f4-8750-03542f9c88b1`), run `exp55-inkling2-3.76b-normuon-cwd-swa-10m` (`confirmed`, Skeptic `approve_promotion`, `40/40` consistent evals); checkpoint published privately at `OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.76b-normuon-cwd-swa-10m @ 3a435c2e8327`.
+

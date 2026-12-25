@@ -33,7 +33,9 @@ from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 from transformers import AutoTokenizer
 
 from experiments.inkling2_graft.fast_inkling2 import (
+    CpuSwaAverager,
     FastGraftedInkling2Engine,
+    FusedPolarExpressNorMuonSR,
     FusedStochasticBF16FactoredAdamW,
     compute_inkling2_exact_flops_per_token,
 )
@@ -360,6 +362,13 @@ def main() -> None:
     ap.add_argument("--ckpt-fraction", type=float, default=0.12)
     ap.add_argument("--fp8-linear", action="store_true")
     ap.add_argument("--no-compile", action="store_true")
+    ap.add_argument("--optimizer", choices=("factored_adamw", "normuon"), default="factored_adamw")
+    ap.add_argument("--cautious-wd", action="store_true")
+    ap.add_argument("--muon-beta1", type=float, default=0.95)
+    ap.add_argument("--muon-ns-steps", type=int, default=5)
+    ap.add_argument("--muon-rms-target", type=float, default=0.20)
+    ap.add_argument("--swa-start-frac", type=float, default=0.0)
+    ap.add_argument("--swa-every", type=int, default=8)
     ap.add_argument("--lr-base", type=float, default=1.0e-4)
     ap.add_argument("--lr-graft", type=float, default=1.0e-3)
     ap.add_argument("--weight-decay", type=float, default=0.01)
@@ -432,29 +441,57 @@ def main() -> None:
         router_bias_gamma=1e-3,
     )
 
-    pgs: list[dict[str, Any]] = [
-        {"params": model.base_parameters(), "lr": args.lr_base, "lr_mult": 1.0, "weight_decay": args.weight_decay}
-    ]
-    if n_graft > 0:
-        pgs.append(
-            {
-                "params": model.graft_parameters(),
-                "lr": args.lr_graft,
-                "lr_mult": args.lr_graft / args.lr_base,
-                "weight_decay": args.weight_decay,
-            }
+    opt: Any
+    if args.optimizer == "normuon":
+        opt = FusedPolarExpressNorMuonSR(
+            model,
+            lr_base=args.lr_base,
+            lr_graft=args.lr_graft,
+            weight_decay=args.weight_decay,
+            muon_beta1=args.muon_beta1,
+            muon_beta2=0.95,
+            adam_betas=(0.9, 0.95),
+            ns_steps=args.muon_ns_steps,
+            nesterov=True,
+            rms_target=args.muon_rms_target,
+            cautious_wd=args.cautious_wd,
+            seed=args.seed,
         )
-    opt = FusedStochasticBF16FactoredAdamW(pgs, betas=(0.9, 0.95), weight_decay=args.weight_decay, seed=args.seed)
+        opt_desc = (
+            f"FusedPolarExpressNorMuonSR(muon={opt.n_muon_params / 1e9:.3f}B, "
+            f"adam={opt.n_adam_params / 1e9:.3f}B, ns={args.muon_ns_steps}, "
+            f"rms={args.muon_rms_target}, cwd={args.cautious_wd})"
+        )
+    else:
+        pgs: list[dict[str, Any]] = [
+            {"params": model.base_parameters(), "lr": args.lr_base, "lr_mult": 1.0, "weight_decay": args.weight_decay}
+        ]
+        if n_graft > 0:
+            pgs.append(
+                {
+                    "params": model.graft_parameters(),
+                    "lr": args.lr_graft,
+                    "lr_mult": args.lr_graft / args.lr_base,
+                    "weight_decay": args.weight_decay,
+                }
+            )
+        opt = FusedStochasticBF16FactoredAdamW(
+            pgs, betas=(0.9, 0.95), weight_decay=args.weight_decay, seed=args.seed, cautious_wd=args.cautious_wd
+        )
+        opt_desc = f"FusedStochasticBF16FactoredAdamW(cwd={args.cautious_wd})"
 
     toks_per_step = args.micro_bs * args.grad_accum * args.seq_len
     total_steps = max(1, round((args.target_tokens_m * 1e6) / toks_per_step))
     warmup_steps = max(8, int(total_steps * 0.08))
+    swa_start_step = round(total_steps * args.swa_start_frac) if args.swa_start_frac > 0.0 else total_steps + 1
+    swa: CpuSwaAverager | None = CpuSwaAverager(model) if args.swa_start_frac > 0.0 else None
     print(
         f"=== RUN [{args.run_name}] | {(n_base + n_graft) / 1e9:.3f}B params "
         f"(base={n_base / 1e9:.3f}B + graft={n_graft / 1e6:.2f}M) | {flops_per_tok / 1e9:.2f} GFLOPs/tok ===\n"
         f"  steps={total_steps} | tok/step={toks_per_step:,} (B={args.micro_bs} x ga={args.grad_accum} x T={args.seq_len}) | "
         f"target={total_steps * toks_per_step / 1e6:.2f}M tok | ckpt={args.ckpt_mode}({args.ckpt_fraction}) | "
-        f"fp8_linear={args.fp8_linear} | data={args.data_mode}",
+        f"fp8_linear={args.fp8_linear} | data={args.data_mode} | swa_start={swa_start_step}\n"
+        f"  opt={opt_desc}",
         flush=True,
     )
 
@@ -569,6 +606,14 @@ def main() -> None:
                     flush=True,
                 )
 
+            if swa is not None and step >= swa_start_step and ((step - swa_start_step) % args.swa_every == 0 or step == total_steps):
+                t_sw0 = time.perf_counter()
+                n_snaps = swa.update(model)
+                if t_steady_start is not None:
+                    steady_eval_sec += time.perf_counter() - t_sw0
+                if n_snaps == 1 or step == total_steps:
+                    print(f"  [CPU-SWA] snapshot #{n_snaps} at step={step} ({time.perf_counter() - t_sw0:.2f}s)", flush=True)
+
             if step % args.eval_every == 0 or step == total_steps:
                 te0 = time.perf_counter()
                 ev = eval_4domain_fast(
@@ -590,6 +635,34 @@ def main() -> None:
                 )
     finally:
         metrics_f.close()
+
+    post_eval_raw = eval_hist[-1]
+    post_eval_swa: dict[str, Any] | None = None
+    swa_selected = False
+    if swa is not None and swa.n_snapshots >= 2:
+        swa.swap_in(model)
+        ev_swa = eval_4domain_fast(
+            engine,
+            val_by_dom,
+            bpt_by_dom,
+            device=device,
+            bs=min(8, args.micro_bs),
+            max_seqs_per_domain=args.val_seqs_per_domain,
+        )
+        post_eval_swa = {"step": total_steps, "tokens_m": round(total_steps * toks_per_step / 1e6, 2), "is_swa": True, "swa_snapshots": swa.n_snapshots, **ev_swa}
+        print(
+            f"  [EVAL SWA ({swa.n_snapshots} snaps)] mean_nll={ev_swa['mean_nll']:.4f} "
+            f"(Δ_pre={ev_swa['mean_nll'] - pre_ev['mean_nll']:+.4f}, Δ_raw={ev_swa['mean_nll'] - post_eval_raw['mean_nll']:+.4f}) | "
+            f"mean_bpb={ev_swa['mean_bpb']:.4f} (PPL {ev_swa['mean_ppl']:.2f}) | "
+            f"by_dom={ {k: {'nll': v['nll'], 'bpb': v['bpb']} for k, v in ev_swa['by_domain'].items()} }",
+            flush=True,
+        )
+        if ev_swa["mean_bpb"] <= post_eval_raw["mean_bpb"]:
+            swa_selected = True
+        else:
+            swa.restore(model)
+
+    final_ev = post_eval_swa if (swa_selected and post_eval_swa is not None) else post_eval_raw
 
     diag = model.graft_diagnostics()
     wall_total_s = time.perf_counter() - t_run_start
@@ -632,7 +705,7 @@ def main() -> None:
                 repo_type="model",
                 commit_message=(
                     f"Upload {args.run_name} ({total_steps * toks_per_step / 1e6:.2f}M Wave-2 tok, "
-                    f"NLL {pre_ev['mean_nll']:.4f} -> {eval_hist[-1]['mean_nll']:.4f}, {final_steady_tps:.0f} tok/s)"
+                    f"NLL {pre_ev['mean_nll']:.4f} -> {final_ev['mean_nll']:.4f}, {final_steady_tps:.0f} tok/s)"
                 ),
             )
             hf_sha = str(api.model_info(args.upload_repo).sha)
@@ -654,6 +727,10 @@ def main() -> None:
         "ckpt_fraction": args.ckpt_fraction,
         "fp8_linear": args.fp8_linear,
         "data_mode": args.data_mode,
+        "optimizer": args.optimizer,
+        "cautious_wd": args.cautious_wd,
+        "swa_start_frac": args.swa_start_frac,
+        "swa_selected": swa_selected,
         "wall_minutes": round(wall_total_s / 60.0, 2),
         "steady_tok_per_s": round(final_steady_tps, 1),
         "speedup_vs_baseline_1843": round(final_steady_tps / 1843.4, 2),
@@ -662,9 +739,11 @@ def main() -> None:
         "median_opt_ms": round(float(np.median(opt_ms_hist)) if opt_ms_hist else 0.0, 1),
         "peak_vram_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2),
         "pre_eval": pre_ev,
-        "post_eval": eval_hist[-1],
-        "delta_nll": round(eval_hist[-1]["mean_nll"] - pre_ev["mean_nll"], 4),
-        "delta_bpb": round(eval_hist[-1]["mean_bpb"] - pre_ev["mean_bpb"], 4),
+        "post_eval_raw": post_eval_raw,
+        "post_eval_swa": post_eval_swa,
+        "post_eval": final_ev,
+        "delta_nll": round(final_ev["mean_nll"] - pre_ev["mean_nll"], 4),
+        "delta_bpb": round(final_ev["mean_bpb"] - pre_ev["mean_bpb"], 4),
         "eval_history": eval_hist,
         "graft_diagnostics": diag,
         "samples": samples,
