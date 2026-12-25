@@ -84,6 +84,29 @@ Compounded directly on top of `EXP-0055`'s winning `FusedPolarExpressNorMuonSR +
 - **Honest Scientific Takeaways:**
   1. **Clean `-42.03M` Param & `-0.64%` FLOPs Compression Match:** Starting completely cold (`up_proj = 0`) against `EXP-0055`'s pre-warmed `64.2M` legacy tables, `Engram-PLE` erased a `+2.10 mnat` warmup deficit to **pass `EXP-0055` at Step 200 (`-0.20 mnat`)**, beat `EXP-0055` on **`math` (`0.8613` vs `0.8615`)** and **late train loss (`1.3938` vs `1.3942`)**, ran **`+19.3 tok/s` faster (`5,123.3` tok/s, `18.76%` MFU)**, and learned **strong loop-pass specialization (`ep_pass0_vs_pass2_l2 = 0.533`, `1.74×` stronger than `loop_pass_bias`)**.
   2. **Why `EXP-0055` Remains Incumbent (`neutral` verdict):** At `10M` tokens, `science` (rare unseen vocabulary) drifted `+2.0 mnat` (`2.6709` vs `2.6689`) in Steps `200 → 305` while train loss fell lower — classic signature of the smaller `14.68M` shared hash table (`65K × 64` at `lr_graft = 1e-3`) memorizing frequent training n-grams slightly faster than rare scientific terms. Keep `EXP-0055` (`1.3351 NLL / 0.4924 BPB`) as the active CPT incumbent; revisit `Engram-PLE` from scratch or at `100M+` tokens with larger `262K` buckets / lower table LR.
-- **ReiShI Archive & Private Checkpoint:** `EXP-0056` (`7b0f3618-b98e-4611-90a8-c887ada37428`), run `exp56-inkling2-3.73b-engram-ple-normuon-10m` (`neutral`, `M_FLOP = 1.230×` vs `EXP-0054` / `~0.98×` apples-to-apples vs `EXP-0055`, `40/40` consistent evals); checkpoint published privately at `OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.73b-engram-ple-normuon-10m @ aa1d21919532`.
+- **ReiShI Archive & Private Checkpoint:** `EXP-0056` (`7b0f3618-b98e-4611-90a8-c887ada37428`), run `exp56-inkling2-3.73b-engram-ple-normuon-10m` (`inconclusive` neutral match, `M_FLOP = 1.230×` vs `EXP-0054` / `~0.98×` apples-to-apples vs `EXP-0055`, Integrity Auditor **`100.0 / verified`**, `40/40` consistent evals); checkpoint published privately at `OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.73b-engram-ple-normuon-10m @ aa1d21919532`.
+
+---
+
+## `EXP-0057`: Within-Shard CompressNet-v4.1 Goldilocks + Band-Limited ICLM (`0%` Extra FLOPs + Forensic Confound Audit)
+
+Built directly on top of incumbent `EXP-0055` (`3.769B` + `FusedPolarExpressNorMuonSR + CautiousWD`, warm FX cache hit in `14.9s`, `5,147 tok/s`, `18.97%` MFU, `87.49 GB` VRAM, `33.9m`), adding `select_within_shard_goldilocks` (`top_frac=0.40` rank-normalized `0.45·data_value + 0.35·ic_drop + 0.20·edu_score − 0.15·p_trivia`, `boil_patch_frac ≤ 0.05`, `p_trivia ≤ 0.25`, `max_doc_tokens=6144`) + `pack_band_limited_iclm` (`80%` rare-token cosine chaining strictly in `[0.05, 0.65]` rejecting `> 0.65` near-duplicates + `20%` random boundary mix).
+
+| Eval Suite | `Seed0` *(Control)* | `EXP-0055` *(Uniform)* | **`EXP-0057` *(Goldilocks+ICLM)*** | Δ (`EXP-0057 − EXP-0055`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **Wave-2 `Tier-S` Holdout (`osai_wave2_4dom_holdout_v1`)** | `1.4373` (`0.5296 BPB`) | `1.3351` (`0.4924 BPB`, `PPL 3.80`) | **`1.2461` (`0.4574 BPB`, `PPL 3.48`)** | **`-89.0 mnat` (`-35.0 mBPB`)** |
+| &nbsp;&nbsp;↳ `code` / `math` / `science` / `web` | `0.573 / 0.824 / 2.842 / 1.511` | `0.531 / 0.862 / 2.669 / 1.279` | **`0.415 / 0.798 / 2.572 / 1.200`** | `-116.3 / -64.0 / -96.9 / -78.8` |
+| **Unseen Random-Row `Tier-A` Wave-2 (4-dom mean)** | `2.5817` (`0.9151 BPB`) | `2.4010` (`0.8462 BPB`) | `2.4017` (`0.8478 BPB`) *(sci **`-62.4 mnat`**!)* | `+0.7 mnat` *(virtual tie)* |
+| **100% External `MBPP` (Python code)** | `1.1533` (`0.5788 BPB`) | `1.1406` (`0.5724 BPB`) | **`1.1257` (`0.5650 BPB`)** | **`-14.9 mnat`** |
+| **100% External `GSM8K` (Math)** | `1.6198` (`0.7434 BPB`) | `1.5341` (`0.7041 BPB`) | **`1.5322` (`0.7032 BPB`)** | **`-1.9 mnat`** |
+| **100% External `SciQ` (Science QA)** | `2.5224` (`0.8146 BPB`) | `2.3158` (`0.7478 BPB`) | `2.3163` (`0.7480 BPB`) | `+0.5 mnat` |
+| **100% External `WikiText-103` (Raw Wiki prose)** | `3.1580` (`1.1323 BPB`) | **`3.0508` (`1.0939 BPB`)** | `3.0916` (`1.1085 BPB`) | `+40.8 mnat` *(Cosmopedia tilt)* |
+
+### Critical Forensic Discovery (Why We Audited & Flagged Attribution)
+1. **Zero Data Leakage Confirmed:** Exact 32-gram overlap with `val_wave2_t1024_s64.pt` was `0.000%` on `math` & `science`, `0.099%` on `web`, `0.992%` on `code`, and `EXP-0057`'s training loss was `+54 mnat` *higher* (harder docs) than `EXP-0055`.
+2. **Exact Confound Caught (`shard_cap` batch-granularity bug in `EXP-0054/0055`):** In `EXP-0054/0055`'s `uniform` packer, `shard_tot >= shard_cap` was checked *outside* the 1,024-doc tokenization batch loop — so a single 1,024-doc batch (`1.2M–14.5M` tok!) blew past `shard_cap = 327K` on Shard #0 and pulled only **1–2 slugs per domain** (starving `pes2o` on `science` and 2 of 3 slugs on `math`, which caused `EXP-0054/0055`'s `+37..47 mnat` `math` drift!). `EXP-0057` checked `shard_cap` *per-document*, properly sampling **all 8 slugs per domain** — so the raw `-89.0 mnat` Wave-2 jump combines **(a) multi-slug coverage fix + (b) Goldilocks + Band-Limited ICLM**, NOT pure Goldilocks+ICLM alone!
+3. **Action Taken:** Fixed the per-document `shard_cap` break in the `uniform`/`goldilocks` branch of [`train_cpt_inkling2.py`](train_cpt_inkling2.py), recorded `EXP-0057` honestly in ReiShI (`is_confounded=True` vs `EXP-0055` for pure multiplier attribution), and promoted `EXP-0057`'s clean multi-slug `goldilocks_iclm` pack + checkpoint (`3f5602160e00`) as our stronger Wave-2/MBPP/GSM8K/Science frontier for clean unconfounded compounding (`EXP-0058` / clean uniform A/B).
+- **ReiShI Archive & Private Checkpoint:** `EXP-0057` (`437049c5-9b2e-44df-96ce-c9ef3aab174b`), run `exp57-inkling2-3.76b-goldilocks-iclm-normuon-10m`; checkpoint published privately at `OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.76b-goldilocks-iclm-normuon-10m @ 3f5602160e00`.
+
 
 

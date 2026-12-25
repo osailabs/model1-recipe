@@ -23,6 +23,7 @@ import os
 import random
 import shutil
 import time
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -100,6 +101,227 @@ def _round_robin_by_slug(shard_list: list[str], rng: random.Random) -> list[str]
     return out
 
 
+def _percentile_ranks(vals: np.ndarray) -> np.ndarray:
+    """Return `[0, 1]` percentile ranks for a 1D float array."""
+    n = vals.size
+    if n <= 1:
+        return np.ones(n, dtype=np.float64)
+    order = np.argsort(vals, kind="mergesort")
+    ranks = np.empty(n, dtype=np.float64)
+    ranks[order] = np.arange(n, dtype=np.float64) / float(n - 1)
+    return ranks
+
+
+def select_within_shard_goldilocks(
+    *,
+    texts: list[Any],
+    data_value: list[Any] | None,
+    ic_drop: list[Any] | None,
+    edu_score: list[Any] | None,
+    p_trivia: list[Any] | None,
+    boil_patch_frac: list[Any] | None,
+    top_frac: float = 0.40,
+    max_boil: float = 0.05,
+    max_trivia: float = 0.25,
+    min_chars: int = 160,
+    rng: random.Random | None = None,
+) -> list[int]:
+    """Within-shard CompressNet-v4.1 Goldilocks selection with zero domain/slug starvation.
+
+    1. Applies hard cleanliness guards (boilerplate & trivia removal, auto-relaxing `max_boil`
+       to `0.10` if fewer than 25% of valid-length docs survive).
+    2. Rank-normalizes `data_value`, `ic_drop`, `edu_score`, and `p_trivia` *within* the shard
+       so different domains/slugs are never starved by cross-domain score scale shifts.
+    3. Keeps the top `top_frac` Goldilocks slice and shuffles inside that slice so shard sampling
+       stays representative rather than collapsing onto extreme top-1% length outliers.
+    """
+    valid_len: list[int] = [i for i, t in enumerate(texts) if t and len(str(t).strip()) >= min_chars]
+    if not valid_len:
+        return []
+
+    def _filter_clean(boil_cap: float) -> list[int]:
+        out: list[int] = []
+        for i in valid_len:
+            if boil_patch_frac is not None and boil_patch_frac[i] is not None and float(boil_patch_frac[i]) > boil_cap:
+                continue
+            if p_trivia is not None and p_trivia[i] is not None and float(p_trivia[i]) > max_trivia:
+                continue
+            out.append(i)
+        return out
+
+    clean = _filter_clean(max_boil)
+    if len(clean) < max(32, int(0.25 * len(valid_len))):
+        clean = _filter_clean(max(max_boil, 0.10))
+    if not clean:
+        clean = valid_len
+
+    m = len(clean)
+    score = np.zeros(m, dtype=np.float64)
+    has_signal = False
+    for col, w in (
+        (data_value, 0.45),
+        (ic_drop, 0.35),
+        (edu_score, 0.20),
+        (p_trivia, -0.15),
+    ):
+        if col is None:
+            continue
+        arr = np.array([float(col[i]) if col[i] is not None else float("nan") for i in clean], dtype=np.float64)
+        finite = np.isfinite(arr)
+        if not finite.any():
+            continue
+        med = float(np.median(arr[finite]))
+        arr = np.where(finite, arr, med)
+        score += w * _percentile_ranks(arr)
+        has_signal = True
+
+    if has_signal and 0.0 < top_frac < 1.0:
+        keep_k = max(1, round(m * top_frac))
+        top_local = np.argsort(score, kind="mergesort")[-keep_k:]
+        selected = [clean[int(j)] for j in top_local]
+    else:
+        selected = list(clean)
+
+    if rng is not None:
+        rng.shuffle(selected)
+    return selected
+
+
+def pack_band_limited_iclm(
+    docs: list[list[int]],
+    *,
+    seq_len: int,
+    eos_id: int,
+    iclm_frac: float = 0.80,
+    min_cos: float = 0.05,
+    max_cos: float = 0.65,
+    sig_tokens: int = 24,
+    seed: int = 42,
+) -> tuple[np.ndarray, dict[str, float]]:
+    """0%-GPU-FLOP Band-Limited Online Semantic Packing (ICLM) + Random Boundary Mix.
+
+    Chains `iclm_frac` of documents greedily along rare-token cosine neighbors strictly within
+    `[min_cos, max_cos]` (promoting cross-document topical/structural transfer while rejecting
+    `> max_cos` near-duplicates), and mixes `1 - iclm_frac` random-order packed windows to
+    preserve cross-document boundary independence.
+    """
+    clean_docs: list[list[int]] = []
+    for d in docs:
+        if len(d) < 32:
+            continue
+        clean_docs.append(list(d) if d[-1] == eos_id else [*d, eos_id])
+    if not clean_docs:
+        return np.zeros((0, seq_len), dtype=np.int32), {
+            "n_docs": 0.0,
+            "iclm_chain_hit_rate": 0.0,
+            "iclm_mean_cos": 0.0,
+            "iclm_neardup_skipped": 0.0,
+        }
+
+    rng = random.Random(seed)
+    idx_all = list(range(len(clean_docs)))
+    rng.shuffle(idx_all)
+    n_iclm = round(len(idx_all) * max(0.0, min(1.0, iclm_frac)))
+    iclm_docs = [clean_docs[i] for i in idx_all[:n_iclm]]
+    rand_docs = [clean_docs[i] for i in idx_all[n_iclm:]]
+
+    def _stream_pack(doc_list: list[list[int]]) -> list[list[int]]:
+        chunks: list[list[int]] = []
+        buf: list[int] = []
+        for d in doc_list:
+            buf.extend(d)
+            while len(buf) >= seq_len:
+                chunks.append(buf[:seq_len])
+                buf = buf[seq_len:]
+        return chunks
+
+    chain_hits = 0
+    chain_steps = 0
+    cos_sum = 0.0
+    neardup_skipped = 0
+
+    ordered_iclm: list[list[int]] = []
+    n_d = len(iclm_docs)
+    if n_d <= 2:
+        ordered_iclm = iclm_docs
+    else:
+        df: Counter[int] = Counter()
+        doc_sets: list[set[int]] = []
+        for ids in iclm_docs:
+            s = {tid for tid in ids[:512] if tid >= 256 and tid != eos_id}
+            if not s:
+                s = {tid for tid in ids[:128] if tid != eos_id}
+            doc_sets.append(s)
+            for tid in s:
+                df[tid] += 1
+
+        max_df = max(2, int(0.25 * n_d))
+        inv_idx: dict[int, list[int]] = defaultdict(list)
+        doc_sigs: list[frozenset[int]] = []
+        for di, s in enumerate(doc_sets):
+            cands = [tid for tid in s if 2 <= df[tid] <= max_df]
+            if len(cands) > sig_tokens:
+                cands.sort(key=lambda tid: (df[tid], -tid))
+                cands = cands[:sig_tokens]
+            sig = frozenset(cands)
+            doc_sigs.append(sig)
+            for tid in sig:
+                inv_idx[tid].append(di)
+
+        visited = [False] * n_d
+        next_unvisited = 0
+        order: list[int] = []
+        while len(order) < n_d:
+            while next_unvisited < n_d and visited[next_unvisited]:
+                next_unvisited += 1
+            if next_unvisited >= n_d:
+                break
+            cur = next_unvisited
+            while True:
+                visited[cur] = True
+                order.append(cur)
+                cur_sig = doc_sigs[cur]
+                if not cur_sig:
+                    break
+                overlap: Counter[int] = Counter()
+                for tid in cur_sig:
+                    for nb in inv_idx[tid]:
+                        if not visited[nb]:
+                            overlap[nb] += 1
+                if not overlap:
+                    break
+                chain_steps += 1
+                cur_sz = len(cur_sig)
+                best_nb = -1
+                best_cos = -1.0
+                for nb, ov in overlap.items():
+                    c = ov / math.sqrt(float(cur_sz * max(1, len(doc_sigs[nb]))))
+                    if c > max_cos:
+                        neardup_skipped += 1
+                        continue
+                    if c >= min_cos and c > best_cos:
+                        best_cos = c
+                        best_nb = nb
+                if best_nb < 0:
+                    break
+                chain_hits += 1
+                cos_sum += best_cos
+                cur = best_nb
+        ordered_iclm = [iclm_docs[i] for i in order]
+
+    packed = _stream_pack(ordered_iclm) + _stream_pack(rand_docs)
+    arr = np.asarray(packed, dtype=np.int32) if packed else np.zeros((0, seq_len), dtype=np.int32)
+    stats = {
+        "n_docs": float(len(clean_docs)),
+        "n_seqs": float(arr.shape[0]),
+        "iclm_frac": float(iclm_frac),
+        "iclm_chain_hit_rate": round(chain_hits / max(1, chain_steps), 4),
+        "iclm_mean_cos": round(cos_sum / max(1, chain_hits), 4),
+        "iclm_neardup_skipped": float(neardup_skipped),
+    }
+    return arr, stats
+
+
 def _tokenize_shard_list(
     *,
     repo_id: str,
@@ -111,16 +333,34 @@ def _tokenize_shard_list(
     data_mode: str = "uniform",
     min_dv: float = 0.0,
     max_boil: float = 1.0,
+    goldilocks_top_frac: float = 0.40,
+    max_doc_tokens: int = 0,
     compute_bytes: bool = False,
     max_tokens_per_shard: int | None = None,
-) -> tuple[np.ndarray, int]:
+    return_docs: bool = False,
+    seed: int = 42,
+) -> tuple[np.ndarray, int, list[list[int]], dict[str, float]]:
     eos = int(tok.eos_token_id if tok.eos_token_id is not None else 199999)
     buf: list[np.ndarray] = []
+    docs_out: list[list[int]] = []
     tot = 0
     total_utf8_bytes = 0
     tmp_dir.mkdir(parents=True, exist_ok=True)
+    rng = random.Random(seed)
 
-    for rel in shard_list:
+    # Track exact CompressNet-v4.1 corpus telemetry on kept documents
+    stat_sums: dict[str, float] = {
+        "data_value": 0.0,
+        "ic_drop": 0.0,
+        "edu_score": 0.0,
+        "p_gold": 0.0,
+        "boil_patch_frac": 0.0,
+    }
+    stat_cnts: dict[str, int] = {k: 0 for k in stat_sums}
+    n_scanned = 0
+    n_kept_docs = 0
+
+    for sh_i, rel in enumerate(shard_list):
         if tot >= target_tokens:
             break
         shard_tot = 0
@@ -138,53 +378,114 @@ def _tokenize_shard_list(
             pf = pq.ParquetFile(local_p)
             avail_cols = set(pf.schema_arrow.names)
             want_cols = ["text"]
-            if data_mode != "uniform":
-                for c in ("data_value", "ic_drop", "p_gold", "boil_patch_frac", "regime"):
-                    if c in avail_cols:
-                        want_cols.append(c)
+            for c in ("data_value", "ic_drop", "edu_score", "p_gold", "p_trivia", "boil_patch_frac", "regime"):
+                if c in avail_cols:
+                    want_cols.append(c)
 
-            for rg in range(pf.num_row_groups):
-                if tot >= target_tokens or shard_tot >= shard_cap:
-                    break
-                tbl = pf.read_row_group(rg, columns=want_cols).to_pydict()
+            if data_mode == "goldilocks_iclm":
+                # Read entire shard once so within-shard percentile ranking covers all 32K docs cleanly
+                tbl = pf.read(columns=want_cols).to_pydict()
                 texts = tbl["text"]
-                dvs = tbl.get("data_value")
-                boils = tbl.get("boil_patch_frac")
-                clean: list[str] = []
-                for i, raw in enumerate(texts):
-                    if not raw:
-                        continue
-                    s = str(raw).strip()
-                    if len(s) < 160:
-                        continue
-                    if data_mode == "goldilocks":
-                        if dvs is not None and dvs[i] is not None and float(dvs[i]) < min_dv:
-                            continue
-                        if boils is not None and boils[i] is not None and float(boils[i]) > max_boil:
-                            continue
-                    clean.append(s)
-                if not clean:
-                    continue
-
-                for s0 in range(0, len(clean), 1024):
+                n_scanned += len(texts)
+                sel_idx = select_within_shard_goldilocks(
+                    texts=texts,
+                    data_value=tbl.get("data_value"),
+                    ic_drop=tbl.get("ic_drop"),
+                    edu_score=tbl.get("edu_score"),
+                    p_trivia=tbl.get("p_trivia"),
+                    boil_patch_frac=tbl.get("boil_patch_frac"),
+                    top_frac=goldilocks_top_frac,
+                    max_boil=max_boil,
+                    rng=random.Random(seed + sh_i * 1009),
+                )
+                for s0 in range(0, len(sel_idx), 1024):
                     if tot >= target_tokens or shard_tot >= shard_cap:
                         break
-                    chunk = clean[s0 : s0 + 1024]
+                    idx_chunk = sel_idx[s0 : s0 + 1024]
+                    chunk = [str(texts[i]).strip() for i in idx_chunk]
                     enc = tok(chunk, add_special_tokens=False)["input_ids"]
                     flat: list[int] = []
-                    for text_i, seq in zip(chunk, enc, strict=True):
-                        if len(seq) >= 32:
-                            flat.extend(seq)
-                            flat.append(eos)
-                            if compute_bytes:
-                                total_utf8_bytes += len(text_i.encode("utf-8")) + 1
+                    for row_i, text_i, seq in zip(idx_chunk, chunk, enc, strict=True):
+                        if tot >= target_tokens or shard_tot >= shard_cap:
+                            break
+                        if len(seq) < 32:
+                            continue
+                        if max_doc_tokens > 0 and len(seq) > max_doc_tokens:
+                            seq = seq[:max_doc_tokens]
+                        doc_toks = [*seq, eos]
+                        if return_docs:
+                            docs_out.append(doc_toks)
+                        flat.extend(doc_toks)
+                        n_kept_docs += 1
+                        for k in stat_sums:
+                            col_v = tbl.get(k)
+                            if col_v is not None and col_v[row_i] is not None:
+                                v = float(col_v[row_i])
+                                if math.isfinite(v):
+                                    stat_sums[k] += v
+                                    stat_cnts[k] += 1
+                        if compute_bytes:
+                            total_utf8_bytes += len(text_i.encode("utf-8")) + 1
+                        tot += len(doc_toks)
+                        shard_tot += len(doc_toks)
                     if flat:
-                        arr = np.asarray(flat, dtype=np.int32)
-                        buf.append(arr)
-                        tot += arr.size
-                        shard_tot += arr.size
+                        buf.append(np.asarray(flat, dtype=np.int32))
+            else:
+                for rg in range(pf.num_row_groups):
+                    if tot >= target_tokens or shard_tot >= shard_cap:
+                        break
+                    tbl = pf.read_row_group(rg, columns=want_cols).to_pydict()
+                    texts = tbl["text"]
+                    n_scanned += len(texts)
+                    dvs = tbl.get("data_value")
+                    boils = tbl.get("boil_patch_frac")
+                    clean_idx: list[int] = []
+                    for i, raw in enumerate(texts):
+                        if not raw:
+                            continue
+                        s = str(raw).strip()
+                        if len(s) < 160:
+                            continue
+                        if data_mode == "goldilocks":
+                            if dvs is not None and dvs[i] is not None and float(dvs[i]) < min_dv:
+                                continue
+                            if boils is not None and boils[i] is not None and float(boils[i]) > max_boil:
+                                continue
+                        clean_idx.append(i)
+                    if not clean_idx:
+                        continue
+                    for s0 in range(0, len(clean_idx), 1024):
+                        if tot >= target_tokens or shard_tot >= shard_cap:
+                            break
+                        idx_chunk = clean_idx[s0 : s0 + 1024]
+                        chunk = [str(texts[i]).strip() for i in idx_chunk]
+                        enc = tok(chunk, add_special_tokens=False)["input_ids"]
+                        flat = []
+                        for row_i, text_i, seq in zip(idx_chunk, chunk, enc, strict=True):
+                            if tot >= target_tokens or shard_tot >= shard_cap:
+                                break
+                            if len(seq) >= 32:
+                                doc_toks = [*seq, eos]
+                                if return_docs:
+                                    docs_out.append(doc_toks)
+                                flat.extend(doc_toks)
+                                n_kept_docs += 1
+                                for k in stat_sums:
+                                    col_v = tbl.get(k)
+                                    if col_v is not None and col_v[row_i] is not None:
+                                        v = float(col_v[row_i])
+                                        if math.isfinite(v):
+                                            stat_sums[k] += v
+                                            stat_cnts[k] += 1
+                                if compute_bytes:
+                                    total_utf8_bytes += len(text_i.encode("utf-8")) + 1
+                                tot += len(doc_toks)
+                                shard_tot += len(doc_toks)
+                        if flat:
+                            buf.append(np.asarray(flat, dtype=np.int32))
         finally:
             local_p.unlink(missing_ok=True)
+            _ = rng  # deterministic rng retained for future extensions
 
     shutil.rmtree(tmp_dir, ignore_errors=True)
     if not buf:
@@ -192,7 +493,14 @@ def _tokenize_shard_list(
     merged = np.concatenate(buf, axis=0)
     if merged.size > target_tokens and compute_bytes and merged.size > 0:
         total_utf8_bytes = round(total_utf8_bytes * (target_tokens / merged.size))
-    return merged[:target_tokens], total_utf8_bytes
+    c_stats: dict[str, float] = {
+        "n_scanned": float(n_scanned),
+        "n_kept_docs": float(n_kept_docs),
+    }
+    for k in stat_sums:
+        if stat_cnts[k] > 0:
+            c_stats[f"mean_{k}"] = round(stat_sums[k] / float(stat_cnts[k]), 4)
+    return merged[:target_tokens], total_utf8_bytes, docs_out, c_stats
 
 
 def prepare_wave2_pack(
@@ -203,6 +511,9 @@ def prepare_wave2_pack(
     train_tokens_m: float,
     val_seqs_per_domain: int = 64,
     data_mode: str = "uniform",
+    goldilocks_top_frac: float = 0.40,
+    iclm_frac: float = 0.80,
+    max_doc_tokens: int = 6144,
     seed: int = 42,
     token: str | None = None,
 ) -> tuple[Path, Path]:
@@ -214,6 +525,7 @@ def prepare_wave2_pack(
     api = HfApi(token=token)
     rng = random.Random(seed)
     tmp_root = data_dir / "_tmp_dl"
+    eos_id = int(tok.eos_token_id if tok.eos_token_id is not None else 199999)
 
     # Build frozen zero-leakage eval pack ONCE
     if not val_path.exists():
@@ -229,7 +541,7 @@ def prepare_wave2_pack(
             tier_s_h = _round_robin_by_slug([f for f in holdout if "/tier_s/" in f], rng_ev)
             tier_a_h = _round_robin_by_slug([f for f in holdout if "/tier_a/" in f], rng_ev)
             ev_shards = tier_s_h + tier_a_h
-            arr, n_bytes = _tokenize_shard_list(
+            arr, n_bytes, _, _ = _tokenize_shard_list(
                 repo_id=repo_id,
                 shard_list=ev_shards,
                 tok=tok,
@@ -250,35 +562,76 @@ def prepare_wave2_pack(
     if not train_path.exists():
         print(f"Building Wave-2 train pack ({train_tokens_m:.1f}M tok, mode={data_mode}) ...", flush=True)
         t0 = time.perf_counter()
-        toks_per_dom = (int((train_tokens_m * 1e6) // 4) // seq_len) * seq_len
+        seqs_per_dom_target = int((train_tokens_m * 1e6) // 4) // seq_len
+        toks_per_dom = seqs_per_dom_target * seq_len
+        use_iclm = data_mode == "goldilocks_iclm"
+        # Over-collect ~3% buffer for ICLM carry leftovers so each domain hits exact seqs_per_dom_target
+        collect_toks = int(toks_per_dom * 1.04) if use_iclm else toks_per_dom
         parts: list[torch.Tensor] = []
-        for dom, repo_id in sorted(DOMAIN_REPOS.items()):
+        corpus_stats: dict[str, Any] = {}
+        for dom_i, (dom, repo_id) in enumerate(sorted(DOMAIN_REPOS.items())):
             all_f = api.list_repo_files(repo_id, repo_type="dataset")
             train_sh, _ = _split_train_and_holdout_shards(all_f)
             tier_s = _round_robin_by_slug([f for f in train_sh if "/tier_s/" in f], rng)
             tier_a = _round_robin_by_slug([f for f in train_sh if "/tier_a/" in f], rng)
             # Round-robin across diverse source slugs (Tier-S prioritized, capped per shard)
             shards = tier_s + tier_a
-            arr, _ = _tokenize_shard_list(
+            arr, _, docs_list, c_stats = _tokenize_shard_list(
                 repo_id=repo_id,
                 shard_list=shards,
                 tok=tok,
-                target_tokens=toks_per_dom,
+                target_tokens=collect_toks,
                 tmp_dir=tmp_root / f"tr_{dom}",
                 token=token,
                 data_mode=data_mode,
                 min_dv=0.8 if data_mode == "goldilocks" else 0.0,
-                max_boil=0.05 if data_mode == "goldilocks" else 1.0,
-                max_tokens_per_shard=max(seq_len * 64, toks_per_dom // max(1, min(len(shards), 8))),
+                max_boil=0.05 if data_mode in ("goldilocks", "goldilocks_iclm") else 1.0,
+                goldilocks_top_frac=goldilocks_top_frac,
+                max_doc_tokens=max_doc_tokens if use_iclm else 0,
+                max_tokens_per_shard=max(seq_len * 64, collect_toks // max(1, min(len(shards), 8))),
+                return_docs=use_iclm,
+                seed=seed + dom_i * 97,
             )
-            n_seq = arr.size // seq_len
-            parts.append(torch.from_numpy(arr[: n_seq * seq_len].reshape(n_seq, seq_len).copy()))
-            print(f"  [TRN {dom:7s}] {n_seq} seqs ({arr.size/1e6:.2f}M tok)", flush=True)
+            if use_iclm:
+                packed_np, iclm_stats = pack_band_limited_iclm(
+                    docs_list,
+                    seq_len=seq_len,
+                    eos_id=eos_id,
+                    iclm_frac=iclm_frac,
+                    min_cos=0.05,
+                    max_cos=0.65,
+                    sig_tokens=24,
+                    seed=seed + dom_i * 131,
+                )
+                packed_np = packed_np[:seqs_per_dom_target]
+                n_seq = int(packed_np.shape[0])
+                parts.append(torch.from_numpy(packed_np.copy()))
+                c_stats.update(iclm_stats)
+                print(
+                    f"  [TRN {dom:7s}] {n_seq} seqs ({n_seq * seq_len / 1e6:.2f}M tok, "
+                    f"docs={int(c_stats['n_kept_docs'])}, dv={c_stats.get('mean_data_value', 0):.3f}, "
+                    f"ic={c_stats.get('mean_ic_drop', 0):.3f}, edu={c_stats.get('mean_edu_score', 0):.3f}, "
+                    f"iclm_hit={iclm_stats['iclm_chain_hit_rate'] * 100:.1f}%, cos={iclm_stats['iclm_mean_cos']:.3f})",
+                    flush=True,
+                )
+            else:
+                n_seq = arr.size // seq_len
+                parts.append(torch.from_numpy(arr[: n_seq * seq_len].reshape(n_seq, seq_len).copy()))
+                print(f"  [TRN {dom:7s}] {n_seq} seqs ({arr.size/1e6:.2f}M tok)", flush=True)
+            corpus_stats[dom] = c_stats
 
         merged_t = torch.cat(parts, dim=0)
         g = torch.Generator().manual_seed(seed)
         merged_t = merged_t[torch.randperm(merged_t.shape[0], generator=g)]
-        torch.save({"tokens": merged_t, "seq_len": seq_len, "data_mode": data_mode}, train_path)
+        torch.save(
+            {
+                "tokens": merged_t,
+                "seq_len": seq_len,
+                "data_mode": data_mode,
+                "corpus_stats": corpus_stats,
+            },
+            train_path,
+        )
         print(f"  Saved {train_path.name}: {tuple(merged_t.shape)} in {time.perf_counter() - t0:.1f}s", flush=True)
 
     shutil.rmtree(tmp_root, ignore_errors=True)
@@ -355,7 +708,10 @@ def main() -> None:
     ap.add_argument("--work-dir", type=Path, default=Path("/content/osai_inkling2_cpt"))
     ap.add_argument("--seq-len", type=int, default=1024)
     ap.add_argument("--target-tokens-m", type=float, default=10.0)
-    ap.add_argument("--data-mode", choices=("uniform", "goldilocks"), default="uniform")
+    ap.add_argument("--data-mode", choices=("uniform", "goldilocks", "goldilocks_iclm"), default="uniform")
+    ap.add_argument("--goldilocks-top-frac", type=float, default=0.40)
+    ap.add_argument("--iclm-frac", type=float, default=0.80)
+    ap.add_argument("--max-doc-tokens", type=int, default=6144)
     ap.add_argument("--micro-bs", type=int, default=4)
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--ckpt-mode", choices=("none", "hybrid", "sac", "full"), default="hybrid")
@@ -418,10 +774,15 @@ def main() -> None:
         train_tokens_m=max(args.target_tokens_m + 0.5, 10.5),
         val_seqs_per_domain=args.val_seqs_per_domain,
         data_mode=args.data_mode,
+        goldilocks_top_frac=args.goldilocks_top_frac,
+        iclm_frac=args.iclm_frac,
+        max_doc_tokens=args.max_doc_tokens,
         seed=args.seed,
         token=token,
     )
-    train_tokens: torch.Tensor = torch.load(train_path, weights_only=False)["tokens"]
+    train_pack_d = torch.load(train_path, weights_only=False)
+    train_tokens: torch.Tensor = train_pack_d["tokens"]
+    corpus_stats: dict[str, Any] = dict(train_pack_d.get("corpus_stats") or {})
     val_d = torch.load(val_path, weights_only=False)
     val_by_dom: dict[str, torch.Tensor] = val_d["by_domain"]
     bpt_by_dom: dict[str, float] = val_d["bytes_per_token"]
@@ -736,6 +1097,10 @@ def main() -> None:
         "fp8_linear": args.fp8_linear,
         "engram_ple": bool(model.graft_cfg.enable_engram_ple),
         "data_mode": args.data_mode,
+        "goldilocks_top_frac": args.goldilocks_top_frac,
+        "iclm_frac": args.iclm_frac,
+        "max_doc_tokens": args.max_doc_tokens,
+        "corpus_stats": corpus_stats,
         "optimizer": args.optimizer,
         "cautious_wd": args.cautious_wd,
         "swa_start_frac": args.swa_start_frac,

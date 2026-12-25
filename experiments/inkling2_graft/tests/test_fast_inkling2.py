@@ -225,3 +225,68 @@ def test_engram_ple_zero_shock_and_grad_flow() -> None:
     assert pass_bias.grad is not None and pass_bias.grad.abs().sum().item() > 0.0
     for tab in (bank.tab_uni, bank.tab_bi, bank.tab_tri, bank.tab_skip):
         assert tab.weight.grad is not None and tab.weight.grad.abs().sum().item() > 0.0
+
+
+def test_within_shard_goldilocks_and_band_limited_iclm() -> None:
+    pytest.importorskip("torch")
+    import random
+
+    from experiments.inkling2_graft.train_cpt_inkling2 import (
+        pack_band_limited_iclm,
+        select_within_shard_goldilocks,
+    )
+
+    # 1. Within-shard Goldilocks selection removes boilerplate/trivia & elevates high-utility docs
+    n = 100
+    texts = [f"Document number {i}: " + ("scientific theorem and proof details " * 8) for i in range(n)]
+    dv = [float(i) / 50.0 for i in range(n)]
+    ic = [float(i) / 80.0 for i in range(n)]
+    edu = [3.0 + float(i) / 100.0 for i in range(n)]
+    triv = [0.35 if i >= 95 else 0.01 for i in range(n)]  # top-5 are trivia -> must be excluded!
+    boil = [0.12 if 90 <= i < 95 else 0.0 for i in range(n)]  # 90..94 are boilerplate -> must be excluded!
+
+    sel = select_within_shard_goldilocks(
+        texts=texts,
+        data_value=dv,
+        ic_drop=ic,
+        edu_score=edu,
+        p_trivia=triv,
+        boil_patch_frac=boil,
+        top_frac=0.40,
+        max_boil=0.05,
+        max_trivia=0.25,
+        rng=random.Random(123),
+    )
+    assert len(sel) == 36  # 40% of 90 clean docs
+    assert all(i < 90 for i in sel)
+    assert min(sel) >= 54  # strictly top 36 of 0..89
+
+    # 2. Band-limited ICLM chains topically related docs (0.05 <= cos <= 0.65) and rejects near-dups (> 0.65)
+    eos = 199999
+    # 5 distinct topics x 4 docs each + 1 exact near-duplicate of topic-0 doc-0 -> df_topic = 4..5 <= 0.25 * 21
+    # Each doc also gets 10 background tokens (shared with cross-topic pairs so df=2) -> sig_len=16,
+    # making same-topic cos = 6/16 = 0.375 (inside [0.05, 0.65]) while duplicate cos = 16/16 = 1.0 (rejected!).
+    docs: list[list[int]] = []
+    for t in range(5):
+        topic_shared = list(range(1000 + t * 50, 1000 + t * 50 + 6))
+        for k in range(4):
+            bg_a = list(range(8000 + ((t * 4 + k) % 10) * 10, 8000 + ((t * 4 + k) % 10) * 10 + 10))
+            docs.append(topic_shared + bg_a + [300 + t * 10 + k] * 24 + [eos])
+    # Exact near-duplicate of docs[0] (must be skipped by max_cos=0.65)
+    docs.append(list(docs[0]))
+
+    arr, stats = pack_band_limited_iclm(
+        docs,
+        seq_len=64,
+        eos_id=eos,
+        iclm_frac=1.0,
+        min_cos=0.05,
+        max_cos=0.65,
+        sig_tokens=24,
+        seed=42,
+    )
+    assert arr.ndim == 2 and arr.shape[1] == 64 and arr.shape[0] >= 10
+    assert stats["iclm_chain_hit_rate"] > 0.5
+    assert 0.05 <= stats["iclm_mean_cos"] <= 0.65
+    assert stats["iclm_neardup_skipped"] >= 1.0
+
