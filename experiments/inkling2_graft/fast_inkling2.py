@@ -1437,7 +1437,14 @@ class FastGraftedInkling2Engine:
                 self.router_counts[li] += sel.to(torch.float64)
         return out
 
-    def forward_hidden(self, input_ids: torch.Tensor, *, is_train: bool = True) -> torch.Tensor:
+    def forward_hidden(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        is_train: bool = True,
+        n_passes: int | None = None,
+    ) -> torch.Tensor:
+        active_passes = self.n_passes if n_passes is None else int(n_passes)
         bsz, seq_len = input_ids.shape
         pos = self._get_pos(seq_len)
         bmask = _get_causal_block_mask(seq_len, input_ids.device)
@@ -1495,8 +1502,8 @@ class FastGraftedInkling2Engine:
             h = new_h
             eff_idx += 1
 
-        # 3. Remaining Loop Passes [1 .. n_passes)
-        for p_idx in range(1, self.n_passes):
+        # 3. Remaining Loop Passes [1 .. active_passes)
+        for p_idx in range(1, active_passes):
             normed_prev_blocks = normed_blocks[..., num_pre_blocks + 1 :, :]
             prev_h = h
             h, normed_blocks = pre_loop_h, pre_loop_nb
@@ -1539,9 +1546,10 @@ class FastGraftedInkling2Engine:
         grad_accum: int = 1,
         do_backward: bool = False,
         return_gpu_tensors: bool = False,
+        n_passes: int | None = None,
     ) -> dict[str, Any]:
         """Zero-sync exact chunked-backward unified `[200K Vocab + D1 Copy-Pointer]` loss."""
-        h_all = self.forward_hidden(input_ids, is_train=do_backward)
+        h_all = self.forward_hidden(input_ids, is_train=do_backward, n_passes=n_passes)
         h_s = h_all[:, :-1, :]  # [B, T-1, D]
         tgt = input_ids[:, 1:]  # [B, T-1]
         ctx_ids = input_ids[:, :-1]
@@ -1679,13 +1687,19 @@ class FastGraftedInkling2Engine:
         }
 
 
-def compute_inkling2_exact_flops_per_token(cfg: Any, gcfg: Any, seq_len: int) -> float:
+def compute_inkling2_exact_flops_per_token(
+    cfg: Any,
+    gcfg: Any,
+    seq_len: int,
+    *,
+    n_passes_override: int | None = None,
+) -> float:
     """Deterministic forward+backward (6N + 12*L_eff*H*d*T) FLOPs/token for Inkling-2-3.76B-Grafted."""
     d_model = int(cfg.hidden_size)
     n_layers = int(cfg.num_hidden_layers)
     core_s = int(cfg.loop_layer_index_start)
     core_e = int(cfg.loop_layer_index_end)
-    n_passes = int(cfg.loop_num_passes)
+    n_passes = int(cfg.loop_num_passes) if n_passes_override is None else int(n_passes_override)
     n_eff = n_layers + (n_passes - 1) * (core_e - core_s)
 
     n_heads = int(cfg.num_attention_heads)

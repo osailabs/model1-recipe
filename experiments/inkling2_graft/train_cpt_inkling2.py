@@ -701,6 +701,33 @@ def eval_4domain_fast(
     }
 
 
+def get_step_loop_passes(
+    step: int,
+    total_steps: int,
+    *,
+    full_passes: int = 3,
+    loop_schedule: str = "fixed",
+    r2_frac: float = 0.70,
+    r3_anchor_every: int = 8,
+) -> int:
+    """Return active recurrent core pass count `R` for a training step.
+
+    Under `progressive` (Anchored Progressive Loop-Depth Curriculum):
+      - Step 1 runs at `full_passes` (`R=3`) to validate peak VRAM & warm all Pass-2 buffers upfront.
+      - Steps `2 .. round(total_steps * r2_frac)` run at `R=2` (`-21.7%` FLOPs/tok) with periodic
+        `1-in-r3_anchor_every` `R=3` anchor steps so `Coda` and `loop_router_bias[2]` stay aligned.
+      - Final cooldown steps run continuously at `full_passes` (`R=3`) so 3-pass equilibrium locks in.
+    """
+    if loop_schedule != "progressive" or full_passes <= 2:
+        return full_passes
+    r2_end = round(total_steps * max(0.0, min(1.0, r2_frac)))
+    if step == 1 or step > r2_end:
+        return full_passes
+    if r3_anchor_every > 0 and (step % r3_anchor_every == 0):
+        return full_passes
+    return 2
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="High-throughput Wave-2 CPT for Inkling-2-3.76B-Grafted")
     ap.add_argument("--run-name", type=str, default="inkling2-3.76b-fast-wave2-10m")
@@ -720,6 +747,9 @@ def main() -> None:
     ap.add_argument("--engram-ple", action="store_true")
     ap.add_argument("--engram-ple-d-head", type=int, default=64)
     ap.add_argument("--engram-ple-d-ple", type=int, default=64)
+    ap.add_argument("--loop-schedule", choices=("fixed", "progressive"), default="fixed")
+    ap.add_argument("--loop-r2-frac", type=float, default=0.70)
+    ap.add_argument("--loop-r3-anchor-every", type=int, default=8)
     ap.add_argument("--no-compile", action="store_true")
     ap.add_argument("--optimizer", choices=("factored_adamw", "normuon"), default="factored_adamw")
     ap.add_argument("--cautious-wd", action="store_true")
@@ -798,7 +828,12 @@ def main() -> None:
     )
     n_base = sum(p.numel() for p in model.base_parameters())
     n_graft = sum(p.numel() for p in model.graft_parameters())
-    flops_per_tok = compute_inkling2_exact_flops_per_token(model.base.config, model.graft_cfg, args.seq_len)
+    full_passes = int(model.base.config.loop_num_passes)
+    flops_per_tok_by_r: dict[int, float] = {
+        r: compute_inkling2_exact_flops_per_token(model.base.config, model.graft_cfg, args.seq_len, n_passes_override=r)
+        for r in range(1, full_passes + 1)
+    }
+    flops_per_tok = flops_per_tok_by_r[full_passes]
 
     engine = FastGraftedInkling2Engine(
         model,
@@ -856,10 +891,11 @@ def main() -> None:
     swa: CpuSwaAverager | None = CpuSwaAverager(model) if args.swa_start_frac > 0.0 else None
     print(
         f"=== RUN [{args.run_name}] | {(n_base + n_graft) / 1e9:.3f}B params "
-        f"(base={n_base / 1e9:.3f}B + graft={n_graft / 1e6:.2f}M) | {flops_per_tok / 1e9:.2f} GFLOPs/tok ===\n"
+        f"(base={n_base / 1e9:.3f}B + graft={n_graft / 1e6:.2f}M) | {flops_per_tok / 1e9:.2f} GFLOPs/tok (R={full_passes}) ===\n"
         f"  steps={total_steps} | tok/step={toks_per_step:,} (B={args.micro_bs} x ga={args.grad_accum} x T={args.seq_len}) | "
         f"target={total_steps * toks_per_step / 1e6:.2f}M tok | ckpt={args.ckpt_mode}({args.ckpt_fraction}) | "
-        f"fp8_linear={args.fp8_linear} | data={args.data_mode} | swa_start={swa_start_step}\n"
+        f"fp8_linear={args.fp8_linear} | data={args.data_mode} | loop={args.loop_schedule}"
+        f"(r2_frac={args.loop_r2_frac}, anc={args.loop_r3_anchor_every}) | swa_start={swa_start_step}\n"
         f"  opt={opt_desc}",
         flush=True,
     )
@@ -882,7 +918,11 @@ def main() -> None:
     t_run_start = time.perf_counter()
     t_steady_start: float | None = None
     steady_tok_start = 0
+    steady_flops_start = 0.0
     steady_eval_sec = 0.0
+    cum_direct_flops = 0.0
+    r2_steps = 0
+    r3_steps = 0
     step_ms_hist: list[float] = []
     opt_ms_hist: list[float] = []
     ptr = 0
@@ -891,6 +931,20 @@ def main() -> None:
 
     try:
         for step in range(1, total_steps + 1):
+            step_r = get_step_loop_passes(
+                step,
+                total_steps,
+                full_passes=full_passes,
+                loop_schedule=args.loop_schedule,
+                r2_frac=args.loop_r2_frac,
+                r3_anchor_every=args.loop_r3_anchor_every,
+            )
+            step_fpt = flops_per_tok_by_r[step_r]
+            if step_r == 2:
+                r2_steps += 1
+            else:
+                r3_steps += 1
+
             if step <= warmup_steps:
                 lr_cur = args.lr_base * (step / warmup_steps)
             else:
@@ -913,7 +967,12 @@ def main() -> None:
                 ptr += args.micro_bs
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                     res = engine.compute_exact_loss_and_metrics(
-                        xb, slice_t=512, grad_accum=args.grad_accum, do_backward=True, return_gpu_tensors=True
+                        xb,
+                        slice_t=512,
+                        grad_accum=args.grad_accum,
+                        do_backward=True,
+                        return_gpu_tensors=True,
+                        n_passes=step_r,
                     )
                 nll_acc = nll_acc + res["nll"]
                 cm_acc = cm_acc + res["copy_mass"]
@@ -927,11 +986,14 @@ def main() -> None:
             bal = engine.update_router_biases()
             torch.cuda.synchronize()
             step_ms = (time.perf_counter() - ts0) * 1000.0
+            step_flops = float(toks_per_step) * step_fpt
+            cum_direct_flops += step_flops
 
             # Start steady-state clock after step 2 (excludes 1-time TorchInductor compile warmup!)
             if step == 2:
                 t_steady_start = time.perf_counter()
                 steady_tok_start = step * toks_per_step
+                steady_flops_start = cum_direct_flops
 
             s_nll, s_cm = (torch.stack([nll_acc, cm_acc]) / float(args.grad_accum)).tolist()
             tok_seen = step * toks_per_step
@@ -939,16 +1001,20 @@ def main() -> None:
             if t_steady_start is not None and step > 2:
                 steady_dt = max(1e-3, (time.perf_counter() - t_steady_start) - steady_eval_sec)
                 steady_tps = (tok_seen - steady_tok_start) / steady_dt
+                mfu_pct = ((cum_direct_flops - steady_flops_start) / steady_dt) / (peak_tflops_bf16 * 1e12) * 100.0
                 step_ms_hist.append(step_ms)
                 opt_ms_hist.append(opt_ms)
             else:
                 steady_tps = inst_tps
-            mfu_pct = (steady_tps * flops_per_tok) / (peak_tflops_bf16 * 1e12) * 100.0
+                mfu_pct = (inst_tps * step_fpt) / (peak_tflops_bf16 * 1e12) * 100.0
             peak_gb = torch.cuda.max_memory_allocated() / 1e9
 
             rec = {
                 "step": step,
                 "tokens": tok_seen,
+                "n_passes": step_r,
+                "step_flops": step_flops,
+                "cum_direct_flops": cum_direct_flops,
                 "nll": round(float(s_nll), 4),
                 "copy_mass": round(float(s_cm), 4),
                 "lr_base": lr_cur,
@@ -967,7 +1033,7 @@ def main() -> None:
             if step <= 3 or step % 20 == 0 or step == total_steps:
                 wall_m = (time.perf_counter() - t_run_start) / 60.0
                 print(
-                    f"  step={step:3d}/{total_steps} | +{tok_seen / 1e6:5.2f}M tok | "
+                    f"  step={step:3d}/{total_steps} [R={step_r}] | +{tok_seen / 1e6:5.2f}M tok | "
                     f"nll={s_nll:.4f} cm={s_cm * 100:4.2f}% | "
                     f"exp={bal['active_exp_mean']:.1f}/32 [{bal['max_exp_share'] * 100:.1f}%] | "
                     f"gn={gn:.2f} | {inst_tps / 1e3:5.2f}k ({steady_tps / 1e3:5.2f}k stdy) tok/s | "
@@ -995,7 +1061,14 @@ def main() -> None:
                 )
                 if t_steady_start is not None:
                     steady_eval_sec += time.perf_counter() - te0
-                eval_hist.append({"step": step, "tokens_m": round(tok_seen / 1e6, 2), **ev})
+                eval_hist.append(
+                    {
+                        "step": step,
+                        "tokens_m": round(tok_seen / 1e6, 2),
+                        "cum_direct_flops": cum_direct_flops,
+                        **ev,
+                    }
+                )
                 print(
                     f"  [EVAL step={step:3d}] mean_nll={ev['mean_nll']:.4f} (Δ={ev['mean_nll'] - pre_ev['mean_nll']:+.4f}) | "
                     f"mean_bpb={ev['mean_bpb']:.4f} (PPL {ev['mean_ppl']:.2f}) | "
@@ -1037,9 +1110,13 @@ def main() -> None:
     wall_total_s = time.perf_counter() - t_run_start
     steady_dt_final = max(1e-3, ((time.perf_counter() - t_steady_start) - steady_eval_sec) if t_steady_start else wall_total_s)
     steady_toks = (total_steps * toks_per_step - steady_tok_start) if t_steady_start else (total_steps * toks_per_step)
+    steady_flops = (cum_direct_flops - steady_flops_start) if t_steady_start else cum_direct_flops
     final_steady_tps = steady_toks / steady_dt_final
-    final_mfu = (final_steady_tps * flops_per_tok) / (peak_tflops_bf16 * 1e12) * 100.0
-    total_direct_flops = float(total_steps * toks_per_step) * flops_per_tok
+    final_mfu = (steady_flops / steady_dt_final) / (peak_tflops_bf16 * 1e12) * 100.0
+    total_direct_flops = cum_direct_flops
+    full_r3_direct_flops = float(total_steps * toks_per_step) * flops_per_tok
+    effective_flops_per_tok = total_direct_flops / max(1.0, float(total_steps * toks_per_step))
+    flop_savings_pct = (1.0 - total_direct_flops / max(1.0, full_r3_direct_flops)) * 100.0
 
     # Greedy generation probes (using clean eager model.generate_greedy)
     prompts = {
@@ -1086,9 +1163,18 @@ def main() -> None:
         "n_base_params": n_base,
         "n_graft_params": n_graft,
         "n_total_params": n_base + n_graft,
-        "flops_per_token": flops_per_tok,
+        "flops_per_token": effective_flops_per_tok,
+        "full_r3_flops_per_token": flops_per_tok,
+        "r2_flops_per_token": flops_per_tok_by_r.get(2, flops_per_tok),
         "total_tokens": total_steps * toks_per_step,
         "total_direct_flops": total_direct_flops,
+        "full_r3_direct_flops": full_r3_direct_flops,
+        "flop_savings_pct": round(flop_savings_pct, 2),
+        "loop_schedule": args.loop_schedule,
+        "loop_r2_frac": args.loop_r2_frac,
+        "loop_r3_anchor_every": args.loop_r3_anchor_every,
+        "r2_steps": r2_steps,
+        "r3_steps": r3_steps,
         "seq_len": args.seq_len,
         "micro_bs": args.micro_bs,
         "grad_accum": args.grad_accum,

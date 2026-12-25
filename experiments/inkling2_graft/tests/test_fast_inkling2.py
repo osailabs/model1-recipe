@@ -290,3 +290,46 @@ def test_within_shard_goldilocks_and_band_limited_iclm() -> None:
     assert 0.05 <= stats["iclm_mean_cos"] <= 0.65
     assert stats["iclm_neardup_skipped"] >= 1.0
 
+
+def test_progressive_loop_schedule_and_flop_discount() -> None:
+    pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    from experiments.inkling2_graft.fast_inkling2 import compute_inkling2_exact_flops_per_token
+    from experiments.inkling2_graft.modeling_osai_inkling2_graft import OSAIGraftConfig
+    from experiments.inkling2_graft.train_cpt_inkling2 import get_step_loop_passes
+
+    sched = [
+        get_step_loop_passes(s, 305, full_passes=3, loop_schedule="progressive", r2_frac=0.70, r3_anchor_every=8)
+        for s in range(1, 306)
+    ]
+    assert sched[0] == 3  # step 1 warms full R=3 & peak VRAM
+    assert sched[7] == 3  # step 8 anchor
+    assert sched[1] == 2 and sched[6] == 2
+    assert all(r == 3 for r in sched[214:])  # final 30% continuous R=3 cooldown
+    n_r2 = sum(1 for r in sched if r == 2)
+    n_r3 = sum(1 for r in sched if r == 3)
+    assert n_r2 == 187 and n_r3 == 118
+
+    cfg = SimpleNamespace(
+        hidden_size=2304,
+        num_hidden_layers=24,
+        loop_layer_index_start=6,
+        loop_layer_index_end=18,
+        loop_num_passes=3,
+        num_attention_heads=18,
+        num_key_value_heads=8,
+        head_dim=128,
+        num_experts_per_tok=8,
+        moe_intermediate_size=384,
+        unpadded_vocab_size=200000,
+        loop_gate_rank=64,
+    )
+    gcfg = OSAIGraftConfig()
+    f2 = compute_inkling2_exact_flops_per_token(cfg, gcfg, 1024, n_passes_override=2)
+    f3 = compute_inkling2_exact_flops_per_token(cfg, gcfg, 1024, n_passes_override=3)
+    assert 0.77 < (f2 / f3) < 0.80  # ~0.783x (-21.7% FLOPs/tok on R=2 steps)
+    sav = 1.0 - (n_r2 * f2 + n_r3 * f3) / (305 * f3)
+    assert 0.13 < sav < 0.14  # ~13.3% total FLOP savings!
+
+

@@ -106,7 +106,29 @@ Built directly on top of incumbent `EXP-0055` (`3.769B` + `FusedPolarExpressNorM
 1. **Zero Data Leakage Confirmed:** Exact 32-gram overlap with `val_wave2_t1024_s64.pt` was `0.000%` on `math` & `science`, `0.099%` on `web`, `0.992%` on `code`, and `EXP-0057`'s training loss was `+54 mnat` *higher* (harder docs) than `EXP-0055`.
 2. **Exact Confound Caught (`shard_cap` batch-granularity bug in `EXP-0054/0055`):** In `EXP-0054/0055`'s `uniform` packer, `shard_tot >= shard_cap` was checked *outside* the 1,024-doc tokenization batch loop — so a single 1,024-doc batch (`1.2M–14.5M` tok!) blew past `shard_cap = 327K` on Shard #0 and pulled only **1–2 slugs per domain** (starving `pes2o` on `science` and 2 of 3 slugs on `math`, which caused `EXP-0054/0055`'s `+37..47 mnat` `math` drift!). `EXP-0057` checked `shard_cap` *per-document*, properly sampling **all 8 slugs per domain** — so the raw `-89.0 mnat` Wave-2 jump combines **(a) multi-slug coverage fix + (b) Goldilocks + Band-Limited ICLM**, NOT pure Goldilocks+ICLM alone!
 3. **Action Taken:** Fixed the per-document `shard_cap` break in the `uniform`/`goldilocks` branch of [`train_cpt_inkling2.py`](train_cpt_inkling2.py), recorded `EXP-0057` honestly in ReiShI (`is_confounded=True` vs `EXP-0055` for pure multiplier attribution), and promoted `EXP-0057`'s clean multi-slug `goldilocks_iclm` pack + checkpoint (`3f5602160e00`) as our stronger Wave-2/MBPP/GSM8K/Science frontier for clean unconfounded compounding (`EXP-0058` / clean uniform A/B).
-- **ReiShI Archive & Private Checkpoint:** `EXP-0057` (`437049c5-9b2e-44df-96ce-c9ef3aab174b`), run `exp57-inkling2-3.76b-goldilocks-iclm-normuon-10m`; checkpoint published privately at `OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.76b-goldilocks-iclm-normuon-10m @ 3f5602160e00`.
+- **ReiShI Archive & Private Checkpoint:** `EXP-0057` (`437049c5-9b2e-44df-96ce-c9ef3aab174b`), run `exp57-inkling2-3.76b-goldilocks-iclm-normuon-10m` (`inconclusive`, `is_confounded=True`, Integrity Auditor **`100.0 / verified`**, `40/40` consistent evals); checkpoint published privately at `OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.76b-goldilocks-iclm-normuon-10m @ 3f5602160e00`.
+
+---
+
+## `EXP-0058`: Anchored Progressive Loop-Depth Curriculum (`R=2 → R=3`, `-13.3%` FLOPs — Refuted for CPT Training `M_FLOP`, Major Anytime `R=2` Serving Bonus)
+
+Single-axis schedule test stacked directly on `EXP-0057`'s **exact cached multi-slug `goldilocks_iclm` pack** + `FusedPolarExpressNorMuonSR + CautiousWD` (`0` data confound, `0.0 ms` FX recompile on `R=3 ↔ R=2` switching): `187` `R=2` steps (`14.545 GFLOPs/tok`, `6,734 tok/s`, `-21.7%` FLOPs/tok) with `1-in-8` `R=3` anchor steps across Steps `1..214`, followed by `91` continuous `R=3` cooldown steps (`Steps 215..305`) — cutting total FLOPs **`-13.30%`** (`1.609×10¹⁷` vs `1.856×10¹⁷`) and wallclock **`-13.60%`** (`29.29m` vs `33.90m`, **`6,003.8 tok/s` steady**, `19.18%` MFU, `87.49 GB` VRAM). All evaluations run at full `R=3`.
+
+| Step | `EXP-0058` FLOPs (`×10¹⁷`) | `EXP-0058` Full-`R=3` NLL | `EXP-0057` @ **Exact Iso-FLOP** | Iso-FLOP Δ (`58 − 57`) | `EXP-0057` @ Iso-Step |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| **0** | `0.000` | `1.4373` (`0.5296 BPB`) | `1.4373` | `+0.00 mnat` | `1.4373` |
+| **50** | `0.248` | `1.3727` (`0.5050 BPB`) | `1.3568` | `+15.93 mnat` *(early `R=2` CPT shock)* | `1.3383` |
+| **100** | `0.494` | `1.3275` (`0.4879 BPB`) | `1.3185` | `+9.00 mnat` | `1.3065` |
+| **150** | `0.740` | `1.3011` (`0.4780 BPB`) | `1.2963` | `+4.83 mnat` | `1.2828` |
+| **200** | `0.988` | `1.2835` (`0.4715 BPB`) | `1.2788` | `+4.67 mnat` | `1.2666` |
+| **250** | `1.275` | `1.2643` (`0.4642 BPB`) | `1.2642` | **`+0.10 mnat`** *(cooldown closes gap!)* | `1.2539` |
+| **305** | `1.609` | `1.2530` (`0.4600 BPB`, `PPL 3.50`) | **`1.2518`** | `+1.18 mnat` (`M_FLOP = 0.969×`) | **`1.2461`** (`0.4574 BPB`) |
+
+- **Honest Scientific Takeaways (`verdict = refuted` for CPT `M_FLOP`, keep full `R=3` for CPT):**
+  1. **Why CPT `M_FLOP = 0.969×` (`M_wallclock = 0.972×`):** Because `Seed0` (`Inkling-2-3.6B`) was already pretrained at `R=3` (`R=2` started `+228 mnat` worse), switching to `R=2` on Step 2 triggered a `3.6×` gradient-norm spike (`gn = 2.53` vs `0.69`), burning early steps teaching `Coda` (`layers 18..23`) a 2-pass fixed point (`+15.9 mnat` at Step 50). Although `R=3` cooldown nearly erased the iso-FLOP gap (`+0.10 mnat` at Step 250, winning **`science -1.62 mnat`** and **`code -0.09 mnat`** at iso-FLOP), overall Wave-2 finished `+1.18 mnat` behind iso-FLOP `EXP-0057` (`0.969×`), and trailed `EXP-0057` on 8/8 external & `Tier-A` benchmarks (`MBPP +2.0`, `GSM8K +6.7`, `SciQ +13.0`, `WikiText-103 +15.0 mnat`). Keep full `R=3` active for CPT; reserve `R=2 → R=3` for **from-scratch pretraining** where no preexisting `R=3` fixed point causes Step-2 shock.
+  2. **Major Bonus — Anytime `R=2` Inference Unlock (`-393.5 mnat`!):** Evaluating the final `EXP-0058` checkpoint at **`R=2` (`36` eff. layers, `~1.33×` faster serving / `-25%` compute)** slashed Wave-2 `R=2` NLL from `Seed0`'s **`1.6424 → 1.2489`** (`-393.5 mnat`, beating `Seed0` at full `R=3` by `-165.4 mnat` and matching `EXP-0058`'s own `R=3`!).
+- **ReiShI Archive & Private Checkpoint:** `EXP-0058` (`1b8fbf7d-7512-4764-8ee1-688ab7eb3af3`), run `exp58-inkling2-3.76b-prog-loop-r2r3-10m` (`refuted`, `M_FLOP = 0.969×`, `M_wallclock = 0.972×` vs `EXP-0057`); checkpoint published privately at `OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.76b-prog-loop-r2r3-10m @ 93ddd4b39172`.
+
 
 
 
