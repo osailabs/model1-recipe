@@ -63,5 +63,27 @@ Single-axis optimizer upgrade built directly on `EXP-0054` (identical cached `10
 - **4-for-4 Domain Sweep (Step 305 vs `EXP-0054`):** `science` **`-11.1 mnat` (`-4.0 mBPB`)**, `math` **`-9.5 mnat` (`-3.6 mBPB`, cutting pretrained math drift by `20.3%`)**, `web` **`-4.6 mnat` (`-1.6 mBPB`)**, `code` **`-2.1 mnat` (`-0.9 mBPB`)**.
 - **Exact Iso-Loss Compute Multiplier:** Crossed `EXP-0054`'s 305-step final BPB (`0.4949` / `1.3419 NLL`) at **Step `245.7` (`8.05M` tok)** → **`M_FLOP = 1.241×`** (`19.4%` fewer FLOPs to same BPB), **`M_wallclock = 1.151×`** vs `EXP-0054` (`5,104 tok/s`, `18.6%` MFU, `87.49 GB` VRAM — `0.00 GB` extra GPU VRAM), **`3.44×` combined wallclock multiplier** vs the `1,843 tok/s` eager control.
 - **Honest SWA Ablation:** 11-snapshot uniform `CpuSwaAverager` (Steps `229..305`) scored `1.3383` (`+3.2 mnat` vs raw Step 305 `1.3351`) on this short cosine decay; automatic guard retained raw Step-305 weights.
-- **ReiShI Archive & Private Checkpoint:** `EXP-0055` (`74e4ea09-1ec3-49f4-8750-03542f9c88b1`), run `exp55-inkling2-3.76b-normuon-cwd-swa-10m` (`confirmed`, Skeptic `approve_promotion`, `40/40` consistent evals); checkpoint published privately at `OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.76b-normuon-cwd-swa-10m @ 3a435c2e8327`.
+- **ReiShI Archive & Private Checkpoint:** `EXP-0055` (`74e4ea09-1ec3-49f4-8750-03542f9c88b1`), run `exp55-inkling2-3.76b-normuon-cwd-swa-10m` (`confirmed`, Skeptic `approve_promotion`, Integrity Auditor **`100.0 / verified`**, `40/40` consistent evals); checkpoint published privately at `OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.76b-normuon-cwd-swa-10m @ 3a435c2e8327`.
+
+---
+
+## `EXP-0056`: Shared-Bank Multi-Order `Engram-PLE` (`-42.03M` Params, `-0.64%` True FLOPs/tok, Neutral Parity Match)
+
+Compounded directly on top of `EXP-0055`'s winning `FusedPolarExpressNorMuonSR + CautiousWD` stack (exact same `10M` uniform Wave-2 tokens, identical frozen `262K` holdout `osai_wave2_4dom_holdout_v1`, `--swa-start-frac 0.0`): replaces the `64.2M` separate legacy `Engram + PLE` tables with a unified **`22.18M` Shared-Bank Multi-Order `Engram-PLE`** (`14.68M` shared 1g/2g/3g/skip-2g lookup bank read once at input + `24×` context-gated `PerLayerEngramPLE` `[256→64, 2304→64, zero-init 64→2304]` + FP32 pass-aware `ep_pass_bias [3, 12, 64]`), cutting **`-42.03M` total params (`3.769B → 3.727B`)** and **`-0.64%` true FLOPs/tok** (`18.573 → 18.455 GFLOPs/tok`, **`+19.3 tok/s` faster**: `5,123.3` vs `5,104.0 tok/s`).
+
+| Step (`Tokens`) | `EXP-0054` *(AdamW, `3.769B`)* | **`EXP-0055` *(NorMuon, `3.769B` — Incumbent)*** | `EXP-0056` *(NorMuon + Engram-PLE, `3.727B`)* | Δ (`EXP-0056 − EXP-0055`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **0** (`0.00M`) | `1.4373` (`0.5296 BPB`) | `1.4373` (`0.5296 BPB`) | `1.4376` (`0.5297 BPB`) *(zero-shock drop of 64.2M legacy tables)* | `+0.30 mnat` |
+| **50** (`1.64M`) | `1.4135` (`0.5214 BPB`) | **`1.3917`** (`0.5132 BPB`) | `1.3938` (`0.5139 BPB`) *(cold-start warmup)* | `+2.10 mnat` |
+| **100** (`3.28M`) | `1.4058` (`0.5187 BPB`) | **`1.3778`** (`0.5082 BPB`) | `1.3792` (`0.5087 BPB`) | `+1.40 mnat` |
+| **150** (`4.92M`) | `1.3862` (`0.5114 BPB`) | **`1.3639`** (`0.5030 BPB`) | `1.3643` (`0.5032 BPB`) | `+0.40 mnat` |
+| **200** (`6.55M`) | `1.3682` (`0.5047 BPB`) | `1.3534` (`0.4992 BPB`) | **`1.3532` (`0.4991 BPB`)** *(passes EXP-0055!)* | **`-0.20 mnat`** |
+| **250** (`8.19M`) | `1.3496` (`0.4977 BPB`) | **`1.3408`** (`0.4945 BPB`) | `1.3411` (`0.4946 BPB`) | `+0.30 mnat` |
+| **305** (`9.99M`) | `1.3419` (`0.4949 BPB`) | **`1.3351` (`0.4924 BPB`, `PPL 3.80`)** | `1.3357` (`0.4926 BPB`, `PPL 3.80`) | `+0.60 mnat` (`+0.0002 BPB`) |
+
+- **Honest Scientific Takeaways:**
+  1. **Clean `-42.03M` Param & `-0.64%` FLOPs Compression Match:** Starting completely cold (`up_proj = 0`) against `EXP-0055`'s pre-warmed `64.2M` legacy tables, `Engram-PLE` erased a `+2.10 mnat` warmup deficit to **pass `EXP-0055` at Step 200 (`-0.20 mnat`)**, beat `EXP-0055` on **`math` (`0.8613` vs `0.8615`)** and **late train loss (`1.3938` vs `1.3942`)**, ran **`+19.3 tok/s` faster (`5,123.3` tok/s, `18.76%` MFU)**, and learned **strong loop-pass specialization (`ep_pass0_vs_pass2_l2 = 0.533`, `1.74×` stronger than `loop_pass_bias`)**.
+  2. **Why `EXP-0055` Remains Incumbent (`neutral` verdict):** At `10M` tokens, `science` (rare unseen vocabulary) drifted `+2.0 mnat` (`2.6709` vs `2.6689`) in Steps `200 → 305` while train loss fell lower — classic signature of the smaller `14.68M` shared hash table (`65K × 64` at `lr_graft = 1e-3`) memorizing frequent training n-grams slightly faster than rare scientific terms. Keep `EXP-0055` (`1.3351 NLL / 0.4924 BPB`) as the active CPT incumbent; revisit `Engram-PLE` from scratch or at `100M+` tokens with larger `262K` buckets / lower table LR.
+- **ReiShI Archive & Private Checkpoint:** `EXP-0056` (`7b0f3618-b98e-4611-90a8-c887ada37428`), run `exp56-inkling2-3.73b-engram-ple-normuon-10m` (`neutral`, `M_FLOP = 1.230×` vs `EXP-0054` / `~0.98×` apples-to-apples vs `EXP-0055`, `40/40` consistent evals); checkpoint published privately at `OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.73b-engram-ple-normuon-10m @ aa1d21919532`.
+
 

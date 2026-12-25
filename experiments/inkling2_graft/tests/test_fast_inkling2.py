@@ -177,3 +177,51 @@ def test_normuon_partition_update_and_cpu_swa() -> None:
     assert torch.allclose(m.q_proj.weight.float(), expected_avg, atol=2e-2, rtol=2e-2)
     swa.restore(m)
     assert torch.equal(m.q_proj.weight, last_raw)
+
+
+def test_engram_ple_zero_shock_and_grad_flow() -> None:
+    torch = pytest.importorskip("torch")
+
+    from experiments.inkling2_graft.fast_inkling2 import is_inkling2_muon_param
+    from experiments.inkling2_graft.modeling_osai_inkling2_graft import (
+        PerLayerEngramPLE,
+        SharedMultiOrderEngramBank,
+    )
+
+    torch.manual_seed(7)
+    bank = SharedMultiOrderEngramBank(uni_buckets=256, ngram_buckets=512, d_head=16).to(torch.bfloat16)
+    layer = PerLayerEngramPLE(d_model=64, d_bank=64, d_ple=16).to(torch.bfloat16)
+    pass_bias = torch.zeros(16, dtype=torch.float32, requires_grad=True)
+
+    # Verify Muon partition: sparse lookup tables -> AdamW, dense bottleneck projections -> NorMuon (for d>=64)
+    assert not is_inkling2_muon_param("ep_bank.tab_bi.weight", torch.zeros(512, 64, dtype=torch.bfloat16, requires_grad=True))
+    assert is_inkling2_muon_param("ep_layers.0.up_proj.weight", torch.zeros(2304, 64, dtype=torch.bfloat16, requires_grad=True))
+
+    ids = torch.randint(0, 200, (2, 16), dtype=torch.long)
+    h = torch.randn(2, 16, 64, dtype=torch.bfloat16)
+    e_bank = bank(ids)
+    assert e_bank.shape == (2, 16, 64)
+
+    # Step 0: EXACT zero shock!
+    out0 = layer(h, e_bank, pass_bias)
+    assert torch.all(out0 == 0)
+
+    # Step 1: up_proj gets immediate non-zero gradient!
+    out0.pow(2).sum()  # zero; use linear probe to simulate upstream dL/dh
+    (out0 * torch.randn_like(out0)).sum().backward()
+    assert layer.up_proj.weight.grad is not None and layer.up_proj.weight.grad.abs().sum().item() > 0.0
+
+    # Step 2: once up_proj moves off zero, gate_proj, read_proj, pass_bias, AND shared 4-order bank all get grad!
+    with torch.no_grad():
+        layer.up_proj.weight.add_(layer.up_proj.weight.grad, alpha=-0.1)
+    bank.zero_grad()
+    layer.zero_grad()
+    pass_bias.grad = None
+    e_bank2 = bank(ids)
+    out2 = layer(h, e_bank2, pass_bias)
+    (out2 * torch.randn_like(out2)).sum().backward()
+    assert layer.gate_proj.weight.grad is not None and layer.gate_proj.weight.grad.abs().sum().item() > 0.0
+    assert layer.read_proj.weight.grad is not None and layer.read_proj.weight.grad.abs().sum().item() > 0.0
+    assert pass_bias.grad is not None and pass_bias.grad.abs().sum().item() > 0.0
+    for tab in (bank.tab_uni, bank.tab_bi, bank.tab_tri, bank.tab_skip):
+        assert tab.weight.grad is not None and tab.weight.grad.abs().sum().item() > 0.0

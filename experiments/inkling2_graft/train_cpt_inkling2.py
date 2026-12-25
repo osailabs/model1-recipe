@@ -361,6 +361,9 @@ def main() -> None:
     ap.add_argument("--ckpt-mode", choices=("none", "hybrid", "sac", "full"), default="hybrid")
     ap.add_argument("--ckpt-fraction", type=float, default=0.12)
     ap.add_argument("--fp8-linear", action="store_true")
+    ap.add_argument("--engram-ple", action="store_true")
+    ap.add_argument("--engram-ple-d-head", type=int, default=64)
+    ap.add_argument("--engram-ple-d-ple", type=int, default=64)
     ap.add_argument("--no-compile", action="store_true")
     ap.add_argument("--optimizer", choices=("factored_adamw", "normuon"), default="factored_adamw")
     ap.add_argument("--cautious-wd", action="store_true")
@@ -425,7 +428,12 @@ def main() -> None:
 
     print(f"\n=== Loading Grafted 3.76B Checkpoint from {args.ckpt_dir} ===", flush=True)
     model = OSAIInkling2GraftedForCausalLM.load_grafted_checkpoint(
-        args.ckpt_dir, device=device, experts_implementation="grouped_mm"
+        args.ckpt_dir,
+        device=device,
+        experts_implementation="grouped_mm",
+        upgrade_to_engram_ple=args.engram_ple,
+        engram_ple_d_head=args.engram_ple_d_head,
+        engram_ple_d_ple=args.engram_ple_d_ple,
     )
     n_base = sum(p.numel() for p in model.base_parameters())
     n_graft = sum(p.numel() for p in model.graft_parameters())
@@ -726,6 +734,7 @@ def main() -> None:
         "ckpt_mode": args.ckpt_mode,
         "ckpt_fraction": args.ckpt_fraction,
         "fp8_linear": args.fp8_linear,
+        "engram_ple": bool(model.graft_cfg.enable_engram_ple),
         "data_mode": args.data_mode,
         "optimizer": args.optimizer,
         "cautious_wd": args.cautious_wd,

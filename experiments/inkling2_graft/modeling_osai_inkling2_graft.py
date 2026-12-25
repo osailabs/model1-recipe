@@ -46,6 +46,11 @@ class OSAIGraftConfig:
     enable_ple: bool = True
     ple_buckets: int = 16384
     d_ple: int = 64
+    enable_engram_ple: bool = False
+    engram_ple_uni_buckets: int = 32768
+    engram_ple_ngram_buckets: int = 65536
+    engram_ple_d_head: int = 64
+    engram_ple_d_ple: int = 64
     enable_loop_moe_bias: bool = True
     enable_x0_backout: bool = True
     enable_ouro_exit: bool = True
@@ -110,6 +115,91 @@ class PerLayerUnigramPLE(nn.Module):
 
     def forward(self, ple_ids: torch.Tensor) -> torch.Tensor:
         return self.proj(self.emb(ple_ids))
+
+
+class SharedMultiOrderEngramBank(nn.Module):
+    """Shared O(1) Multi-Order `[1g + 2-hash(2g, 3g, skip-2g)]` Engram Table Bank looked up ONCE at input.
+
+    Unifies Gemma-3n Per-Layer Embeddings (PLE) with DeepSeek Multi-Order Engrams:
+      - Single shared bank across all 24 layers (48 effective looped layers) -> 24x-48x denser
+        gradients per N-gram bucket and 4.3x fewer table parameters than private per-site tables.
+      - 2-head multi-hashing on Bigram, Trigram, and Skip-Bigram `(0,2)` slashes hash collisions
+        without increasing table footprint.
+      - Deterministic input-only lookup is 100% asynchronously prefetchable from CPU/NVMe RAM at serving.
+    """
+
+    def __init__(
+        self,
+        uni_buckets: int = 32768,
+        ngram_buckets: int = 65536,
+        d_head: int = 64,
+    ) -> None:
+        super().__init__()
+        self.uni_buckets = int(uni_buckets)
+        self.ngram_buckets = int(ngram_buckets)
+        self.d_head = int(d_head)
+        self.d_bank = 4 * self.d_head
+        self.tab_uni = nn.Embedding(self.uni_buckets, self.d_head)
+        self.tab_bi = nn.Embedding(self.ngram_buckets, self.d_head)
+        self.tab_tri = nn.Embedding(self.ngram_buckets, self.d_head)
+        self.tab_skip = nn.Embedding(self.ngram_buckets, self.d_head)
+        for tab in (self.tab_uni, self.tab_bi, self.tab_tri, self.tab_skip):
+            nn.init.normal_(tab.weight, std=0.02)
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        x0 = input_ids.to(torch.int64)
+        x1 = F.pad(x0[:, :-1], (1, 0), value=0)
+        x2 = F.pad(x0[:, :-2], (2, 0), value=0)
+        um = self.uni_buckets - 1
+        nm = self.ngram_buckets - 1
+
+        h_uni = x0 & um
+        # Independent 2-head multiplicative-XOR hashes per multi-token order
+        h_bi1 = ((x0 * 1000003) ^ (x1 * 9176 + 17)) & nm
+        h_bi2 = ((x0 * 2654435761) ^ (x1 * 1597334677 + 41)) & nm
+        h_tri1 = ((x0 * 1000003) ^ (x1 * 9176) ^ (x2 * 1315423911 + 31)) & nm
+        h_tri2 = ((x0 * 2246822519) ^ (x1 * 3266489917) ^ (x2 * 668265263 + 73)) & nm
+        h_sk1 = ((x0 * 2654435761) ^ (x2 * 2246822519 + 53)) & nm
+        h_sk2 = ((x0 * 1597334677) ^ (x2 * 374761393 + 97)) & nm
+
+        e_uni = F.rms_norm(self.tab_uni(h_uni).float(), (self.d_head,))
+        e_bi = F.rms_norm((0.5 * (self.tab_bi(h_bi1) + self.tab_bi(h_bi2))).float(), (self.d_head,))
+        e_tri = F.rms_norm((0.5 * (self.tab_tri(h_tri1) + self.tab_tri(h_tri2))).float(), (self.d_head,))
+        e_sk = F.rms_norm((0.5 * (self.tab_skip(h_sk1) + self.tab_skip(h_sk2))).float(), (self.d_head,))
+        return torch.cat([e_uni, e_bi, e_tri, e_sk], dim=-1).to(dtype=self.tab_uni.weight.dtype)
+
+
+class PerLayerEngramPLE(nn.Module):
+    """Per-layer & pass-aware context-gated low-rank bottleneck readout from `SharedMultiOrderEngramBank`.
+
+    Gating inside `d_ple=64` instead of `d_model=2304` uses 36x fewer gate FLOPs than `MultiScaleEngramSite`,
+    putting multi-order N-gram memory into ALL 24 layers (48 effective looped layers) at ~0.49% FLOPs.
+    Zero-init `up_proj` guarantees EXACT 0.0000 step-0 shock with crisp step-1 gradient flow.
+    """
+
+    def __init__(self, d_model: int, d_bank: int = 256, d_ple: int = 64) -> None:
+        super().__init__()
+        self.d_ple = int(d_ple)
+        self.read_proj = nn.Linear(d_bank, self.d_ple, bias=False)
+        self.gate_proj = nn.Linear(d_model, self.d_ple, bias=True)
+        self.up_proj = nn.Linear(self.d_ple, d_model, bias=False)
+        nn.init.normal_(self.read_proj.weight, std=0.02)
+        nn.init.zeros_(self.gate_proj.weight)
+        nn.init.zeros_(self.gate_proj.bias)  # sigmoid(0)=0.5 -> immediate step-1 up_proj grad!
+        nn.init.zeros_(self.up_proj.weight)  # exact 0.0000 step-0 shock!
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        e_bank: torch.Tensor,
+        pass_gate_bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        e_l = F.rms_norm(self.read_proj(e_bank).float(), (self.d_ple,))
+        g_logits = self.gate_proj(h).float()
+        if pass_gate_bias is not None:
+            g_logits = g_logits + pass_gate_bias.float()
+        g = torch.sigmoid(g_logits)
+        return self.up_proj((e_l * g).to(dtype=self.up_proj.weight.dtype))
 
 
 class UnifiedCopyPointerHead(nn.Module):
@@ -218,6 +308,34 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
             else []
         )
 
+        # 3b. Unified Shared-Bank Multi-Order Engram-PLE (optional drop-in upgrade over separate PLE+Engrams!)
+        self.ep_bank: SharedMultiOrderEngramBank | None = (
+            SharedMultiOrderEngramBank(
+                uni_buckets=graft_cfg.engram_ple_uni_buckets,
+                ngram_buckets=graft_cfg.engram_ple_ngram_buckets,
+                d_head=graft_cfg.engram_ple_d_head,
+            )
+            if graft_cfg.enable_engram_ple
+            else None
+        )
+        self.ep_layers = nn.ModuleList(
+            [
+                PerLayerEngramPLE(
+                    d_model,
+                    d_bank=4 * graft_cfg.engram_ple_d_head,
+                    d_ple=graft_cfg.engram_ple_d_ple,
+                )
+                for _ in range(n_layers)
+            ]
+            if graft_cfg.enable_engram_ple
+            else []
+        )
+        self.ep_pass_bias: nn.Parameter | None = (
+            nn.Parameter(torch.zeros((n_passes, core_e - core_s, graft_cfg.engram_ple_d_ple), dtype=torch.float32))
+            if graft_cfg.enable_engram_ple
+            else None
+        )
+
         # 4. Loop-MoE Pass-Specific Router Bias + X0/Backout Anchors + Ouro Exit Head (all zero-init!)
         self.loop_router_bias: nn.Parameter | None = (
             nn.Parameter(torch.zeros((n_passes, core_e - core_s, n_experts), dtype=torch.float32))
@@ -259,6 +377,11 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
         for eg in self.engrams:
             eg.res_scale.data = eg.res_scale.data.to(device=device, dtype=torch.float32)
         self.ples.to(device=device, dtype=torch.bfloat16)
+        if self.ep_bank is not None:
+            self.ep_bank.to(device=device, dtype=torch.bfloat16)
+        self.ep_layers.to(device=device, dtype=torch.bfloat16)
+        if self.ep_pass_bias is not None:
+            self.ep_pass_bias.data = self.ep_pass_bias.data.to(device=device, dtype=torch.float32)
         if self.loop_router_bias is not None:
             self.loop_router_bias.data = self.loop_router_bias.data.to(device=device, dtype=torch.float32)
         if self.alpha_x0 is not None:
@@ -355,6 +478,13 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
                         )
                     if self.graft_cfg.enable_ple:
                         h = h + self.ples[li](self._ctx["ple_ids"])
+                    if self.graft_cfg.enable_engram_ple and "e_bank" in self._ctx:
+                        ep_pb = (
+                            self.ep_pass_bias[self._ctx["cur_pass"][li], li - core_s]
+                            if (self.ep_pass_bias is not None and core_s <= li < core_e)
+                            else None
+                        )
+                        h = h + self.ep_layers[li](h, self._ctx["e_bank"], ep_pb)
                     if self.alpha_x0 is not None and "x0" in self._ctx:
                         h = h + self.alpha_x0[li].to(dtype=h.dtype) * self._ctx["x0"]
                     # Capture end of loop pass 0 on layer core_e - 1 for Backout subtraction at Coda!
@@ -380,6 +510,8 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
             self._ctx["h_skip"] = h_skip
         if self.graft_cfg.enable_ple:
             self._ctx["ple_ids"] = input_ids.to(torch.int64) & (self.graft_cfg.ple_buckets - 1)
+        if self.ep_bank is not None:
+            self._ctx["e_bank"] = self.ep_bank(input_ids)
 
     def forward_hidden(self, input_ids: torch.Tensor, *, keep_ctx: bool = False) -> torch.Tensor:
         self._prepare_ctx(input_ids)
@@ -569,6 +701,21 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
                 sum(float(p.proj.weight.float().pow(2).mean().sqrt().item()) for p in self.ples) / len(self.ples),
                 5,
             )
+        if self.ep_layers:
+            diag["ep_up_rms"] = round(
+                sum(float(e.up_proj.weight.float().pow(2).mean().sqrt().item()) for e in self.ep_layers)
+                / len(self.ep_layers),
+                5,
+            )
+            diag["ep_gate_rms"] = round(
+                sum(float(e.gate_proj.weight.float().pow(2).mean().sqrt().item()) for e in self.ep_layers)
+                / len(self.ep_layers),
+                5,
+            )
+        if self.ep_pass_bias is not None:
+            pb = self.ep_pass_bias.detach()
+            diag["ep_pass_bias_std"] = round(float(pb.std().item()), 5)
+            diag["ep_pass0_vs_pass2_l2"] = round(float((pb[0] - pb[-1]).norm().item()), 5)
         if self.loop_router_bias is not None:
             b = self.loop_router_bias.detach()
             diag["loop_pass_bias_std"] = round(float(b.std().item()), 5)
@@ -617,6 +764,9 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
         *,
         device: str = "cuda",
         experts_implementation: str = "grouped_mm",
+        upgrade_to_engram_ple: bool = False,
+        engram_ple_d_head: int = 64,
+        engram_ple_d_ple: int = 64,
     ) -> OSAIInkling2GraftedForCausalLM:
         from safetensors.torch import load_file
 
@@ -624,6 +774,13 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
         g_dict = json.loads((ckpt_p / "graft_config.json").read_text(encoding="utf-8"))
         if "engram_sites" in g_dict:
             g_dict["engram_sites"] = tuple(g_dict["engram_sites"])
+        upgrading = bool(upgrade_to_engram_ple and not g_dict.get("enable_engram_ple", False))
+        if upgrading:
+            g_dict["enable_engram_ple"] = True
+            g_dict["enable_engrams"] = False
+            g_dict["enable_ple"] = False
+            g_dict["engram_ple_d_head"] = int(engram_ple_d_head)
+            g_dict["engram_ple_d_ple"] = int(engram_ple_d_ple)
         g_cfg = OSAIGraftConfig(**g_dict)
         base = AutoModelForCausalLM.from_pretrained(
             ckpt_p,
@@ -633,7 +790,25 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
         )
         model = cls(base, g_cfg)
         gsd = load_file(str(ckpt_p / "osai_graft.safetensors"), device=device)
-        missing, unexpected = model.load_state_dict(gsd, strict=False)
-        graft_missing = [k for k in missing if not k.startswith("base.")]
-        assert not graft_missing and not unexpected, f"Graft reload error: missing={graft_missing} unexp={unexpected}"
+        if upgrading:
+            # Drop legacy private engrams.* / ples.* keys cleanly while preserving shared_hubs, loop_bias, x0, pointer
+            gsd = {k: v for k, v in gsd.items() if not (k.startswith("engrams.") or k.startswith("ples."))}
+            missing, unexpected = model.load_state_dict(gsd, strict=False)
+            bad_missing = [
+                k
+                for k in missing
+                if not k.startswith("base.")
+                and not k.startswith("ep_bank.")
+                and not k.startswith("ep_layers.")
+                and k != "ep_pass_bias"
+            ]
+            assert not bad_missing and not unexpected, (
+                f"Engram-PLE upgrade reload error: missing={bad_missing} unexp={unexpected}"
+            )
+        else:
+            missing, unexpected = model.load_state_dict(gsd, strict=False)
+            graft_missing = [k for k in missing if not k.startswith("base.")]
+            assert not graft_missing and not unexpected, (
+                f"Graft reload error: missing={graft_missing} unexp={unexpected}"
+            )
         return model

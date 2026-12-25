@@ -422,6 +422,7 @@ _MUON_EXCLUDED_SUBSTRS: tuple[str, ...] = (
     "lm_head",
     "engrams",
     "ples",
+    "ep_bank",
     "mlp.gate",
     "relative_position_bias",
     "sink_proj",
@@ -1055,6 +1056,7 @@ class _CompiledLayerBlock(nn.Module):
         shared_hub: nn.Module | None,
         engram: nn.Module | None,
         ple: nn.Module | None,
+        engram_ple: nn.Module | None = None,
         use_fp8: bool = False,
     ) -> None:
         super().__init__()
@@ -1063,6 +1065,7 @@ class _CompiledLayerBlock(nn.Module):
         self.shared_hub = shared_hub
         self.engram = engram
         self.ple = ple
+        self.engram_ple = engram_ple
         self.use_fp8 = use_fp8
 
     def forward(
@@ -1078,6 +1081,8 @@ class _CompiledLayerBlock(nn.Module):
         h_bi: torch.Tensor | None,
         h_tri: torch.Tensor | None,
         h_skip: torch.Tensor | None,
+        e_bank: torch.Tensor | None,
+        ep_pass_bias: torch.Tensor | None,
         normed_prev_blocks: torch.Tensor | None,
         prev_hidden: torch.Tensor | None,
         msg_query_row: torch.Tensor | None,
@@ -1170,11 +1175,13 @@ class _CompiledLayerBlock(nn.Module):
         mlp_out = _fast_short_conv_4tap(mlp_out, layer.post_mlp_convolution.conv1d.weight)
         out = (residual + mlp_out.float()).to(dtype)
 
-        # 7. Post-layer OSAI Grafts: Engram + PLE + X0 (exact same order as hook!)
+        # 7. Post-layer OSAI Grafts: Engram + PLE + Engram-PLE + X0 (exact same order as hook!)
         if self.engram is not None and h_bi is not None and h_tri is not None and h_skip is not None:
             out = out + self.engram(out, h_bi, h_tri, h_skip)
         if self.ple is not None and ple_ids is not None:
             out = out + self.ple(ple_ids)
+        if self.engram_ple is not None and e_bank is not None:
+            out = out + self.engram_ple(out, e_bank, ep_pass_bias)
         if alpha_x0_l is not None and x0 is not None:
             out = out + alpha_x0_l.to(dtype=dtype) * x0
 
@@ -1242,15 +1249,22 @@ class FastGraftedInkling2Engine:
             hub = model.shared_hubs[li] if self.gcfg.enable_shared_hub else None
             eg = model.engrams[model.engram_sites_map[li]] if li in model.engram_sites_map else None
             ple = model.ples[li] if self.gcfg.enable_ple else None
+            ep_l = model.ep_layers[li] if getattr(self.gcfg, "enable_engram_ple", False) else None
             blk = _CompiledLayerBlock(
                 layer,
                 is_full=is_full,
                 shared_hub=hub,
                 engram=eg,
                 ple=ple,
+                engram_ple=ep_l,
                 use_fp8=self.use_fp8_linear,
             )
             self._blocks.append(torch.compile(blk) if compile_layers else blk)
+        self._ep_bank_fn = (
+            torch.compile(model.ep_bank)
+            if (compile_layers and getattr(model, "ep_bank", None) is not None)
+            else getattr(model, "ep_bank", None)
+        )
 
         # Compiled zero-sync chunked vocab + copy-pointer slice op!
         def _slice_loss_op(
@@ -1323,6 +1337,8 @@ class FastGraftedInkling2Engine:
         h_bi: torch.Tensor | None,
         h_tri: torch.Tensor | None,
         h_skip: torch.Tensor | None,
+        e_bank: torch.Tensor | None,
+        ep_pass_bias: torch.Tensor | None,
         normed_prev_blocks: torch.Tensor | None,
         prev_hidden: torch.Tensor | None,
         msg_query_row: torch.Tensor | None,
@@ -1345,12 +1361,14 @@ class FastGraftedInkling2Engine:
                 _hbi: torch.Tensor | None,
                 _htri: torch.Tensor | None,
                 _hsk: torch.Tensor | None,
+                _eb: torch.Tensor | None,
+                _epb: torch.Tensor | None,
                 _npb: torch.Tensor | None,
                 _ph: torch.Tensor | None,
                 _mq: torch.Tensor | None,
             ) -> tuple[torch.Tensor, torch.Tensor]:
                 return blk(
-                    _h, _nb, _pos, block_mask, _x0, _ax0, _pb, _ple, _hbi, _htri, _hsk, _npb, _ph, _mq
+                    _h, _nb, _pos, block_mask, _x0, _ax0, _pb, _ple, _hbi, _htri, _hsk, _eb, _epb, _npb, _ph, _mq
                 )
 
             if use_sac:
@@ -1366,6 +1384,8 @@ class FastGraftedInkling2Engine:
                     h_bi,
                     h_tri,
                     h_skip,
+                    e_bank,
+                    ep_pass_bias,
                     normed_prev_blocks,
                     prev_hidden,
                     msg_query_row,
@@ -1385,6 +1405,8 @@ class FastGraftedInkling2Engine:
                     h_bi,
                     h_tri,
                     h_skip,
+                    e_bank,
+                    ep_pass_bias,
                     normed_prev_blocks,
                     prev_hidden,
                     msg_query_row,
@@ -1403,6 +1425,8 @@ class FastGraftedInkling2Engine:
                 h_bi,
                 h_tri,
                 h_skip,
+                e_bank,
+                ep_pass_bias,
                 normed_prev_blocks,
                 prev_hidden,
                 msg_query_row,
@@ -1418,12 +1442,14 @@ class FastGraftedInkling2Engine:
         pos = self._get_pos(seq_len)
         bmask = _get_causal_block_mask(seq_len, input_ids.device)
 
-        # Precompute Engram hashes & PLE ids once
-        h_bi = h_tri = h_skip = ple_ids = None
+        # Precompute Engram hashes, PLE ids, or Shared Multi-Order Engram-PLE Bank ONCE at input!
+        h_bi = h_tri = h_skip = ple_ids = e_bank = None
         if self.gcfg.enable_engrams:
             h_bi, h_tri, h_skip = _compute_engram_hashes(input_ids, self.gcfg.engram_buckets)
         if self.gcfg.enable_ple:
             ple_ids = input_ids.to(torch.int64) & (self.gcfg.ple_buckets - 1)
+        if self._ep_bank_fn is not None:
+            e_bank = self._ep_bank_fn(input_ids)
 
         # Direct embed_tokens lookup (bypassing any hooks!)
         x0 = self.base.model.embed_tokens.embed_norm(F.embedding(input_ids, self.base.model.embed_tokens.weight))
@@ -1433,6 +1459,7 @@ class FastGraftedInkling2Engine:
 
         alpha_x0 = self.model.alpha_x0
         loop_rb = self.model.loop_router_bias
+        ep_pb_all = getattr(self.model, "ep_pass_bias", None)
         msg_q = self.base.model.message_input.query
         h_pass0: torch.Tensor | None = None
         eff_idx = 0
@@ -1442,7 +1469,7 @@ class FastGraftedInkling2Engine:
             ax = alpha_x0[li] if alpha_x0 is not None else None
             new_h = self._call_layer(
                 eff_idx, li, h, normed_blocks, pos, bmask, x0, ax, None, ple_ids, h_bi, h_tri, h_skip,
-                None, None, None, is_train,
+                e_bank, None, None, None, None, is_train,
             )
             if self.base.model.layers[li].is_block_boundary:
                 normed_blocks = torch.cat([normed_blocks, _unweighted_rmsnorm(h, out_dtype=nb_dtype).unsqueeze(-2)], dim=-2)
@@ -1456,9 +1483,10 @@ class FastGraftedInkling2Engine:
         for li in range(self.core_s, self.core_e):
             ax = alpha_x0[li] if alpha_x0 is not None else None
             pb = loop_rb[0, li - self.core_s] if loop_rb is not None else None
+            ep_pb = ep_pb_all[0, li - self.core_s] if ep_pb_all is not None else None
             new_h = self._call_layer(
                 eff_idx, li, h, normed_blocks, pos, bmask, x0, ax, pb, ple_ids, h_bi, h_tri, h_skip,
-                None, None, None, is_train,
+                e_bank, ep_pb, None, None, None, is_train,
             )
             if li == self.core_e - 1:
                 h_pass0 = new_h
@@ -1475,9 +1503,10 @@ class FastGraftedInkling2Engine:
             for ll_idx, li in enumerate(range(self.core_s, self.core_e)):
                 ax = alpha_x0[li] if alpha_x0 is not None else None
                 pb = loop_rb[p_idx, ll_idx] if loop_rb is not None else None
+                ep_pb = ep_pb_all[p_idx, ll_idx] if ep_pb_all is not None else None
                 new_h = self._call_layer(
                     eff_idx, li, h, normed_blocks, pos, bmask, x0, ax, pb, ple_ids, h_bi, h_tri, h_skip,
-                    normed_prev_blocks, prev_h, msg_q[ll_idx], is_train,
+                    e_bank, ep_pb, normed_prev_blocks, prev_h, msg_q[ll_idx], is_train,
                 )
                 if self.base.model.layers[li].is_block_boundary:
                     normed_blocks = torch.cat([normed_blocks, _unweighted_rmsnorm(h, out_dtype=nb_dtype).unsqueeze(-2)], dim=-2)
@@ -1489,7 +1518,7 @@ class FastGraftedInkling2Engine:
             ax = alpha_x0[li] if alpha_x0 is not None else None
             new_h = self._call_layer(
                 eff_idx, li, h, normed_blocks, pos, bmask, x0, ax, None, ple_ids, h_bi, h_tri, h_skip,
-                None, None, None, is_train,
+                e_bank, None, None, None, None, is_train,
             )
             if li == self.n_layers - 1 and self.model.alpha_backout is not None and h_pass0 is not None:
                 new_h = new_h - self.model.alpha_backout[0].to(dtype=new_h.dtype) * h_pass0
@@ -1667,18 +1696,33 @@ def compute_inkling2_exact_flops_per_token(cfg: Any, gcfg: Any, seq_len: int) ->
     vocab = int(cfg.unpadded_vocab_size)
     d_hub = int(gcfg.d_hub) if gcfg.enable_shared_hub else 0
 
-    # Per effective layer active non-embed weights (attn QKV+O+O_gate + top-k MoE + shared hub + router/rpb)
+    # Per effective layer active non-embed weights (attn QKV+O+O_gate + top-k MoE + shared hub + PLE/Engram-PLE)
     attn_p = d_model * (n_heads * head_dim * 3 + n_kv * head_dim * 2)  # Q, O, O_gate, K, V
     moe_active_p = top_k * 3 * d_model * moe_inter
     hub_p = 3 * d_model * d_hub
-    per_layer_active = attn_p + moe_active_p + hub_p
+    ep_per_layer = 0
+    if getattr(gcfg, "enable_engram_ple", False):
+        ep_d_bank = 4 * int(getattr(gcfg, "engram_ple_d_head", 64))
+        ep_d_ple = int(getattr(gcfg, "engram_ple_d_ple", 64))
+        ep_per_layer = ep_d_bank * ep_d_ple + 2 * d_model * ep_d_ple
+    elif getattr(gcfg, "enable_ple", False):
+        ep_per_layer = d_model * int(getattr(gcfg, "d_ple", 64))
+    per_layer_active = attn_p + moe_active_p + hub_p + ep_per_layer
 
     # Loop passes 1 & 2 also run 4x MessageGate (rank 64)
     msg_gate_layers = (n_passes - 1) * (core_e - core_s)
     msg_gate_p = 4 * (2 * d_model * int(cfg.loop_gate_rank) + 2 * int(cfg.loop_gate_rank) * d_model)
 
+    # Legacy isolated Engram sites (0 when replaced by Engram-PLE!)
+    legacy_engram_p = 0
+    if getattr(gcfg, "enable_engrams", False) and not getattr(gcfg, "enable_engram_ple", False):
+        sites = tuple(getattr(gcfg, "engram_sites", (0, 6, 18)))
+        eff_sites = sum(n_passes if core_s <= s < core_e else 1 for s in sites)
+        eg_d_head = int(getattr(gcfg, "engram_d_head", 32))
+        legacy_engram_p = eff_sites * (3 * eg_d_head * d_model + d_model * d_model)
+
     lm_head_p = d_model * vocab
-    active_matmul_params = n_eff * per_layer_active + msg_gate_layers * msg_gate_p + lm_head_p
+    active_matmul_params = n_eff * per_layer_active + msg_gate_layers * msg_gate_p + legacy_engram_p + lm_head_p
 
     # 6 * active_matmul_params + 12 * n_eff * n_heads * head_dim * (seq_len / 2 causal)
     attn_score_flops = 6.0 * n_eff * n_heads * head_dim * float(seq_len)
