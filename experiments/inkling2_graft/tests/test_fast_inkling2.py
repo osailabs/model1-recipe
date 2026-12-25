@@ -333,3 +333,124 @@ def test_progressive_loop_schedule_and_flop_discount() -> None:
     assert 0.13 < sav < 0.14  # ~13.3% total FLOP savings!
 
 
+def test_engram_kv_tala_zero_shock_grad_flow_and_savings() -> None:
+    torch = pytest.importorskip("torch")
+    import torch.nn as nn
+
+    from experiments.inkling2_graft.fast_inkling2 import (
+        FusedPolarExpressNorMuonSR,
+        compute_inkling2_exact_flops_per_token,
+        compute_inkling2_kv_bytes_per_token,
+        is_inkling2_muon_param,
+    )
+    from experiments.inkling2_graft.modeling_osai_inkling2_graft import (
+        OSAIGraftConfig,
+        Pass2KVStageResidual,
+        PerLayerEngramKVProj,
+        SharedMultiOrderEngramBank,
+    )
+
+    torch.manual_seed(11)
+    bank = SharedMultiOrderEngramBank(uni_buckets=256, ngram_buckets=512, d_head=16).to(torch.bfloat16)
+    proj = PerLayerEngramKVProj(d_bank=64, d_kv=128).to(torch.bfloat16)
+    stage = Pass2KVStageResidual(d_model=128, d_kv=128, rank=64).to(torch.bfloat16)
+    scale_k = nn.Parameter(torch.zeros((3, 4, 4), dtype=torch.float32))
+    scale_v = nn.Parameter(torch.zeros((3, 4, 4), dtype=torch.float32))
+
+    # 1. Verify NorMuon/AdamW routing + custom lower sparse-bank LR!
+    assert not is_inkling2_muon_param("ekv_bank.tab_bi.weight", torch.zeros(512, 64, dtype=torch.bfloat16, requires_grad=True))
+    assert is_inkling2_muon_param("ekv_projs.0.k_proj.weight", torch.zeros(1024, 256, dtype=torch.bfloat16, requires_grad=True))
+    assert is_inkling2_muon_param("ekv_p2_stage.0.k_down.weight", torch.zeros(64, 2304, dtype=torch.bfloat16, requires_grad=True))
+    assert is_inkling2_muon_param("ekv_p2_stage.0.k_up.weight", torch.zeros(1024, 64, dtype=torch.bfloat16, requires_grad=True))
+
+    class TinyEKVWrapper(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.base_w = nn.Parameter(torch.randn(64, 64, dtype=torch.bfloat16))
+            self.ekv_bank = bank
+            self.ekv_projs = nn.ModuleList([proj])
+            self.ekv_p2_stage = nn.ModuleList([stage])
+            self.ekv_pass_scale_k = scale_k
+
+        def base_parameters(self) -> list[nn.Parameter]:
+            return [self.base_w]
+
+    wrap = TinyEKVWrapper()
+    opt = FusedPolarExpressNorMuonSR(wrap, lr_base=1e-4, lr_graft=1e-3, lr_sparse_bank=3e-4, cautious_wd=True)
+    sparse_pgs = [pg for pg in opt.param_groups if pg.get("is_sparse_bank")]
+    assert len(sparse_pgs) == 1
+    assert sparse_pgs[0]["lr"] == pytest.approx(3e-4)
+    assert sparse_pgs[0]["lr_mult"] == pytest.approx(3.0)
+    assert sum(p.numel() for p in sparse_pgs[0]["params"]) == sum(p.numel() for p in bank.parameters())
+
+    # 2. Verify Step-0 EXACT zero output on PerLayerEngramKVProj and Pass2KVStageResidual
+    ids = torch.randint(0, 200, (2, 12), dtype=torch.long)
+    q_in = torch.randn(2, 12, 128, dtype=torch.bfloat16)
+    eb = bank(ids)
+    ek0, ev0 = proj(eb)
+    dk0, dv0 = stage.forward_k(q_in), stage.forward_v(q_in)
+    assert torch.all(ek0 == 0) and torch.all(ev0 == 0)
+    assert torch.all(dk0 == 0) and torch.all(dv0 == 0)
+
+    # 3. Verify Step-1 immediate non-zero grads on proj and stage *_up, and Step-2 full grads into bank + scales + *_down
+    k_tot0 = ek0.view(2, 12, 4, 32) * (1.0 + scale_k[2, 0]).to(torch.bfloat16).view(1, 1, 4, 1) + dk0.view(2, 12, 4, 32)
+    v_tot0 = ev0.view(2, 12, 4, 32) * (1.0 + scale_v[2, 0]).to(torch.bfloat16).view(1, 1, 4, 1) + dv0.view(2, 12, 4, 32)
+    ((k_tot0 * torch.randn_like(k_tot0)).sum() + (v_tot0 * torch.randn_like(v_tot0)).sum()).backward()
+    assert proj.k_proj.weight.grad is not None and proj.k_proj.weight.grad.abs().sum().item() > 0.0
+    assert proj.v_proj.weight.grad is not None and proj.v_proj.weight.grad.abs().sum().item() > 0.0
+    assert stage.k_up.weight.grad is not None and stage.k_up.weight.grad.abs().sum().item() > 0.0
+    assert stage.v_up.weight.grad is not None and stage.v_up.weight.grad.abs().sum().item() > 0.0
+
+    with torch.no_grad():
+        proj.k_proj.weight.add_(proj.k_proj.weight.grad, alpha=-0.1)
+        proj.v_proj.weight.add_(proj.v_proj.weight.grad, alpha=-0.1)
+        stage.k_up.weight.add_(stage.k_up.weight.grad, alpha=-0.1)
+        stage.v_up.weight.add_(stage.v_up.weight.grad, alpha=-0.1)
+    for mod in (bank, proj, stage):
+        mod.zero_grad()
+    scale_k.grad = None
+    scale_v.grad = None
+
+    eb2 = bank(ids)
+    ek2, ev2 = proj(eb2)
+    dk2, dv2 = stage.forward_k(q_in), stage.forward_v(q_in)
+    k_tot2 = ek2.view(2, 12, 4, 32) * (1.0 + scale_k[2, 0]).to(torch.bfloat16).view(1, 1, 4, 1) + dk2.view(2, 12, 4, 32)
+    v_tot2 = ev2.view(2, 12, 4, 32) * (1.0 + scale_v[2, 0]).to(torch.bfloat16).view(1, 1, 4, 1) + dv2.view(2, 12, 4, 32)
+    ((k_tot2 * torch.randn_like(k_tot2)).sum() + (v_tot2 * torch.randn_like(v_tot2)).sum()).backward()
+    assert stage.k_down.weight.grad is not None and stage.k_down.weight.grad.abs().sum().item() > 0.0
+    assert stage.v_down.weight.grad is not None and stage.v_down.weight.grad.abs().sum().item() > 0.0
+    assert scale_k.grad is not None and scale_k.grad[2, 0].abs().sum().item() > 0.0
+    assert scale_v.grad is not None and scale_v.grad[2, 0].abs().sum().item() > 0.0
+    for tab in (bank.tab_uni, bank.tab_bi, bank.tab_tri, bank.tab_skip):
+        assert tab.weight.grad is not None and tab.weight.grad.abs().sum().item() > 0.0
+
+    # 4. Verify exact net FLOP reduction (~-1.72%) & KV-cache compression (~-23.2% total / -29.2% full-attn)
+    cfg = SimpleNamespace(
+        hidden_size=2304,
+        num_hidden_layers=24,
+        loop_layer_index_start=6,
+        loop_layer_index_end=18,
+        loop_num_passes=3,
+        num_attention_heads=24,
+        num_key_value_heads=8,
+        head_dim=128,
+        num_experts_per_tok=8,
+        moe_intermediate_size=384,
+        unpadded_vocab_size=200058,
+        loop_gate_rank=64,
+        layer_types=["hybrid_sliding" if i not in (11, 17) else "full" for i in range(24)],
+    )
+    g_base = OSAIGraftConfig()
+    g_ekv = OSAIGraftConfig(enable_engram_kv=True, engram_kv_stage_rank=64, engram_kv_share_pass2=True)
+    f_base = compute_inkling2_exact_flops_per_token(cfg, g_base, 1024)
+    f_ekv = compute_inkling2_exact_flops_per_token(cfg, g_ekv, 1024)
+    assert f_ekv < f_base
+    flop_red = (1.0 - f_ekv / f_base) * 100.0
+    assert 1.5 < flop_red < 2.0  # exact ~1.715% net fewer FLOPs/tok!
+    kv = compute_inkling2_kv_bytes_per_token(cfg, g_ekv)
+    assert kv["baseline_kv_bytes_per_tok"] == 192.0 * 1024.0
+    assert 23.0 < kv["kv_savings_pct"] < 23.6
+    assert 30.5 < kv["core_kv_savings_pct"] < 31.5
+    assert 29.0 < kv["full_attn_kv_savings_pct"] < 31.5
+
+

@@ -129,6 +129,31 @@ Single-axis schedule test stacked directly on `EXP-0057`'s **exact cached multi-
   2. **Major Bonus — Anytime `R=2` Inference Unlock (`-393.5 mnat`!):** Evaluating the final `EXP-0058` checkpoint at **`R=2` (`36` eff. layers, `~1.33×` faster serving / `-25%` compute)** slashed Wave-2 `R=2` NLL from `Seed0`'s **`1.6424 → 1.2489`** (`-393.5 mnat`, beating `Seed0` at full `R=3` by `-165.4 mnat` and matching `EXP-0058`'s own `R=3`!).
 - **ReiShI Archive & Private Checkpoint:** `EXP-0058` (`1b8fbf7d-7512-4764-8ee1-688ab7eb3af3`), run `exp58-inkling2-3.76b-prog-loop-r2r3-10m` (`refuted`, `M_FLOP = 0.969×`, `M_wallclock = 0.972×` vs `EXP-0057`); checkpoint published privately at `OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.76b-prog-loop-r2r3-10m @ 93ddd4b39172`.
 
+---
+
+## `EXP-0066`: `Engram-TALA` Cross-Pass Shared Multi-Order Engram-KV Cache (`-23.2%` KV, `-3.1 GB` VRAM, `-1.7%` FLOPs — Refuted for 10M CPT `M_FLOP`, Key Mechanistic Discovery)
+
+Single-axis attention/KV-cache experiment stacked directly on `EXP-0057`'s **exact cached multi-slug `goldilocks_iclm` pack** + `FusedPolarExpressNorMuonSR + CautiousWD` (`0` data confound, full `R=3`), generalizing TALA (`arXiv:2611.39694`) to a **Shared Multi-Order Engram-KV Bank** (`1g + 2-hash 2g/3g/skip-2g`, `14.68M` params at `lr_sparse_bank = 3e-4`) + `24×` zero-init `PerLayerEngramKVProj` (`12.58M` params, computed once per physical layer and modulated across loop passes via FP32 `ekv_pass_scale_{k,v}`) + **Pass-1→Pass-2 KV sharing** across all `12` core layers (skipping Pass-2 `k/v_proj`, `sconv`, and `k/v_message_gate` in favor of reused Pass-1 pre-norm K/V + `rank-64` `Pass2KVStageResidual`, `5.11M` params).
+
+| Metric | `EXP-0057` *(Full KV Incumbent)* | `EXP-0066` *(`Engram-TALA`)* | Δ (`EXP-0066 − EXP-0057`) |
+| :--- | :---: | :---: | :---: |
+| **Serving KV Cache (BF16)** | `192.0 KB/tok` | **`147.5 KB/tok`** *(`147.0 KB` w/ O(1) ID lookup)* | **`-23.2%` total (`-30.9%` Core, `-21.9%` Full-Attn)** |
+| **Peak Training VRAM** | `87.49 GB` | **`84.43 GB`** | **`-3.06 GB`** |
+| **Active FLOPs/tok (`R=3`)** | `18.574 GFLOPs` (`1.856×10¹⁷`) | **`18.255 GFLOPs` (`1.824×10¹⁷`)** | **`-1.71%` net fewer FLOPs** |
+| **Steady Throughput / Wallclock** | `5,147.0 tok/s` (`33.90m`, `18.97%` MFU) | **`5,235.4 tok/s` (`33.41m`, `18.96%` MFU)** | **`+1.72%` faster (`2.84×` vs control)** |
+| **Step-0 Wave-2 Holdout NLL** | `1.4373` (`0.5296 BPB`) | `1.4891` (`0.5490 BPB`) | `+51.8 mnat` *(surgical Pass-2 KV removal debt)* |
+| **Step-50 Wave-2 Holdout NLL** | `1.3383` (`0.4932 BPB`) | `1.3535` (`0.4978 BPB`) | `+15.2 mnat` *(70.7% debt healed in 50 steps!)* |
+| **Final Step-305 Wave-2 Holdout** | **`1.2461` (`0.4574 BPB`, `0.4765` byte-wtd)** | `1.2595` (`0.4624 BPB`, `0.4816` byte-wtd) | `+13.4 mnat` (`+12.8 mnat` iso-FLOP; `M_FLOP = 0.760×`) |
+| &nbsp;&nbsp;↳ `code` / `math` / `science` / `web` | **`0.4145 / 0.7975 / 2.5720 / 1.2003`** | `0.4220 / 0.8115 / 2.5904 / 1.2140` | `+7.5 / +14.0 / +18.4 / +13.7 mnat` (`69–77%` healed) |
+| **External `MBPP` / `GSM8K` / `SciQ` / `WT-103`** | **`1.1257 / 1.5322 / 2.3163 / 3.0916`** | `1.1433 / 1.5499 / 2.3401 / 3.1151` | `+17.6 / +17.7 / +23.8 / +23.5 mnat` |
+
+- **Mechanistic Knockout Discovery (Why the `+13.4 mnat` Floor Persisted After Step 50):**
+  1. **Ungated `10×`-LR `Engram-KV` Overfit K/V on 10M CPT (`-5.54 mnat` held-out gain when zeroed!):** Ablating `ekv_projs` on the trained Step-305 checkpoint *improved* held-out Wave-2 NLL by **`-5.54 mnat`** (`1.2335 → 1.2280` on 8 seq/dom)! Unlike residual-stream Engrams gated by `sigmoid(W_g h)`, unconditional `PerLayerEngramKVProj` at `lr_graft = 1e-3` memorized training n-grams directly into K/V across all 48 effective layers and injected noise on unseen test n-grams.
+  2. **Pure Pass-1→Pass-2 KV Sharing + `rank-64` Stage Residual Worked Cleanly (`+0.39 mnat` helpful):** Ablating `ekv_p2_stage` degraded held-out NLL by `+0.39 mnat`, showing that pure Pass-2 KV compression alone healed **`~85%`** of the `+51.8 mnat` surgical removal debt in just 10M tokens (leaving `~+7.8 mnat` residual for `-23.2%` KV & `-3.1 GB` VRAM).
+  3. **Action:** Keep `EXP-0057` (`1.2461 NLL / 0.4574 BPB`) as active CPT frontier. Never graft ungated high-LR static n-gram projectors into K/V during short CPT; reserve cross-pass KV sharing (with context-gated or unigram TALA base) for **from-scratch pretraining** or **serving KV-distillation**.
+- **ReiShI Archive & Private Checkpoint:** `EXP-0066` (`8ff13e0c-7718-46d8-8d05-8db4b2dd700b`), run `exp66-inkling2-3.80b-engram-kv-tala-10m` (`refuted`, `M_FLOP = 0.760×`, `M_wallclock = 0.760×` vs `EXP-0057`); checkpoint published privately at `OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.80b-engram-kv-tala-10m @ e4ab0ecf4586`.
+
+
 
 
 

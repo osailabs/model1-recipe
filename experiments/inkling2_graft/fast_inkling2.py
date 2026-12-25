@@ -423,6 +423,7 @@ _MUON_EXCLUDED_SUBSTRS: tuple[str, ...] = (
     "engrams",
     "ples",
     "ep_bank",
+    "ekv_bank",
     "mlp.gate",
     "relative_position_bias",
     "sink_proj",
@@ -465,6 +466,7 @@ class FusedPolarExpressNorMuonSR:
         *,
         lr_base: float = 1.0e-4,
         lr_graft: float = 1.0e-3,
+        lr_sparse_bank: float | None = None,
         weight_decay: float = 0.01,
         muon_beta1: float = 0.95,
         muon_beta2: float = 0.95,
@@ -487,11 +489,14 @@ class FusedPolarExpressNorMuonSR:
 
         base_ids = {id(p) for p in model.base_parameters()} if hasattr(model, "base_parameters") else set()
         graft_mult = float(lr_graft) / max(1e-12, float(lr_base))
+        eff_lr_sparse = float(lr_graft if lr_sparse_bank is None else lr_sparse_bank)
+        sparse_mult = eff_lr_sparse / max(1e-12, float(lr_base))
 
         muon_base: list[tuple[str, nn.Parameter]] = []
         muon_graft: list[tuple[str, nn.Parameter]] = []
         adam_base: list[nn.Parameter] = []
         adam_graft: list[nn.Parameter] = []
+        adam_sparse: list[nn.Parameter] = []
 
         seen: set[int] = set()
         for name, p in model.named_parameters():
@@ -501,6 +506,8 @@ class FusedPolarExpressNorMuonSR:
             is_base = (id(p) in base_ids) if base_ids else True
             if is_inkling2_muon_param(name, p):
                 (muon_base if is_base else muon_graft).append((name, p))
+            elif (not is_base) and (("ekv_bank" in name) or ("ep_bank" in name)):
+                adam_sparse.append(p)
             else:
                 (adam_base if is_base else adam_graft).append(p)
 
@@ -547,6 +554,17 @@ class FusedPolarExpressNorMuonSR:
                     "lr_mult": graft_mult,
                     "weight_decay": float(weight_decay),
                     "is_muon": False,
+                }
+            )
+        if adam_sparse:
+            adam_pgs.append(
+                {
+                    "params": adam_sparse,
+                    "lr": eff_lr_sparse,
+                    "lr_mult": sparse_mult,
+                    "weight_decay": float(weight_decay),
+                    "is_muon": False,
+                    "is_sparse_bank": True,
                 }
             )
 
@@ -905,15 +923,22 @@ def _fast_linear(x: torch.Tensor, lin: nn.Linear, use_fp8: bool) -> torch.Tensor
 def _fast_self_attn(
     attn: nn.Module,
     q_in: torch.Tensor,
-    k_in: torch.Tensor,
-    v_in: torch.Tensor,
+    k_in: torch.Tensor | None,
+    v_in: torch.Tensor | None,
     position_ids: torch.Tensor,
     block_mask: Any,
     *,
     is_full: bool,
     use_fp8: bool,
-) -> torch.Tensor:
-    """Exact Inkling2Loop{Sliding,Full}Attention using unwrapped FlexAttention + 4-tap conv."""
+    ekv_k: torch.Tensor | None = None,
+    ekv_v: torch.Tensor | None = None,
+    ekv_scale_k: torch.Tensor | None = None,
+    ekv_scale_v: torch.Tensor | None = None,
+    reused_k_ctx: torch.Tensor | None = None,
+    reused_v_ctx: torch.Tensor | None = None,
+    ekv_p2_stage: nn.Module | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact Inkling2Loop{Sliding,Full}Attention + optional Engram-TALA KV cache sharing."""
     bsz, seq_len, _ = q_in.shape
     head_dim = int(attn.head_dim)
     num_heads = int(attn.num_heads)
@@ -923,25 +948,49 @@ def _fast_self_attn(
     q = _fast_linear(q_in, attn.q_proj.linear, use_fp8).view(bsz, seq_len, num_heads, head_dim)
     q = attn.q_proj.norm(q, position_ids).transpose(1, 2)
 
-    # K projection + 4-tap sconv + L2Clip
-    k = _fast_linear(k_in, attn.k_proj.linear, use_fp8)
-    if is_full:
-        k = _fast_dyn_short_conv_4tap(
-            k, k_in, attn.k_proj.sconv.static_weight, attn.k_proj.sconv.weight_proj, n_kv
-        )
+    # K projection + 4-tap sconv (or Pass-1 reuse!) + optional Engram-KV + Stage residual + L2Clip
+    if reused_k_ctx is not None:
+        k_ctx = reused_k_ctx
     else:
-        k = _fast_short_conv_4tap(k, attn.k_proj.sconv.conv1d.weight)
-    k = attn.k_proj.norm(k.view(bsz, seq_len, n_kv, head_dim)).transpose(1, 2)
+        assert k_in is not None
+        k_ctx = _fast_linear(k_in, attn.k_proj.linear, use_fp8)
+        if is_full:
+            k_ctx = _fast_dyn_short_conv_4tap(
+                k_ctx, k_in, attn.k_proj.sconv.static_weight, attn.k_proj.sconv.weight_proj, n_kv
+            )
+        else:
+            k_ctx = _fast_short_conv_4tap(k_ctx, attn.k_proj.sconv.conv1d.weight)
+    k_h = k_ctx.view(bsz, seq_len, n_kv, head_dim)
+    if ekv_k is not None:
+        ek_h = ekv_k.view(bsz, seq_len, n_kv, head_dim)
+        if ekv_scale_k is not None:
+            ek_h = ek_h * (1.0 + ekv_scale_k).to(dtype=ek_h.dtype).view(1, 1, n_kv, 1)
+        k_h = k_h + ek_h
+    if reused_k_ctx is not None and ekv_p2_stage is not None:
+        k_h = k_h + ekv_p2_stage.forward_k(q_in).view(bsz, seq_len, n_kv, head_dim)
+    k = attn.k_proj.norm(k_h).transpose(1, 2)
 
-    # V projection + 4-tap sconv + RMSNorm
-    v = _fast_linear(v_in, attn.v_proj.linear, use_fp8)
-    if is_full:
-        v = _fast_dyn_short_conv_4tap(
-            v, v_in, attn.v_proj.sconv.static_weight, attn.v_proj.sconv.weight_proj, n_kv
-        )
+    # V projection + 4-tap sconv (or Pass-1 reuse!) + optional Engram-KV + Stage residual + RMSNorm
+    if reused_v_ctx is not None:
+        v_ctx = reused_v_ctx
     else:
-        v = _fast_short_conv_4tap(v, attn.v_proj.sconv.conv1d.weight)
-    v = attn.v_proj.norm(v.view(bsz, seq_len, n_kv, head_dim)).transpose(1, 2)
+        assert v_in is not None
+        v_ctx = _fast_linear(v_in, attn.v_proj.linear, use_fp8)
+        if is_full:
+            v_ctx = _fast_dyn_short_conv_4tap(
+                v_ctx, v_in, attn.v_proj.sconv.static_weight, attn.v_proj.sconv.weight_proj, n_kv
+            )
+        else:
+            v_ctx = _fast_short_conv_4tap(v_ctx, attn.v_proj.sconv.conv1d.weight)
+    v_h = v_ctx.view(bsz, seq_len, n_kv, head_dim)
+    if ekv_v is not None:
+        ev_h = ekv_v.view(bsz, seq_len, n_kv, head_dim)
+        if ekv_scale_v is not None:
+            ev_h = ev_h * (1.0 + ekv_scale_v).to(dtype=ev_h.dtype).view(1, 1, n_kv, 1)
+        v_h = v_h + ev_h
+    if reused_v_ctx is not None and ekv_p2_stage is not None:
+        v_h = v_h + ekv_p2_stage.forward_v(q_in).view(bsz, seq_len, n_kv, head_dim)
+    v = attn.v_proj.norm(v_h).transpose(1, 2)
 
     # Relative position bias logits [B, H, T, rel_extent] directly indexed in FlexAttention score_mod!
     # Transpose tiny [B, T, H, 16] BEFORE matmul (avoids transposing 201 MB [B, T, H, 1024] after!).
@@ -972,7 +1021,7 @@ def _fast_self_attn(
     # Gated output projection
     o_gate = torch.sigmoid(_fast_linear(q_in, attn.o_proj.gate_proj, use_fp8).float())
     out = (out.float() * o_gate).to(out.dtype)
-    return _fast_linear(out, attn.o_proj.linear, use_fp8)
+    return _fast_linear(out, attn.o_proj.linear, use_fp8), k_ctx, v_ctx
 
 
 def _fast_moe_with_hub(
@@ -1057,6 +1106,7 @@ class _CompiledLayerBlock(nn.Module):
         engram: nn.Module | None,
         ple: nn.Module | None,
         engram_ple: nn.Module | None = None,
+        ekv_p2_stage: nn.Module | None = None,
         use_fp8: bool = False,
     ) -> None:
         super().__init__()
@@ -1066,6 +1116,7 @@ class _CompiledLayerBlock(nn.Module):
         self.engram = engram
         self.ple = ple
         self.engram_ple = engram_ple
+        self.ekv_p2_stage = ekv_p2_stage
         self.use_fp8 = use_fp8
 
     def forward(
@@ -1086,7 +1137,14 @@ class _CompiledLayerBlock(nn.Module):
         normed_prev_blocks: torch.Tensor | None,
         prev_hidden: torch.Tensor | None,
         msg_query_row: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ekv_k: torch.Tensor | None = None,
+        ekv_v: torch.Tensor | None = None,
+        ekv_scale_k: torch.Tensor | None = None,
+        ekv_scale_v: torch.Tensor | None = None,
+        reused_k_ctx: torch.Tensor | None = None,
+        reused_v_ctx: torch.Tensor | None = None,
+        save_kv_ctx: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
         layer = self.layer
         dtype = hidden_states.dtype
         block_residual = hidden_states
@@ -1104,27 +1162,37 @@ class _CompiledLayerBlock(nn.Module):
             else:
                 attn_in = ar_out[0]
 
-        # 2. Optional fused MessageAttentionResidual + 4x MessageGate (passes 1 & 2 only!)
+        # 2. Optional fused MessageAttentionResidual + MessageGates (passes 1 & 2 only; skips k/v gates on Pass-2 reuse!)
         mlp_msg: torch.Tensor | None = None
+        k_in: torch.Tensor | None
+        v_in: torch.Tensor | None
         if normed_prev_blocks is not None and prev_hidden is not None and msg_query_row is not None:
             messages = _fast_message_attn_res(normed_prev_blocks, prev_hidden, msg_query_row)
             q_msg, k_msg, v_msg, mlp_msg = messages.unbind(-2)
             if self.is_full:
                 q_f = q_h.float()
-                k_f = k_h.float()
-                v_f = v_h.float()
                 q_h = _fast_message_gate(layer.q_message_gate, q_f, _unweighted_rmsnorm_f32(q_f), q_msg)
-                k_h = _fast_message_gate(layer.k_message_gate, k_f, _unweighted_rmsnorm_f32(k_f), k_msg)
-                v_h = _fast_message_gate(layer.v_message_gate, v_f, _unweighted_rmsnorm_f32(v_f), v_msg)
                 q_in = layer.q_input_layernorm(q_h).to(dtype)
-                k_in = layer.k_input_layernorm(k_h).to(dtype)
-                v_in = layer.v_input_layernorm(v_h).to(dtype)
+                if reused_k_ctx is None:
+                    k_f = k_h.float()
+                    v_f = v_h.float()
+                    k_h = _fast_message_gate(layer.k_message_gate, k_f, _unweighted_rmsnorm_f32(k_f), k_msg)
+                    v_h = _fast_message_gate(layer.v_message_gate, v_f, _unweighted_rmsnorm_f32(v_f), v_msg)
+                    k_in = layer.k_input_layernorm(k_h).to(dtype)
+                    v_in = layer.v_input_layernorm(v_h).to(dtype)
+                else:
+                    k_in = None
+                    v_in = None
             else:
                 a_f = attn_in.float()
                 a_n = _unweighted_rmsnorm_f32(a_f)
                 q_in = layer.input_layernorm(_fast_message_gate(layer.q_message_gate, a_f, a_n, q_msg)).to(dtype)
-                k_in = layer.input_layernorm(_fast_message_gate(layer.k_message_gate, a_f, a_n, k_msg)).to(dtype)
-                v_in = layer.input_layernorm(_fast_message_gate(layer.v_message_gate, a_f, a_n, v_msg)).to(dtype)
+                if reused_k_ctx is None:
+                    k_in = layer.input_layernorm(_fast_message_gate(layer.k_message_gate, a_f, a_n, k_msg)).to(dtype)
+                    v_in = layer.input_layernorm(_fast_message_gate(layer.v_message_gate, a_f, a_n, v_msg)).to(dtype)
+                else:
+                    k_in = None
+                    v_in = None
         else:
             if self.is_full:
                 q_in = layer.q_input_layernorm(q_h).to(dtype)
@@ -1133,8 +1201,8 @@ class _CompiledLayerBlock(nn.Module):
             else:
                 q_in = k_in = v_in = layer.input_layernorm(attn_in).to(dtype)
 
-        # 3. Self-Attention + post_attention_convolution
-        attn_out = _fast_self_attn(
+        # 3. Self-Attention + optional Engram-TALA KV sharing + post_attention_convolution
+        attn_out, k_ctx, v_ctx = _fast_self_attn(
             layer.self_attn,
             q_in,
             k_in,
@@ -1143,6 +1211,13 @@ class _CompiledLayerBlock(nn.Module):
             block_mask,
             is_full=self.is_full,
             use_fp8=self.use_fp8,
+            ekv_k=ekv_k,
+            ekv_v=ekv_v,
+            ekv_scale_k=ekv_scale_k,
+            ekv_scale_v=ekv_scale_v,
+            reused_k_ctx=reused_k_ctx,
+            reused_v_ctx=reused_v_ctx,
+            ekv_p2_stage=self.ekv_p2_stage,
         )
         attn_out = _fast_short_conv_4tap(attn_out, layer.post_attention_convolution.conv1d.weight)
 
@@ -1185,6 +1260,8 @@ class _CompiledLayerBlock(nn.Module):
         if alpha_x0_l is not None and x0 is not None:
             out = out + alpha_x0_l.to(dtype=dtype) * x0
 
+        if save_kv_ctx:
+            return out, sel_experts, k_ctx, v_ctx
         return out, sel_experts
 
 
@@ -1243,6 +1320,7 @@ class FastGraftedInkling2Engine:
 
         # Build stateless layer wrappers (referencing exact existing modules/parameters!)
         self._blocks: list[Any] = []
+        ekv_stages = getattr(model, "ekv_p2_stage", None)
         for li in range(self.n_layers):
             layer = self.base.model.layers[li]
             is_full = self.cfg.layer_types[li] != "hybrid_sliding"
@@ -1250,6 +1328,11 @@ class FastGraftedInkling2Engine:
             eg = model.engrams[model.engram_sites_map[li]] if li in model.engram_sites_map else None
             ple = model.ples[li] if self.gcfg.enable_ple else None
             ep_l = model.ep_layers[li] if getattr(self.gcfg, "enable_engram_ple", False) else None
+            p2_st = (
+                ekv_stages[li - self.core_s]
+                if (ekv_stages is not None and len(ekv_stages) > 0 and self.core_s <= li < self.core_e)
+                else None
+            )
             blk = _CompiledLayerBlock(
                 layer,
                 is_full=is_full,
@@ -1257,6 +1340,7 @@ class FastGraftedInkling2Engine:
                 engram=eg,
                 ple=ple,
                 engram_ple=ep_l,
+                ekv_p2_stage=p2_st,
                 use_fp8=self.use_fp8_linear,
             )
             self._blocks.append(torch.compile(blk) if compile_layers else blk)
@@ -1264,6 +1348,11 @@ class FastGraftedInkling2Engine:
             torch.compile(model.ep_bank)
             if (compile_layers and getattr(model, "ep_bank", None) is not None)
             else getattr(model, "ep_bank", None)
+        )
+        self._ekv_bank_fn = (
+            torch.compile(model.ekv_bank)
+            if (compile_layers and getattr(model, "ekv_bank", None) is not None)
+            else getattr(model, "ekv_bank", None)
         )
 
         # Compiled zero-sync chunked vocab + copy-pointer slice op!
@@ -1343,13 +1432,21 @@ class FastGraftedInkling2Engine:
         prev_hidden: torch.Tensor | None,
         msg_query_row: torch.Tensor | None,
         is_train: bool,
-    ) -> torch.Tensor:
+        *,
+        ekv_k: torch.Tensor | None = None,
+        ekv_v: torch.Tensor | None = None,
+        ekv_scale_k: torch.Tensor | None = None,
+        ekv_scale_v: torch.Tensor | None = None,
+        reused_k_ctx: torch.Tensor | None = None,
+        reused_v_ctx: torch.Tensor | None = None,
+        save_kv_ctx: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         blk = self._blocks[li]
         do_ckpt = is_train and (eff_idx in self._ckpt_set) and torch.is_grad_enabled()
 
         if do_ckpt:
             use_sac = self.ckpt_mode == "sac"
-            # Wrap non-tensor block_mask via closure (checkpoint only takes tensors/primitives cleanly)
+            # Wrap non-tensor block_mask & save_kv_ctx via closure (checkpoint only takes tensors cleanly)
             def _run(
                 _h: torch.Tensor,
                 _nb: torch.Tensor,
@@ -1366,13 +1463,41 @@ class FastGraftedInkling2Engine:
                 _npb: torch.Tensor | None,
                 _ph: torch.Tensor | None,
                 _mq: torch.Tensor | None,
-            ) -> tuple[torch.Tensor, torch.Tensor]:
+                _ekvk: torch.Tensor | None,
+                _ekvv: torch.Tensor | None,
+                _esk: torch.Tensor | None,
+                _esv: torch.Tensor | None,
+                _rk: torch.Tensor | None,
+                _rv: torch.Tensor | None,
+            ) -> tuple[torch.Tensor, ...]:
                 return blk(
-                    _h, _nb, _pos, block_mask, _x0, _ax0, _pb, _ple, _hbi, _htri, _hsk, _eb, _epb, _npb, _ph, _mq
+                    _h,
+                    _nb,
+                    _pos,
+                    block_mask,
+                    _x0,
+                    _ax0,
+                    _pb,
+                    _ple,
+                    _hbi,
+                    _htri,
+                    _hsk,
+                    _eb,
+                    _epb,
+                    _npb,
+                    _ph,
+                    _mq,
+                    _ekvk,
+                    _ekvv,
+                    _esk,
+                    _esv,
+                    _rk,
+                    _rv,
+                    save_kv_ctx,
                 )
 
             if use_sac:
-                out, sel = checkpoint(
+                res = checkpoint(
                     _run,
                     h,
                     normed_blocks,
@@ -1389,11 +1514,17 @@ class FastGraftedInkling2Engine:
                     normed_prev_blocks,
                     prev_hidden,
                     msg_query_row,
+                    ekv_k,
+                    ekv_v,
+                    ekv_scale_k,
+                    ekv_scale_v,
+                    reused_k_ctx,
+                    reused_v_ctx,
                     use_reentrant=False,
                     context_fn=lambda: create_selective_checkpoint_contexts(_sac_policy),
                 )
             else:
-                out, sel = checkpoint(
+                res = checkpoint(
                     _run,
                     h,
                     normed_blocks,
@@ -1410,10 +1541,16 @@ class FastGraftedInkling2Engine:
                     normed_prev_blocks,
                     prev_hidden,
                     msg_query_row,
+                    ekv_k,
+                    ekv_v,
+                    ekv_scale_k,
+                    ekv_scale_v,
+                    reused_k_ctx,
+                    reused_v_ctx,
                     use_reentrant=False,
                 )
         else:
-            out, sel = blk(
+            res = blk(
                 h,
                 normed_blocks,
                 position_ids,
@@ -1430,12 +1567,24 @@ class FastGraftedInkling2Engine:
                 normed_prev_blocks,
                 prev_hidden,
                 msg_query_row,
+                ekv_k,
+                ekv_v,
+                ekv_scale_k,
+                ekv_scale_v,
+                reused_k_ctx,
+                reused_v_ctx,
+                save_kv_ctx,
             )
+
+        out = res[0]
+        sel = res[1]
+        k_ctx_out = res[2] if save_kv_ctx else None
+        v_ctx_out = res[3] if save_kv_ctx else None
 
         if is_train:
             with torch.no_grad():
                 self.router_counts[li] += sel.to(torch.float64)
-        return out
+        return out, k_ctx_out, v_ctx_out
 
     def forward_hidden(
         self,
@@ -1449,14 +1598,16 @@ class FastGraftedInkling2Engine:
         pos = self._get_pos(seq_len)
         bmask = _get_causal_block_mask(seq_len, input_ids.device)
 
-        # Precompute Engram hashes, PLE ids, or Shared Multi-Order Engram-PLE Bank ONCE at input!
-        h_bi = h_tri = h_skip = ple_ids = e_bank = None
+        # Precompute Engram hashes, PLE ids, Shared Engram-PLE, or Shared Engram-KV Bank ONCE at input!
+        h_bi = h_tri = h_skip = ple_ids = e_bank = e_kv_bank = None
         if self.gcfg.enable_engrams:
             h_bi, h_tri, h_skip = _compute_engram_hashes(input_ids, self.gcfg.engram_buckets)
         if self.gcfg.enable_ple:
             ple_ids = input_ids.to(torch.int64) & (self.gcfg.ple_buckets - 1)
         if self._ep_bank_fn is not None:
             e_bank = self._ep_bank_fn(input_ids)
+        if self._ekv_bank_fn is not None:
+            e_kv_bank = self._ekv_bank_fn(input_ids)
 
         # Direct embed_tokens lookup (bypassing any hooks!)
         x0 = self.base.model.embed_tokens.embed_norm(F.embedding(input_ids, self.base.model.embed_tokens.weight))
@@ -1467,6 +1618,11 @@ class FastGraftedInkling2Engine:
         alpha_x0 = self.model.alpha_x0
         loop_rb = self.model.loop_router_bias
         ep_pb_all = getattr(self.model, "ep_pass_bias", None)
+        ekv_sk_all = getattr(self.model, "ekv_pass_scale_k", None)
+        ekv_sv_all = getattr(self.model, "ekv_pass_scale_v", None)
+        share_p2 = bool(
+            getattr(self.gcfg, "enable_engram_kv", False) and getattr(self.gcfg, "engram_kv_share_pass2", True)
+        )
         msg_q = self.base.model.message_input.query
         h_pass0: torch.Tensor | None = None
         eff_idx = 0
@@ -1474,9 +1630,29 @@ class FastGraftedInkling2Engine:
         # 1. Pre-loop layers [0 .. core_s)
         for li in range(self.core_s):
             ax = alpha_x0[li] if alpha_x0 is not None else None
-            new_h = self._call_layer(
-                eff_idx, li, h, normed_blocks, pos, bmask, x0, ax, None, ple_ids, h_bi, h_tri, h_skip,
-                e_bank, None, None, None, None, is_train,
+            ek_l, ev_l = self.model.ekv_projs[li](e_kv_bank) if e_kv_bank is not None else (None, None)
+            new_h, _, _ = self._call_layer(
+                eff_idx,
+                li,
+                h,
+                normed_blocks,
+                pos,
+                bmask,
+                x0,
+                ax,
+                None,
+                ple_ids,
+                h_bi,
+                h_tri,
+                h_skip,
+                e_bank,
+                None,
+                None,
+                None,
+                None,
+                is_train,
+                ekv_k=ek_l,
+                ekv_v=ev_l,
             )
             if self.base.model.layers[li].is_block_boundary:
                 normed_blocks = torch.cat([normed_blocks, _unweighted_rmsnorm(h, out_dtype=nb_dtype).unsqueeze(-2)], dim=-2)
@@ -1486,14 +1662,47 @@ class FastGraftedInkling2Engine:
         pre_loop_h, pre_loop_nb = h, normed_blocks
         num_pre_blocks = pre_loop_nb.shape[-2]
 
+        # Precompute Core Engram-KV projections ONCE per physical core layer (reused across passes 0/1/2!)
+        n_core = self.core_e - self.core_s
+        core_ekv: list[tuple[torch.Tensor | None, torch.Tensor | None]] = (
+            [self.model.ekv_projs[li](e_kv_bank) for li in range(self.core_s, self.core_e)]
+            if e_kv_bank is not None
+            else [(None, None)] * n_core
+        )
+        p1_kv_ctx: list[tuple[torch.Tensor | None, torch.Tensor | None]] = [(None, None)] * n_core
+
         # 2. Loop Pass 0 [core_s .. core_e)
-        for li in range(self.core_s, self.core_e):
+        for ll_idx, li in enumerate(range(self.core_s, self.core_e)):
             ax = alpha_x0[li] if alpha_x0 is not None else None
-            pb = loop_rb[0, li - self.core_s] if loop_rb is not None else None
-            ep_pb = ep_pb_all[0, li - self.core_s] if ep_pb_all is not None else None
-            new_h = self._call_layer(
-                eff_idx, li, h, normed_blocks, pos, bmask, x0, ax, pb, ple_ids, h_bi, h_tri, h_skip,
-                e_bank, ep_pb, None, None, None, is_train,
+            pb = loop_rb[0, ll_idx] if loop_rb is not None else None
+            ep_pb = ep_pb_all[0, ll_idx] if ep_pb_all is not None else None
+            ek_l, ev_l = core_ekv[ll_idx]
+            esk = ekv_sk_all[0, ll_idx] if ekv_sk_all is not None else None
+            esv = ekv_sv_all[0, ll_idx] if ekv_sv_all is not None else None
+            new_h, _, _ = self._call_layer(
+                eff_idx,
+                li,
+                h,
+                normed_blocks,
+                pos,
+                bmask,
+                x0,
+                ax,
+                pb,
+                ple_ids,
+                h_bi,
+                h_tri,
+                h_skip,
+                e_bank,
+                ep_pb,
+                None,
+                None,
+                None,
+                is_train,
+                ekv_k=ek_l,
+                ekv_v=ev_l,
+                ekv_scale_k=esk,
+                ekv_scale_v=esv,
             )
             if li == self.core_e - 1:
                 h_pass0 = new_h
@@ -1507,14 +1716,46 @@ class FastGraftedInkling2Engine:
             normed_prev_blocks = normed_blocks[..., num_pre_blocks + 1 :, :]
             prev_h = h
             h, normed_blocks = pre_loop_h, pre_loop_nb
+            want_save_kv = bool(share_p2 and p_idx == 1 and active_passes >= 3)
+            want_reuse_kv = bool(share_p2 and p_idx >= 2)
             for ll_idx, li in enumerate(range(self.core_s, self.core_e)):
                 ax = alpha_x0[li] if alpha_x0 is not None else None
                 pb = loop_rb[p_idx, ll_idx] if loop_rb is not None else None
                 ep_pb = ep_pb_all[p_idx, ll_idx] if ep_pb_all is not None else None
-                new_h = self._call_layer(
-                    eff_idx, li, h, normed_blocks, pos, bmask, x0, ax, pb, ple_ids, h_bi, h_tri, h_skip,
-                    e_bank, ep_pb, normed_prev_blocks, prev_h, msg_q[ll_idx], is_train,
+                ek_l, ev_l = core_ekv[ll_idx]
+                esk = ekv_sk_all[p_idx, ll_idx] if ekv_sk_all is not None else None
+                esv = ekv_sv_all[p_idx, ll_idx] if ekv_sv_all is not None else None
+                rk, rv = p1_kv_ctx[ll_idx] if want_reuse_kv else (None, None)
+                new_h, k_saved, v_saved = self._call_layer(
+                    eff_idx,
+                    li,
+                    h,
+                    normed_blocks,
+                    pos,
+                    bmask,
+                    x0,
+                    ax,
+                    pb,
+                    ple_ids,
+                    h_bi,
+                    h_tri,
+                    h_skip,
+                    e_bank,
+                    ep_pb,
+                    normed_prev_blocks,
+                    prev_h,
+                    msg_q[ll_idx],
+                    is_train,
+                    ekv_k=ek_l,
+                    ekv_v=ev_l,
+                    ekv_scale_k=esk,
+                    ekv_scale_v=esv,
+                    reused_k_ctx=rk,
+                    reused_v_ctx=rv,
+                    save_kv_ctx=want_save_kv,
                 )
+                if want_save_kv:
+                    p1_kv_ctx[ll_idx] = (k_saved, v_saved)
                 if self.base.model.layers[li].is_block_boundary:
                     normed_blocks = torch.cat([normed_blocks, _unweighted_rmsnorm(h, out_dtype=nb_dtype).unsqueeze(-2)], dim=-2)
                 h = new_h
@@ -1523,9 +1764,29 @@ class FastGraftedInkling2Engine:
         # 4. Post-loop layers [core_e .. n_layers)
         for li in range(self.core_e, self.n_layers):
             ax = alpha_x0[li] if alpha_x0 is not None else None
-            new_h = self._call_layer(
-                eff_idx, li, h, normed_blocks, pos, bmask, x0, ax, None, ple_ids, h_bi, h_tri, h_skip,
-                e_bank, None, None, None, None, is_train,
+            ek_l, ev_l = self.model.ekv_projs[li](e_kv_bank) if e_kv_bank is not None else (None, None)
+            new_h, _, _ = self._call_layer(
+                eff_idx,
+                li,
+                h,
+                normed_blocks,
+                pos,
+                bmask,
+                x0,
+                ax,
+                None,
+                ple_ids,
+                h_bi,
+                h_tri,
+                h_skip,
+                e_bank,
+                None,
+                None,
+                None,
+                None,
+                is_train,
+                ekv_k=ek_l,
+                ekv_v=ev_l,
             )
             if li == self.n_layers - 1 and self.model.alpha_backout is not None and h_pass0 is not None:
                 new_h = new_h - self.model.alpha_backout[0].to(dtype=new_h.dtype) * h_pass0
@@ -1736,8 +1997,73 @@ def compute_inkling2_exact_flops_per_token(
         legacy_engram_p = eff_sites * (3 * eg_d_head * d_model + d_model * d_model)
 
     lm_head_p = d_model * vocab
-    active_matmul_params = n_eff * per_layer_active + msg_gate_layers * msg_gate_p + legacy_engram_p + lm_head_p
+    ekv_delta_p = 0
+    if getattr(gcfg, "enable_engram_kv", False):
+        d_kv = n_kv * head_dim
+        ekv_d_bank = 4 * int(getattr(gcfg, "engram_kv_d_head", 64))
+        # Computed ONCE per physical layer (reused across all passes!)
+        ekv_delta_p += n_layers * (2 * ekv_d_bank * d_kv)
+        if getattr(gcfg, "engram_kv_share_pass2", True) and n_passes >= 3:
+            n_shared = (n_passes - 2) * (core_e - core_s)
+            # Skips k_proj, v_proj, k_message_gate, v_message_gate on Pass >= 2!
+            skipped_kv_proj = 2 * d_model * d_kv
+            skipped_kv_mgate = 2 * (2 * d_model * int(cfg.loop_gate_rank) + 2 * int(cfg.loop_gate_rank) * d_model)
+            ekv_delta_p -= n_shared * (skipped_kv_proj + skipped_kv_mgate)
+            stage_rank = int(getattr(gcfg, "engram_kv_stage_rank", 64))
+            if stage_rank > 0:
+                ekv_delta_p += n_shared * 2 * (d_model * stage_rank + stage_rank * d_kv)
+
+    active_matmul_params = n_eff * per_layer_active + msg_gate_layers * msg_gate_p + legacy_engram_p + lm_head_p + ekv_delta_p
 
     # 6 * active_matmul_params + 12 * n_eff * n_heads * head_dim * (seq_len / 2 causal)
     attn_score_flops = 6.0 * n_eff * n_heads * head_dim * float(seq_len)
     return 6.0 * float(active_matmul_params) + attn_score_flops
+
+
+def compute_inkling2_kv_bytes_per_token(cfg: Any, gcfg: Any, *, dtype_bytes: int = 2) -> dict[str, float]:
+    """Compute exact per-token serving KV-cache footprint (total, core, and long-context full-attn)."""
+    n_layers = int(cfg.num_hidden_layers)
+    core_s = int(cfg.loop_layer_index_start)
+    core_e = int(cfg.loop_layer_index_end)
+    n_core = core_e - core_s
+    n_passes = int(cfg.loop_num_passes)
+    n_eff = n_layers + (n_passes - 1) * n_core
+    d_kv = int(cfg.num_key_value_heads) * int(cfg.head_dim)
+    bytes_per_eff_layer = 2 * d_kv * dtype_bytes
+
+    base_total = n_eff * bytes_per_eff_layer
+    base_core = n_passes * n_core * bytes_per_eff_layer
+
+    layer_types = getattr(cfg, "layer_types", None)
+    if layer_types is not None:
+        n_full_core = sum(1 for i in range(core_s, core_e) if layer_types[i] != "hybrid_sliding")
+        n_full_noncore = sum(1 for i in range(n_layers) if not (core_s <= i < core_e) and layer_types[i] != "hybrid_sliding")
+    else:
+        n_full_core = 2
+        n_full_noncore = 0
+    base_full = (n_full_noncore + n_passes * n_full_core) * bytes_per_eff_layer
+
+    if getattr(gcfg, "enable_engram_kv", False) and getattr(gcfg, "engram_kv_share_pass2", True) and n_passes >= 3:
+        n_shared_passes = n_passes - 2
+        stage_r = int(getattr(gcfg, "engram_kv_stage_rank", 64))
+        ekv_bank_b = 4 * int(getattr(gcfg, "engram_kv_d_head", 64)) * dtype_bytes
+        stage_layer_b = 2 * stage_r * dtype_bytes
+        saved_total = n_shared_passes * n_core * (bytes_per_eff_layer - stage_layer_b)
+        saved_full = n_shared_passes * n_full_core * (bytes_per_eff_layer - stage_layer_b)
+        # Note: ekv_bank_b (512 B/tok) can even be 0 B if recomputed O(1) from token IDs; report conservative cached value
+        total_b = base_total - saved_total + ekv_bank_b
+        core_b = base_core - saved_total + ekv_bank_b
+        full_b = base_full - saved_full + ekv_bank_b
+    else:
+        total_b = base_total
+        core_b = base_core
+        full_b = base_full
+
+    return {
+        "baseline_kv_bytes_per_tok": float(base_total),
+        "kv_bytes_per_tok": float(total_b),
+        "kv_savings_pct": round((1.0 - total_b / max(1.0, float(base_total))) * 100.0, 2),
+        "core_kv_savings_pct": round((1.0 - core_b / max(1.0, float(base_core))) * 100.0, 2),
+        "full_attn_kv_bytes_per_tok": float(full_b),
+        "full_attn_kv_savings_pct": round((1.0 - full_b / max(1.0, float(base_full))) * 100.0, 2) if base_full > 0 else 0.0,
+    }

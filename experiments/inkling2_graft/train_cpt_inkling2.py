@@ -39,6 +39,7 @@ from experiments.inkling2_graft.fast_inkling2 import (
     FusedPolarExpressNorMuonSR,
     FusedStochasticBF16FactoredAdamW,
     compute_inkling2_exact_flops_per_token,
+    compute_inkling2_kv_bytes_per_token,
 )
 from experiments.inkling2_graft.modeling_osai_inkling2_graft import OSAIInkling2GraftedForCausalLM
 
@@ -747,6 +748,11 @@ def main() -> None:
     ap.add_argument("--engram-ple", action="store_true")
     ap.add_argument("--engram-ple-d-head", type=int, default=64)
     ap.add_argument("--engram-ple-d-ple", type=int, default=64)
+    ap.add_argument("--engram-kv", action="store_true")
+    ap.add_argument("--engram-kv-d-head", type=int, default=64)
+    ap.add_argument("--engram-kv-stage-rank", type=int, default=64)
+    ap.add_argument("--engram-kv-no-share-p2", action="store_true")
+    ap.add_argument("--lr-sparse-bank", type=float, default=3.0e-4)
     ap.add_argument("--loop-schedule", choices=("fixed", "progressive"), default="fixed")
     ap.add_argument("--loop-r2-frac", type=float, default=0.70)
     ap.add_argument("--loop-r3-anchor-every", type=int, default=8)
@@ -825,6 +831,10 @@ def main() -> None:
         upgrade_to_engram_ple=args.engram_ple,
         engram_ple_d_head=args.engram_ple_d_head,
         engram_ple_d_ple=args.engram_ple_d_ple,
+        upgrade_to_engram_kv=args.engram_kv,
+        engram_kv_d_head=args.engram_kv_d_head,
+        engram_kv_stage_rank=args.engram_kv_stage_rank,
+        engram_kv_share_pass2=not args.engram_kv_no_share_p2,
     )
     n_base = sum(p.numel() for p in model.base_parameters())
     n_graft = sum(p.numel() for p in model.graft_parameters())
@@ -834,6 +844,7 @@ def main() -> None:
         for r in range(1, full_passes + 1)
     }
     flops_per_tok = flops_per_tok_by_r[full_passes]
+    kv_stats = compute_inkling2_kv_bytes_per_token(model.base.config, model.graft_cfg)
 
     engine = FastGraftedInkling2Engine(
         model,
@@ -851,6 +862,7 @@ def main() -> None:
             model,
             lr_base=args.lr_base,
             lr_graft=args.lr_graft,
+            lr_sparse_bank=args.lr_sparse_bank,
             weight_decay=args.weight_decay,
             muon_beta1=args.muon_beta1,
             muon_beta2=0.95,
@@ -863,8 +875,8 @@ def main() -> None:
         )
         opt_desc = (
             f"FusedPolarExpressNorMuonSR(muon={opt.n_muon_params / 1e9:.3f}B, "
-            f"adam={opt.n_adam_params / 1e9:.3f}B, ns={args.muon_ns_steps}, "
-            f"rms={args.muon_rms_target}, cwd={args.cautious_wd})"
+            f"adam={opt.n_adam_params / 1e9:.3f}B, lr_sparse={args.lr_sparse_bank:.1e}, "
+            f"ns={args.muon_ns_steps}, rms={args.muon_rms_target}, cwd={args.cautious_wd})"
         )
     else:
         pgs: list[dict[str, Any]] = [
@@ -894,7 +906,10 @@ def main() -> None:
         f"(base={n_base / 1e9:.3f}B + graft={n_graft / 1e6:.2f}M) | {flops_per_tok / 1e9:.2f} GFLOPs/tok (R={full_passes}) ===\n"
         f"  steps={total_steps} | tok/step={toks_per_step:,} (B={args.micro_bs} x ga={args.grad_accum} x T={args.seq_len}) | "
         f"target={total_steps * toks_per_step / 1e6:.2f}M tok | ckpt={args.ckpt_mode}({args.ckpt_fraction}) | "
-        f"fp8_linear={args.fp8_linear} | data={args.data_mode} | loop={args.loop_schedule}"
+        f"fp8_linear={args.fp8_linear} | engram_kv={model.graft_cfg.enable_engram_kv}"
+        f"(p2_share={model.graft_cfg.engram_kv_share_pass2}, r={model.graft_cfg.engram_kv_stage_rank}, "
+        f"kv={kv_stats['kv_bytes_per_tok'] / 1024:.1f}KB/tok [{-kv_stats['kv_savings_pct']:+.1f}%]) | "
+        f"data={args.data_mode} | loop={args.loop_schedule}"
         f"(r2_frac={args.loop_r2_frac}, anc={args.loop_r3_anchor_every}) | swa_start={swa_start_step}\n"
         f"  opt={opt_desc}",
         flush=True,
@@ -1182,6 +1197,11 @@ def main() -> None:
         "ckpt_fraction": args.ckpt_fraction,
         "fp8_linear": args.fp8_linear,
         "engram_ple": bool(model.graft_cfg.enable_engram_ple),
+        "engram_kv": bool(model.graft_cfg.enable_engram_kv),
+        "engram_kv_share_pass2": bool(model.graft_cfg.engram_kv_share_pass2),
+        "engram_kv_stage_rank": int(model.graft_cfg.engram_kv_stage_rank),
+        "lr_sparse_bank": float(args.lr_sparse_bank),
+        **kv_stats,
         "data_mode": args.data_mode,
         "goldilocks_top_frac": args.goldilocks_top_frac,
         "iclm_frac": args.iclm_frac,

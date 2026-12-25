@@ -51,6 +51,12 @@ class OSAIGraftConfig:
     engram_ple_ngram_buckets: int = 65536
     engram_ple_d_head: int = 64
     engram_ple_d_ple: int = 64
+    enable_engram_kv: bool = False
+    engram_kv_uni_buckets: int = 32768
+    engram_kv_ngram_buckets: int = 65536
+    engram_kv_d_head: int = 64
+    engram_kv_stage_rank: int = 64
+    engram_kv_share_pass2: bool = True
     enable_loop_moe_bias: bool = True
     enable_x0_backout: bool = True
     enable_ouro_exit: bool = True
@@ -202,6 +208,55 @@ class PerLayerEngramPLE(nn.Module):
         return self.up_proj((e_l * g).to(dtype=self.up_proj.weight.dtype))
 
 
+class PerLayerEngramKVProj(nn.Module):
+    """Per-physical-layer zero-init projector from Shared Multi-Order Engram-KV bank into `(K, V)`.
+
+    Computed ONCE per physical layer (reused across all loop passes via per-KV-head pass scales)
+    and added directly before Inkling-2's NoPE `k_proj.norm` (L2Clip) and `v_proj.norm` (RMSNorm).
+    Zero-init weights guarantee exact 0.0000 step-0 shock on Preamble, Coda, Pass 0, and Pass 1.
+    """
+
+    def __init__(self, d_bank: int = 256, d_kv: int = 1024) -> None:
+        super().__init__()
+        self.d_bank = int(d_bank)
+        self.d_kv = int(d_kv)
+        self.k_proj = nn.Linear(self.d_bank, self.d_kv, bias=False)
+        self.v_proj = nn.Linear(self.d_bank, self.d_kv, bias=False)
+        nn.init.zeros_(self.k_proj.weight)
+        nn.init.zeros_(self.v_proj.weight)
+
+    def forward(self, e_kv_bank: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.k_proj(e_kv_bank), self.v_proj(e_kv_bank)
+
+
+class Pass2KVStageResidual(nn.Module):
+    """Compact rank-`r` Pass-2 KV stage residual (`d_model -> r -> d_kv`) for Engram-TALA KV sharing.
+
+    Replaces Pass 2's full `k_proj`/`v_proj`/`sconv`/`k,v_message_gate` (`70.8M` active params/tok)
+    with a low-rank residual conditioned on Pass 2's already-normalized `q_in`, saving `-23.4%` total
+    KV cache (`-31%` Core & long-context Full-Attn KV) and `-1.72%` net active FLOPs/token.
+    Zero-init `*_up` gives exact Pass-1 K/V reuse at step 0 with immediate step-1 gradients.
+    """
+
+    def __init__(self, d_model: int = 2304, d_kv: int = 1024, rank: int = 64) -> None:
+        super().__init__()
+        self.rank = int(rank)
+        self.k_down = nn.Linear(d_model, self.rank, bias=False)
+        self.k_up = nn.Linear(self.rank, d_kv, bias=False)
+        self.v_down = nn.Linear(d_model, self.rank, bias=False)
+        self.v_up = nn.Linear(self.rank, d_kv, bias=False)
+        nn.init.normal_(self.k_down.weight, std=0.02)
+        nn.init.normal_(self.v_down.weight, std=0.02)
+        nn.init.zeros_(self.k_up.weight)
+        nn.init.zeros_(self.v_up.weight)
+
+    def forward_k(self, q_in: torch.Tensor) -> torch.Tensor:
+        return self.k_up(F.silu(self.k_down(q_in)))
+
+    def forward_v(self, q_in: torch.Tensor) -> torch.Tensor:
+        return self.v_up(F.silu(self.v_down(q_in)))
+
+
 class UnifiedCopyPointerHead(nn.Module):
     """RFC-0002 D1: Unified [V + T] Vocab + Copy-Pointer Head with Half-Shifted Keys & Learned Offset."""
 
@@ -336,6 +391,44 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
             else None
         )
 
+        # 3c. Engram-TALA: Cross-Pass Shared Multi-Order Engram-KV Cache + Pass-2 KV Sharing!
+        n_kv_heads = int(cfg.num_key_value_heads)
+        head_dim = int(cfg.head_dim)
+        d_kv = n_kv_heads * head_dim
+        self.ekv_bank: SharedMultiOrderEngramBank | None = (
+            SharedMultiOrderEngramBank(
+                uni_buckets=graft_cfg.engram_kv_uni_buckets,
+                ngram_buckets=graft_cfg.engram_kv_ngram_buckets,
+                d_head=graft_cfg.engram_kv_d_head,
+            )
+            if graft_cfg.enable_engram_kv
+            else None
+        )
+        self.ekv_projs = nn.ModuleList(
+            [PerLayerEngramKVProj(d_bank=4 * graft_cfg.engram_kv_d_head, d_kv=d_kv) for _ in range(n_layers)]
+            if graft_cfg.enable_engram_kv
+            else []
+        )
+        # Zero-centered residual pass scales (`1.0 + delta`): weight decay pulls gently toward neutral 1.0!
+        self.ekv_pass_scale_k: nn.Parameter | None = (
+            nn.Parameter(torch.zeros((n_passes, core_e - core_s, n_kv_heads), dtype=torch.float32))
+            if graft_cfg.enable_engram_kv
+            else None
+        )
+        self.ekv_pass_scale_v: nn.Parameter | None = (
+            nn.Parameter(torch.zeros((n_passes, core_e - core_s, n_kv_heads), dtype=torch.float32))
+            if graft_cfg.enable_engram_kv
+            else None
+        )
+        self.ekv_p2_stage = nn.ModuleList(
+            [
+                Pass2KVStageResidual(d_model=d_model, d_kv=d_kv, rank=graft_cfg.engram_kv_stage_rank)
+                for _ in range(core_e - core_s)
+            ]
+            if (graft_cfg.enable_engram_kv and graft_cfg.engram_kv_share_pass2 and graft_cfg.engram_kv_stage_rank > 0)
+            else []
+        )
+
         # 4. Loop-MoE Pass-Specific Router Bias + X0/Backout Anchors + Ouro Exit Head (all zero-init!)
         self.loop_router_bias: nn.Parameter | None = (
             nn.Parameter(torch.zeros((n_passes, core_e - core_s, n_experts), dtype=torch.float32))
@@ -382,6 +475,14 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
         self.ep_layers.to(device=device, dtype=torch.bfloat16)
         if self.ep_pass_bias is not None:
             self.ep_pass_bias.data = self.ep_pass_bias.data.to(device=device, dtype=torch.float32)
+        if self.ekv_bank is not None:
+            self.ekv_bank.to(device=device, dtype=torch.bfloat16)
+        self.ekv_projs.to(device=device, dtype=torch.bfloat16)
+        if self.ekv_pass_scale_k is not None:
+            self.ekv_pass_scale_k.data = self.ekv_pass_scale_k.data.to(device=device, dtype=torch.float32)
+        if self.ekv_pass_scale_v is not None:
+            self.ekv_pass_scale_v.data = self.ekv_pass_scale_v.data.to(device=device, dtype=torch.float32)
+        self.ekv_p2_stage.to(device=device, dtype=torch.bfloat16)
         if self.loop_router_bias is not None:
             self.loop_router_bias.data = self.loop_router_bias.data.to(device=device, dtype=torch.float32)
         if self.alpha_x0 is not None:
@@ -418,19 +519,98 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
             layer = self.base.model.layers[l_idx]
             is_loop = core_s <= l_idx < core_e
 
-            if is_loop:
-                def _make_pre_hook(li: int) -> Any:
-                    def _pre_hook(_mod: nn.Module, _args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
-                        co = int(kwargs.get("cache_offset", 0))
-                        if co == 0:
-                            p_idx = 0
-                        else:
-                            p_idx = 1 + (co - (n_layers - core_s)) // max(1, num_loop_layers)
-                        self._ctx["cur_pass"][li] = max(0, min(n_passes - 1, p_idx))
+            if is_loop or self.graft_cfg.enable_engram_kv:
+                def _make_pre_hook(li: int, loop_flag: bool) -> Any:
+                    def _pre_hook(_mod: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+                        if loop_flag:
+                            co = int(kwargs.get("cache_offset", 0))
+                            if co == 0:
+                                p_idx = 0
+                            else:
+                                p_idx = 1 + (co - (n_layers - core_s)) // max(1, num_loop_layers)
+                            self._ctx["cur_pass"][li] = max(0, min(n_passes - 1, p_idx))
+                        if self.graft_cfg.enable_engram_kv and "e_kv_bank" in self._ctx:
+                            q_in_cur = args[0] if len(args) > 0 else kwargs.get("hidden_states")
+                            self._ctx["cur_q_in"] = q_in_cur
 
                     return _pre_hook
 
-                layer.self_attn.register_forward_pre_hook(_make_pre_hook(l_idx), with_kwargs=True)
+                layer.self_attn.register_forward_pre_hook(_make_pre_hook(l_idx, is_loop), with_kwargs=True)
+
+            if self.graft_cfg.enable_engram_kv:
+                for is_key_flag, proj_mod in ((True, layer.self_attn.k_proj), (False, layer.self_attn.v_proj)):
+                    orig_kv_fwd = proj_mod.forward
+
+                    def _make_ekv_proj(orig_fn: Any, li: int, loop_flag: bool, is_key: bool) -> Any:
+                        def _ekv_fwd(
+                            self_p: nn.Module,
+                            hidden_states: torch.Tensor,
+                            cache: Any = None,
+                            conv_mask: torch.Tensor | None = None,
+                            cache_offset: int = 0,
+                            **kwargs: Any,
+                        ) -> torch.Tensor:
+                            if "e_kv_bank" not in self._ctx:
+                                return orig_fn(
+                                    hidden_states,
+                                    cache=cache,
+                                    conv_mask=conv_mask,
+                                    cache_offset=cache_offset,
+                                    **kwargs,
+                                )
+                            # Compute (ekv_k, ekv_v) ONCE per physical layer and reuse across passes
+                            ekv_cache = self._ctx["ekv_layer_cache"]
+                            if li not in ekv_cache:
+                                ekv_cache[li] = self.ekv_projs[li](self._ctx["e_kv_bank"])
+                            ekv_vec = ekv_cache[li][0] if is_key else ekv_cache[li][1]
+
+                            p_idx = self._ctx["cur_pass"][li] if loop_flag else 0
+                            ll_idx = li - core_s
+                            share_p2 = (
+                                loop_flag
+                                and self.graft_cfg.engram_kv_share_pass2
+                                and p_idx >= 2
+                                and (ll_idx, is_key) in self._ctx["p1_kv_ctx"]
+                            )
+                            if share_p2:
+                                states = self._ctx["p1_kv_ctx"][(ll_idx, is_key)]
+                            else:
+                                states = self_p.linear(hidden_states)
+                                states = self_p.sconv(
+                                    states,
+                                    hidden_states,
+                                    cache=cache,
+                                    conv_mask=conv_mask,
+                                    cache_offset=cache_offset,
+                                    **kwargs,
+                                )
+                                if loop_flag and self.graft_cfg.engram_kv_share_pass2 and p_idx == 1:
+                                    self._ctx["p1_kv_ctx"][(ll_idx, is_key)] = states
+
+                            bsz_s, seq_s = states.shape[0], states.shape[1]
+                            head_d = int(self_p.head_dim)
+                            n_kv_h = int(states.shape[-1]) // head_d
+                            ekv_h = ekv_vec.view(bsz_s, seq_s, n_kv_h, head_d)
+                            if loop_flag:
+                                scale_p = self.ekv_pass_scale_k if is_key else self.ekv_pass_scale_v
+                                assert scale_p is not None
+                                s_mult = (1.0 + scale_p[p_idx, ll_idx]).to(dtype=ekv_h.dtype).view(1, 1, n_kv_h, 1)
+                                ekv_h = ekv_h * s_mult
+
+                            tot_h = states.view(bsz_s, seq_s, n_kv_h, head_d) + ekv_h
+                            if share_p2 and len(self.ekv_p2_stage) > 0:
+                                q_in_cur = self._ctx["cur_q_in"]
+                                stage_m = self.ekv_p2_stage[ll_idx]
+                                delta = stage_m.forward_k(q_in_cur) if is_key else stage_m.forward_v(q_in_cur)
+                                tot_h = tot_h + delta.view(bsz_s, seq_s, n_kv_h, head_d)
+
+                            return self_p.norm(tot_h).transpose(1, 2)
+
+                        return _ekv_fwd
+
+                    proj_mod.forward = types.MethodType(
+                        _make_ekv_proj(orig_kv_fwd, l_idx, is_loop, is_key_flag), proj_mod
+                    )
 
             # (a) Shared SwiGLU Hub + Loop-MoE Pass-Specific Router Bias on MLP!
             if self.graft_cfg.enable_loop_moe_bias and is_loop:
@@ -512,6 +692,10 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
             self._ctx["ple_ids"] = input_ids.to(torch.int64) & (self.graft_cfg.ple_buckets - 1)
         if self.ep_bank is not None:
             self._ctx["e_bank"] = self.ep_bank(input_ids)
+        if self.ekv_bank is not None:
+            self._ctx["e_kv_bank"] = self.ekv_bank(input_ids)
+            self._ctx["ekv_layer_cache"] = {}
+            self._ctx["p1_kv_ctx"] = {}
 
     def forward_hidden(self, input_ids: torch.Tensor, *, keep_ctx: bool = False) -> torch.Tensor:
         self._prepare_ctx(input_ids)
@@ -716,6 +900,36 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
             pb = self.ep_pass_bias.detach()
             diag["ep_pass_bias_std"] = round(float(pb.std().item()), 5)
             diag["ep_pass0_vs_pass2_l2"] = round(float((pb[0] - pb[-1]).norm().item()), 5)
+        if self.ekv_projs:
+            diag["ekv_k_proj_rms"] = round(
+                sum(float(p.k_proj.weight.float().pow(2).mean().sqrt().item()) for p in self.ekv_projs)
+                / len(self.ekv_projs),
+                5,
+            )
+            diag["ekv_v_proj_rms"] = round(
+                sum(float(p.v_proj.weight.float().pow(2).mean().sqrt().item()) for p in self.ekv_projs)
+                / len(self.ekv_projs),
+                5,
+            )
+        if self.ekv_p2_stage:
+            diag["ekv_p2_stage_k_rms"] = round(
+                sum(float(s.k_up.weight.float().pow(2).mean().sqrt().item()) for s in self.ekv_p2_stage)
+                / len(self.ekv_p2_stage),
+                5,
+            )
+            diag["ekv_p2_stage_v_rms"] = round(
+                sum(float(s.v_up.weight.float().pow(2).mean().sqrt().item()) for s in self.ekv_p2_stage)
+                / len(self.ekv_p2_stage),
+                5,
+            )
+        if self.ekv_pass_scale_k is not None and self.ekv_pass_scale_v is not None:
+            sk = self.ekv_pass_scale_k.detach()
+            sv = self.ekv_pass_scale_v.detach()
+            diag["ekv_scale_k_std"] = round(float(sk.std().item()), 5)
+            diag["ekv_scale_v_std"] = round(float(sv.std().item()), 5)
+            diag["ekv_pass0_vs_pass2_l2"] = round(
+                float(((sk[0] - sk[-1]).pow(2).sum() + (sv[0] - sv[-1]).pow(2).sum()).sqrt().item()), 5
+            )
         if self.loop_router_bias is not None:
             b = self.loop_router_bias.detach()
             diag["loop_pass_bias_std"] = round(float(b.std().item()), 5)
@@ -767,6 +981,10 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
         upgrade_to_engram_ple: bool = False,
         engram_ple_d_head: int = 64,
         engram_ple_d_ple: int = 64,
+        upgrade_to_engram_kv: bool = False,
+        engram_kv_d_head: int = 64,
+        engram_kv_stage_rank: int = 64,
+        engram_kv_share_pass2: bool = True,
     ) -> OSAIInkling2GraftedForCausalLM:
         from safetensors.torch import load_file
 
@@ -774,13 +992,19 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
         g_dict = json.loads((ckpt_p / "graft_config.json").read_text(encoding="utf-8"))
         if "engram_sites" in g_dict:
             g_dict["engram_sites"] = tuple(g_dict["engram_sites"])
-        upgrading = bool(upgrade_to_engram_ple and not g_dict.get("enable_engram_ple", False))
-        if upgrading:
+        upgrading_ep = bool(upgrade_to_engram_ple and not g_dict.get("enable_engram_ple", False))
+        if upgrading_ep:
             g_dict["enable_engram_ple"] = True
             g_dict["enable_engrams"] = False
             g_dict["enable_ple"] = False
             g_dict["engram_ple_d_head"] = int(engram_ple_d_head)
             g_dict["engram_ple_d_ple"] = int(engram_ple_d_ple)
+        upgrading_ekv = bool(upgrade_to_engram_kv and not g_dict.get("enable_engram_kv", False))
+        if upgrading_ekv:
+            g_dict["enable_engram_kv"] = True
+            g_dict["engram_kv_d_head"] = int(engram_kv_d_head)
+            g_dict["engram_kv_stage_rank"] = int(engram_kv_stage_rank)
+            g_dict["engram_kv_share_pass2"] = bool(engram_kv_share_pass2)
         g_cfg = OSAIGraftConfig(**g_dict)
         base = AutoModelForCausalLM.from_pretrained(
             ckpt_p,
@@ -790,20 +1014,26 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
         )
         model = cls(base, g_cfg)
         gsd = load_file(str(ckpt_p / "osai_graft.safetensors"), device=device)
-        if upgrading:
-            # Drop legacy private engrams.* / ples.* keys cleanly while preserving shared_hubs, loop_bias, x0, pointer
-            gsd = {k: v for k, v in gsd.items() if not (k.startswith("engrams.") or k.startswith("ples."))}
+        if upgrading_ep or upgrading_ekv:
+            if upgrading_ep:
+                # Drop legacy private engrams.* / ples.* keys cleanly while preserving shared_hubs, loop_bias, x0, ptr
+                gsd = {k: v for k, v in gsd.items() if not (k.startswith("engrams.") or k.startswith("ples."))}
             missing, unexpected = model.load_state_dict(gsd, strict=False)
+            allowed_new_prefixes: list[str] = ["base."]
+            allowed_new_exact: set[str] = set()
+            if upgrading_ep:
+                allowed_new_prefixes.extend(["ep_bank.", "ep_layers."])
+                allowed_new_exact.add("ep_pass_bias")
+            if upgrading_ekv:
+                allowed_new_prefixes.extend(["ekv_bank.", "ekv_projs.", "ekv_p2_stage."])
+                allowed_new_exact.update({"ekv_pass_scale_k", "ekv_pass_scale_v"})
             bad_missing = [
                 k
                 for k in missing
-                if not k.startswith("base.")
-                and not k.startswith("ep_bank.")
-                and not k.startswith("ep_layers.")
-                and k != "ep_pass_bias"
+                if k not in allowed_new_exact and not any(k.startswith(pref) for pref in allowed_new_prefixes)
             ]
             assert not bad_missing and not unexpected, (
-                f"Engram-PLE upgrade reload error: missing={bad_missing} unexp={unexpected}"
+                f"Graft upgrade reload error: missing={bad_missing} unexp={unexpected}"
             )
         else:
             missing, unexpected = model.load_state_dict(gsd, strict=False)
