@@ -1,0 +1,133 @@
+"""CPU-safe unit tests for `fast_inkling2.py` and `train_cpt_inkling2.py` invariants."""
+
+from __future__ import annotations
+
+import math
+from types import SimpleNamespace
+
+import pytest
+
+
+def test_wave2_shard_split_strictly_disjoint() -> None:
+    pytest.importorskip("torch")
+    from experiments.inkling2_graft.train_cpt_inkling2 import _split_train_and_holdout_shards
+
+    files = [
+        "data/slug_a/tier_s/shard_00000.parquet",
+        "data/slug_a/tier_s/shard_00001.parquet",
+        "data/slug_a/tier_s/shard_00002.parquet",
+        "data/slug_a/tier_a/shard_00000.parquet",
+        "data/slug_a/tier_a/shard_00001.parquet",
+        "data/slug_b/tier_s/shard_00000.parquet",
+        "provenance/manifest.json",
+    ]
+    train_sh, holdout_sh = _split_train_and_holdout_shards(files)
+    assert set(train_sh).isdisjoint(set(holdout_sh))
+    assert "data/slug_a/tier_s/shard_00002.parquet" in holdout_sh
+    assert "data/slug_a/tier_a/shard_00001.parquet" in holdout_sh
+    assert "data/slug_b/tier_s/shard_00000.parquet" in train_sh
+    assert "provenance/manifest.json" not in train_sh and "provenance/manifest.json" not in holdout_sh
+
+
+def test_short_conv_4tap_matches_conv1d_exact() -> None:
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+
+    from experiments.inkling2_graft.fast_inkling2 import _fast_short_conv_4tap
+
+    torch.manual_seed(0)
+    x = torch.randn(2, 32, 16, dtype=torch.float32)
+    w = torch.randn(16, 1, 4, dtype=torch.float32)
+
+    ref_conv = F.conv1d(x.transpose(1, 2), w, padding=3, groups=16)[:, :, :32].transpose(1, 2)
+    ref = (ref_conv + x) / math.sqrt(5.0)
+    got = _fast_short_conv_4tap(x, w)
+    assert torch.allclose(ref, got, atol=1e-5, rtol=1e-5)
+
+
+def test_dyn_short_conv_4tap_matches_unfold_exact() -> None:
+    torch = pytest.importorskip("torch")
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    from experiments.inkling2_graft.fast_inkling2 import _fast_dyn_short_conv_4tap
+
+    torch.manual_seed(1)
+    bsz, seq_len, n_heads, head_dim = 2, 24, 4, 8
+    h_dim = n_heads * head_dim
+    x = torch.randn(bsz, seq_len, h_dim, dtype=torch.float32)
+    dyn_in = torch.randn(bsz, seq_len, 12, dtype=torch.float32)
+    static_w = torch.randn(4, h_dim, dtype=torch.float32)
+    w_proj = nn.Linear(12, n_heads * 4, bias=False)
+
+    dw = w_proj(dyn_in).view(bsz, seq_len, n_heads, 1, 4)
+    weights = static_w.T.view(n_heads, head_dim, 4) + dw
+    ctx = F.pad(x.transpose(1, 2), (3, 0))
+    windows = ctx.unfold(-1, 4, 1).flip(-1).transpose(1, 2).reshape(bsz, seq_len, n_heads, head_dim, 4)
+    ref = ((windows * weights).sum(-1).reshape(bsz, seq_len, h_dim) + x) / math.sqrt(9.0)
+
+    got = _fast_dyn_short_conv_4tap(x, dyn_in, static_w, w_proj, n_heads)
+    assert torch.allclose(ref, got, atol=1e-5, rtol=1e-5)
+
+
+def test_block_attn_res_matches_eager_exact() -> None:
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+
+    from experiments.inkling2_graft.fast_inkling2 import (
+        _fast_block_attn_res,
+        _unweighted_rmsnorm_f32,
+    )
+
+    torch.manual_seed(2)
+    bsz, seq_len, n_blk, d_model = 2, 16, 3, 32
+    blocks = torch.randn(bsz, seq_len, n_blk, d_model, dtype=torch.float32)
+    partial = torch.randn(bsz, seq_len, d_model, dtype=torch.float32)
+    query = torch.randn(3, d_model, dtype=torch.float32)
+
+    stacked = _unweighted_rmsnorm_f32(torch.cat([blocks, partial.unsqueeze(-2)], dim=-2))
+    q_exp = query.expand(bsz, seq_len, -1, -1)
+    scores = torch.matmul(q_exp, stacked.transpose(-2, -1)) * (d_model**-0.5)
+    ref = torch.matmul(F.softmax(scores, dim=-1), stacked).unbind(-2)
+
+    normed_blocks = _unweighted_rmsnorm_f32(blocks)
+    got = _fast_block_attn_res(normed_blocks, partial, query)
+    assert len(got) == len(ref) == 3
+    for r, g in zip(ref, got, strict=True):
+        assert torch.allclose(r, g, atol=1e-5, rtol=1e-5)
+
+
+def test_fused_sr_adamw_cpu_fallback_and_flops() -> None:
+    torch = pytest.importorskip("torch")
+    import torch.nn as nn
+
+    from experiments.inkling2_graft.fast_inkling2 import (
+        FusedStochasticBF16FactoredAdamW,
+        compute_inkling2_exact_flops_per_token,
+    )
+
+    p = nn.Parameter(torch.randn(64, 64, dtype=torch.bfloat16))
+    p.grad = torch.randn_like(p) * 0.01
+    opt = FusedStochasticBF16FactoredAdamW([{"params": [p], "lr": 1e-3}], weight_decay=0.01)
+    p0 = p.detach().float().clone()
+    opt.step()
+    assert torch.isfinite(p).all()
+    assert not torch.equal(p.float(), p0)
+
+    cfg = SimpleNamespace(
+        hidden_size=2304,
+        num_hidden_layers=24,
+        loop_layer_index_start=6,
+        loop_layer_index_end=18,
+        loop_num_passes=3,
+        num_attention_heads=24,
+        num_key_value_heads=8,
+        head_dim=128,
+        num_experts_per_tok=8,
+        moe_intermediate_size=384,
+        unpadded_vocab_size=200058,
+        loop_gate_rank=64,
+    )
+    gcfg = SimpleNamespace(enable_shared_hub=True, d_hub=384)
+    fpt = compute_inkling2_exact_flops_per_token(cfg, gcfg, 1024)
+    assert fpt == pytest.approx(18.37e9, rel=0.05)

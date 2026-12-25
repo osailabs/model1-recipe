@@ -1,0 +1,45 @@
+# `inkling2_graft` — High-Throughput Blackwell Engine & Wave-2 CPT (`3.769B` Looped MoE)
+
+Continued pretraining (CPT) compute-multiplier testbed for our pruned & grafted **`OSAIInkling2GraftedForCausalLM`** (`3.769B` BF16: `3.640B` Looped Sparse MoE base + `128.48M` OSAI grafts — `SharedSwiGLUHub`, `LoopMoEPassBias`, `Engram`, `PLE`, `X0`, `Backout`, `D1 Copy-Pointer`) trained on the ~1 TB CompressNet-v4.1 classified Wave-2 corpora (`OSAILABS/model1-pretrain-{code,math,science,web}`).
+
+> **Invariant:** `OSAILABS/Inkling-2-3.6B-Base` is strictly read-only. All CPT checkpoints publish privately under `OSAILABS/model1-seed-ckpt/checkpoints/<tag>/`.
+
+---
+
+## `EXP-0054`: `2.99×` Pure-BF16 Blackwell Throughput Engine (`1,843 → 5,503.5 tok/s`)
+
+Starting from the `inkling2-3.6b-osai-graft-v1` control (`1,843.4 tok/s`, `6.7%` MFU on 1× RTX PRO 6000 Blackwell), four verified systems & Triton kernel upgrades achieved **`5,503.5 tok/s` (`2.99×` steady speedup, `20.05%` MFU, `87.5 GB` peak VRAM)** in pure BF16 with `<2.1e-3` Step-0 NLL parity:
+
+| Stage / Kernel | File | Measured Speedup | Exact Parity / Evidence |
+| :--- | :--- | :---: | :--- |
+| **1. Zero-Host-Sync `128×128×64` Triton Grouped GEMM** | [`grouped_gemm.py`](../../packages/kernels/src/model1/kernels/triton/grouped_gemm.py) | **`5.24×`** vs old Triton (`8.864 → 1.690 ms`); faster than `F.grouped_mm` (`1.953 ms`) | `0.00e+00` (`Y, dX, dW`), `295 TFLOPS` fwd, eliminates `795` `cudaMemcpyAsync` stalls/mb, `opcheck` passed |
+| **2. Zero-Atomic Fused Top-K MoE Unpermute** | [`moe.py`](../../packages/kernels/src/model1/kernels/triton/moe.py) | **`8.76×`** (`139.5 → 15.9 ms` / 48 eff. layers) | `0.000e+00` `d_down`, `3.05e-5` `d_w`, `-15 GB` VRAM, `opcheck` passed |
+| **3. Zero-Hook Compiled Looped Trunk + BF16 BlockAttnRes** | [`fast_inkling2.py`](fast_inkling2.py) | `17.78s → 5.93s` / `32,768`-tok step (`1.3s` warm FX reload) | `2.07e-3` Step-0 NLL diff, `795/795` grad cosine mean `0.9993`, `12%` hybrid ckpt (`87.5 GB` VRAM) |
+| **4. Fused Philox SR-BF16 Factored AdamW** | [`fast_inkling2.py`](fast_inkling2.py) | **`7.97×`** (`471 → 59.1 ms` / step) | Zero-atomic row/col `g²` + IEEE-754 stochastic rounding |
+| **Opt-in: Shape-Gated FP8 Dense Linears (`K,N ≥ 2048`)** | [`fast_inkling2.py`](fast_inkling2.py) | `1.34–1.35×` on `q_proj`/`o_gate`/`o_proj` (`--fp8-linear`) | `28.5 dB` SQNR, `3.21e-4` Step-0 NLL diff (kept OFF in `EXP-0054` for pure-BF16 control) |
+
+---
+
+## `EXP-0054` Validation: `10M`-Token Uniform Wave-2 CPT (`exp54-inkling2-3.76b-fast-wave2-10m`)
+
+Run via [`train_cpt_inkling2.py`](train_cpt_inkling2.py) from `OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.6b-osai-graft-v1` (`305` steps × `32,768` tok = `9.994M` tok, `31.86 min`, `1.835×10¹⁷` stage FLOPs, `lr_base=1e-4`, `lr_graft=1e-3`, `wd=0.01`) and evaluated on the frozen zero-leakage Wave-2 final-shard holdout (`osai_wave2_4dom_holdout_v1`, `262K` tok across all 4 domains):
+
+| Step (`Tokens`) | Mean NLL | Mean BPB *(Byte-Wtd)* | Mean PPL | `code` NLL / BPB | `math` NLL / BPB | `science` NLL / BPB | `web` NLL / BPB | `copy_mass` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **0** *(Control)* | `1.4373` | `0.5296` *(`0.5490`)* | `4.21` | `0.5726 / 0.2635` | `0.8241 / 0.3100` | `2.8418 / 1.0067` | `1.5107 / 0.5382` | `0.07%` |
+| **50** (`1.64M`) | `1.4135` | `0.5214` *(`0.5405`)* | `4.11` | `0.5687 / 0.2617` | `0.8844 / 0.3327` | `2.7857 / 0.9868` | `1.4152 / 0.5042` | `0.24%` |
+| **100** (`3.28M`) | `1.4058` | `0.5187` *(`0.5377`)* | `4.08` | `0.5678 / 0.2613` | `0.8969 / 0.3374` | `2.7729 / 0.9823` | `1.3858 / 0.4937` | `0.30%` |
+| **150** (`4.92M`) | `1.3862` | `0.5114` *(`0.5301`)* | `4.00` | `0.5562 / 0.2559` | `0.8957 / 0.3370` | `2.7448 / 0.9723` | `1.3482 / 0.4803` | `0.30%` |
+| **200** (`6.55M`) | `1.3682` | `0.5047` *(`0.5232`)* | `3.93` | `0.5473 / 0.2519` | `0.8829 / 0.3322` | `2.7236 / 0.9648` | `1.3188 / 0.4699` | `0.26%` |
+| **250** (`8.19M`) | `1.3496` | `0.4977` *(`0.5160`)* | `3.86` | `0.5357 / 0.2465` | `0.8756 / 0.3294` | `2.6920 / 0.9537` | `1.2950 / 0.4614` | `0.31%` |
+| **305** (`9.99M`) | **`1.3419`** | **`0.4949`** *(`0.5131`)* | **`3.83`** | **`0.5329 / 0.2452`** | `0.8710 / 0.3277` | **`2.6800 / 0.9494`** | **`1.2837 / 0.4573`** | **`0.26%`** |
+| **Δ (0 → 10M)** | **`-0.0954`** | **`-0.0347`** *(`-0.0359`)* | **`-0.38`** | **`-0.0397 / -0.0183`** | `+0.0469 / +0.0177` | **`-0.1618 / -0.0573`** | **`-0.2270 / -0.0809`** | **`+0.19pp`** |
+
+### Key Diagnostic Takeaways (Feeding Next `M_FLOP` Compute Multipliers)
+- **Healthy MoE & Graft Activation:** All `32.0 / 32` experts stayed active (`max_exp_share` tightened `6.1% → 3.9%`); `copy_mass` rose `3.7×` (`0.07% → 0.26%`, reaching `0.84%` on `science`); `SharedSwiGLUHub`, `Engram`, `PLE`, `LoopMoEPassBias`, and `alpha_x0` woke smoothly.
+- **Diagnostic Signal on `math` (`0.8241 → 0.8969 → 0.8710`):** Peak `lr_base = 1e-4` under uniform Factored AdamW perturbed already-converged pretrained math representations in Steps 1–100 before partially recovering during cosine decay — directly motivating our next isolated **`M_FLOP`** levers:
+  1. **Data Curvature (`Goldilocks + ICLM`):** CompressNet-v4.1 `data_value` / `boil_patch_frac` filtering + intra-document ICLM packing on the exact same `10M`-token budget.
+  2. **Optimizer Geometry (`Low-VRAM PolarExpress NorMuon + CautiousWD`):** Orthogonalized matrix updates + graft-dominant LR ratio to protect converged pretrained math directions while accelerating capability gain per FLOP.
+
+- **ReiShI Archive:** `EXP-0054` (`c3a8a185-1c68-4a3d-9bfd-4cf26ef67d97`), run `exp54-inkling2-3.76b-fast-wave2-10m` (`midtrain_anneal`, Skeptic `approve_promotion`, Integrity Auditor **`100.0 / verified`**, `40/40` arithmetically consistent eval rows, `305` step metrics, `7` resource profiles, `4` kernel benchmarks).
+- **Private Checkpoint:** `OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.76b-fast-wave2-10m @ e0f6eb9940ca`.

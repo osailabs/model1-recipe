@@ -41,6 +41,8 @@ from model1.kernels.triton.grouped_gemm import (
 from model1.kernels.triton.moe import (
     moe_scatter_scale_add_torch_ref,
     moe_scatter_scale_add_triton,
+    moe_topk_unpermute_torch_ref,
+    moe_topk_unpermute_triton,
 )
 from model1.kernels.triton.muon import (
     polar_express_schedule,
@@ -104,6 +106,8 @@ __all__ = [
     "interleaved_rope_torch_ref",
     "moe_scatter_scale_add_torch_ref",
     "moe_scatter_scale_add_triton",
+    "moe_topk_unpermute_torch_ref",
+    "moe_topk_unpermute_triton",
     "pin4_ring_rmsnorm_torch_ref",
     "pin4_ring_rmsnorm_triton",
     "polar_express_schedule",
