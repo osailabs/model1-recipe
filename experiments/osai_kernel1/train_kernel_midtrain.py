@@ -116,6 +116,10 @@ def main() -> None:
     torch.backends.cudnn.allow_tf32 = True
     torch.set_float32_matmul_precision("high")
     torch._dynamo.config.cache_size_limit = 128
+    if hasattr(torch._dynamo.config, "recompile_limit"):
+        torch._dynamo.config.recompile_limit = 128
+    if hasattr(torch._dynamo.config, "accumulated_cache_size_limit"):
+        torch._dynamo.config.accumulated_cache_size_limit = 512
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     hw = detect_gpu_hardware_profile()
