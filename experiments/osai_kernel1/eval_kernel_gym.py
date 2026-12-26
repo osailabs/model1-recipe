@@ -15,6 +15,7 @@ import argparse
 import json
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ from model1.rl.envs.kernel_gym import (
     format_kernel_prompt,
 )
 from model1.rl.envs.kernel_tasks import get_kernel_task, list_kernel_tasks
+from model1.rl.envs.verifiers import extract_python_code
 
 _SELFTEST_GOOD_SWIGLU = '''
 ```python
@@ -214,6 +216,9 @@ def _summarize_results(episodes: list[dict[str, Any]]) -> dict[str, Any]:
     n = max(1, len(episodes))
     pass_t1 = sum(1 for e in episodes if e["turns"] and e["turns"][0]["passed"])
     pass_any = sum(1 for e in episodes if e["best"]["passed"])
+    compiled_any = sum(
+        1 for e in episodes if str(e["best"].get("stage_reached", "")) in ("parity_fail", "passed", "determinism_fail", "mutation_fail")
+    )
     fast_10 = sum(1 for e in episodes if e["best"]["passed"] and e["best"]["speedup_vs_compile"] >= 1.0)
     fast_125 = sum(1 for e in episodes if e["best"]["passed"] and e["best"]["speedup_vs_compile"] >= 1.25)
     spds = [e["best"]["speedup_vs_compile"] for e in episodes if e["best"]["passed"] and e["best"]["speedup_vs_compile"] > 0]
@@ -228,6 +233,7 @@ def _summarize_results(episodes: list[dict[str, Any]]) -> dict[str, Any]:
         grades[gr] = grades.get(gr, 0) + 1
     return {
         "n_tasks": len(episodes),
+        "compiled_and_launched_rate": round(compiled_any / n, 4),
         "pass_at_turn1": round(pass_t1 / n, 4),
         "pass_at_best": round(pass_any / n, 4),
         "fast_p_1_0x": round(fast_10 / n, 4),
@@ -315,6 +321,43 @@ def _generate_reply(
     return str(tok.decode(gen[0, in_len:], skip_special_tokens=True))
 
 
+def _generate_replies(
+    model: Any,
+    tok: Any,
+    prompt: str,
+    *,
+    batch_size: int,
+    max_new_tokens: int,
+    temperature: float,
+    device: str,
+) -> list[str]:
+    if batch_size > 1 and hasattr(model, "generate_cached_batch"):
+        eos = int(tok.eos_token_id if tok.eos_token_id is not None else 199999)
+        prefix_ids = [int(x) for x in tok.encode(prompt, add_special_tokens=True)]
+        gens = model.generate_cached_batch(
+            prefix_ids,
+            batch_size=batch_size,
+            max_new_tokens=max_new_tokens,
+            temperature=max(temperature, 0.6) if temperature <= 0.0 else temperature,
+            top_p=0.95,
+            eos_token_id=eos,
+            tok=tok,
+            stop_after_code_block=True,
+        )
+        return [str(tok.decode(g, skip_special_tokens=True)) for g in gens]
+    return [
+        _generate_reply(
+            model,
+            tok,
+            prompt,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            device=device,
+        )
+        for _ in range(max(1, batch_size))
+    ]
+
+
 def evaluate_model_on_split(
     *,
     ckpt_dir: Path,
@@ -328,6 +371,8 @@ def evaluate_model_on_split(
     is_inkling2_graft: bool = False,
     check_compile_compat: bool = False,
     one_shot: bool = True,
+    pass_k: int = 1,
+    harvest_dir: Path | None = None,
 ) -> dict[str, Any]:
     hw = detect_gpu_hardware_profile()
     verifier = KernelGymVerifier(
@@ -341,39 +386,70 @@ def evaluate_model_on_split(
 
     episodes: list[dict[str, Any]] = []
     t0 = time.perf_counter()
-    for idx, task in enumerate(tasks, start=1):
-        prompt = format_kernel_prompt(task, hw, include_one_shot_example=one_shot)
-        transcript = prompt
-        turn_results: list[dict[str, Any]] = []
-        best_res: KernelVerifyResult | None = None
+    with ThreadPoolExecutor(max_workers=min(4, max(1, pass_k))) as pool:
+        for idx, task in enumerate(tasks, start=1):
+            prompt = format_kernel_prompt(task, hw, include_one_shot_example=one_shot)
+            transcript = prompt
+            turn_results: list[dict[str, Any]] = []
+            best_res: KernelVerifyResult | None = None
 
-        for turn in range(1, max_turns + 1):
-            reply = _generate_reply(
-                model, tok, transcript, max_new_tokens=max_new_tokens, temperature=temperature, device="cuda"
-            )
-            res = verifier.verify_code(task, reply)
-            turn_results.append({"turn": turn, **res.to_dict()})
-            if best_res is None or res.reward > best_res.reward:
-                best_res = res
-            fb = format_kernel_feedback(res, turn_idx=turn, max_turns=max_turns)
-            transcript = f"{transcript}\n{reply}\n\n{fb}\n"
-            print(
-                f"  [{idx:2d}/{len(tasks)} {task.task_id:28s} T{turn}] Grade={res.osu_grade:2s} "
-                f"acc={res.osu_accuracy * 100:5.1f}% stage={res.stage_reached:13s} "
-                f"r={res.reward:.3f} pp={res.osu_raw_pp:5.2f} spd_c={res.speedup_vs_compile:.2f}x",
-                flush=True,
-            )
-            if res.passed and res.osu_grade == "SS":
-                break
+            for turn in range(1, max_turns + 1):
+                cur_k = pass_k if turn == 1 else 1
+                replies = _generate_replies(
+                    model,
+                    tok,
+                    transcript,
+                    batch_size=cur_k,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    device="cuda",
+                )
+                futs = [pool.submit(verifier.verify_code, task, r) for r in replies]
+                cand_results = [f.result() for f in futs]
+                best_i = max(range(len(cand_results)), key=lambda i: (cand_results[i].reward, cand_results[i].osu_accuracy))
+                reply = replies[best_i]
+                res = cand_results[best_i]
+                if harvest_dir is not None:
+                    for cr, rp in zip(cand_results, replies, strict=True):
+                        if cr.passed and cr.speedup_vs_compile >= 1.0:
+                            harvest_dir.mkdir(parents=True, exist_ok=True)
+                            tag = f"{task.task_id}_spd{cr.speedup_vs_compile:.2f}x_{cr.osu_grade}.py"
+                            (harvest_dir / tag).write_text(
+                                f"# task={task.task_id} split={split} Grade={cr.osu_grade} "
+                                f"spd_compile={cr.speedup_vs_compile:.3f}x spd_eager={cr.speedup_vs_eager:.3f}x\n"
+                                + extract_python_code(rp)
+                                + "\n",
+                                encoding="utf-8",
+                            )
+                rec_turn: dict[str, Any] = {"turn": turn, **res.to_dict()}
+                if cur_k > 1:
+                    rec_turn["k_grades"] = [c.osu_grade for c in cand_results]
+                    rec_turn["k_stages"] = [c.stage_reached for c in cand_results]
+                    rec_turn["k_rewards"] = [round(c.reward, 4) for c in cand_results]
+                turn_results.append(rec_turn)
+                if best_res is None or res.reward > best_res.reward:
+                    best_res = res
+                fb = format_kernel_feedback(res, turn_idx=turn, max_turns=max_turns)
+                transcript = f"{transcript}\n{reply}\n\n{fb}\n"
+                extra = f" k={cur_k} grades={','.join(c.osu_grade for c in cand_results)}" if cur_k > 1 else ""
+                print(
+                    f"  [{idx:2d}/{len(tasks)} {task.task_id:28s} T{turn}] Grade={res.osu_grade:2s} "
+                    f"acc={res.osu_accuracy * 100:5.1f}% stage={res.stage_reached:13s} "
+                    f"r={res.reward:.3f} pp={res.osu_raw_pp:5.2f} spd_c={res.speedup_vs_compile:.2f}x{extra}",
+                    flush=True,
+                )
+                if res.passed and res.osu_grade == "SS":
+                    break
 
-        assert best_res is not None
-        episodes.append({"task_id": task.task_id, "tier": task.tier, "best": best_res.to_dict(), "turns": turn_results})
+            assert best_res is not None
+            episodes.append({"task_id": task.task_id, "tier": task.tier, "best": best_res.to_dict(), "turns": turn_results})
 
     summary = _summarize_results(episodes)
     report = {
         "ckpt_dir": str(ckpt_dir),
         "split": split,
         "max_turns": max_turns,
+        "pass_k": pass_k,
         "temperature": temperature,
         "wall_sec": round(time.perf_counter() - t0, 2),
         "hardware": hw.__dict__,
@@ -394,11 +470,13 @@ def main() -> None:
     ap.add_argument("--inkling2-graft", action="store_true")
     ap.add_argument("--split", choices=("train", "val", "sealed_model1"), default="val")
     ap.add_argument("--max-turns", type=int, default=3)
+    ap.add_argument("--pass-k", type=int, default=1, help="Batched Turn-1 Pass@k candidates (same decode latency up to k=8!)")
     ap.add_argument("--max-new-tokens", type=int, default=1536)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--timeout-sec", type=float, default=45.0)
     ap.add_argument("--cache-dir", type=Path, default=Path("/tmp/osai_kernel_gym_cache"))
     ap.add_argument("--out-json", type=Path, default=Path("/tmp/kernel_gym_eval.json"))
+    ap.add_argument("--harvest-dir", type=Path, default=None, help="Optional dir to save passing >=1.0x kernels")
     ap.add_argument("--check-compile-compat", action="store_true", help="Also probe torch.compile(fullgraph=True) composability")
     ap.add_argument("--no-one-shot", action="store_true", help="Disable 1-shot Triton format example in prompt")
     args = ap.parse_args()
@@ -429,6 +507,8 @@ def main() -> None:
         is_inkling2_graft=args.inkling2_graft,
         check_compile_compat=args.check_compile_compat,
         one_shot=not args.no_one_shot,
+        pass_k=args.pass_k,
+        harvest_dir=args.harvest_dir,
     )
 
 
