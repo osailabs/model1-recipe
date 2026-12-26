@@ -15,6 +15,7 @@ from model1.rl.envs import (
     compute_kernel_reward,
     format_kernel_feedback,
     format_kernel_prompt,
+    generate_fuzzed_kernel_tasks,
     get_kernel_task,
     list_kernel_tasks,
 )
@@ -301,3 +302,22 @@ def test_multi_signal_feedback_and_verifier_protocol() -> None:
     assert "Roofline: 1120 GB/s (62.5% HBM peak)" in fb_pass
     assert "eliminate 24 local-memory register spills" in fb_pass
     assert "torch.compile(fullgraph=True)=PASS" in fb_pass
+
+
+def test_procedural_kernel_fuzzer_integrity() -> None:
+    tasks = generate_fuzzed_kernel_tasks(24, seed=2026)
+    assert len(tasks) == 24
+    ids = [t.task_id for t in tasks]
+    assert len(ids) == len(set(ids))
+    # Strictly train split and disjoint from curated bank
+    curated_ids = {t.task_id for t in KERNEL_TASK_BANK}
+    assert curated_ids.isdisjoint(set(ids))
+    tiers_seen = {t.tier for t in tasks}
+    assert tiers_seen == {"L1_elementwise", "L2_fused_reduction", "L3_sequence_moe_attn"}
+    for t in tasks:
+        assert t.split == "train"
+        tree = ast.parse(t.reference_code)
+        fns = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+        assert "make_inputs" in fns and "reference_op" in fns
+        assert len(t.parity_shapes) >= 2
+

@@ -1,0 +1,482 @@
+"""Phase-3 Multi-Turn Verifiable RL Trainer (`Dr. GRPO + DAPO Clip-Higher`) for OSAI-Kernel-1.
+
+Online multi-turn RLVR loop combining:
+  - **8-Channel `KernelGymVerifier`** (compiler IR/PTX spills, 4-regime accuracy + localized
+    BOUNDARY/INTERIOR error attribution, input immutability, determinism, split fwd/bwd
+    L2-flushed roofline timing).
+  - **Curated + Procedural Curriculum:** `KERNEL_TASK_BANK(split='train')` + `KernelFuzzer`
+    (`L1 -> L2 -> L3`) strictly disjoint from `val` and `sealed_model1`.
+  - **True Multi-Turn Token-Level Credit Assignment:** Masks out initial prompt tokens and
+    environment feedback tokens (`response_mask = 0`) so `Dr. GRPO + DAPO Clip-Higher` +
+    Schulman `k3` KL gradients flow strictly through assistant reasoning & Triton code tokens.
+  - **Parallel Isolated Subprocess Verification (`ThreadPoolExecutor`):** Leverages H200's
+    141 GB VRAM to verify multiple rollout candidates concurrently.
+  - **Auto-Harvesting:** Persists every verified kernel beating `torch.compile` (`speedup >= 1.0x`)
+    into `harvested_kernels/` for immediate inspection and graduation into `packages/kernels/`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+import shutil
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from transformers import AutoTokenizer
+
+from model1.rl.algos.grpo import (
+    GRPOHyperparams,
+    compute_group_advantages_np,
+    dapo_policy_loss_torch,
+)
+from model1.rl.envs.kernel_fuzzer import generate_fuzzed_kernel_tasks
+from model1.rl.envs.kernel_gym import (
+    GPUHardwareProfile,
+    KernelGymVerifier,
+    KernelTaskSpec,
+    KernelVerifyResult,
+    detect_gpu_hardware_profile,
+    format_kernel_feedback,
+    format_kernel_prompt,
+)
+from model1.rl.envs.kernel_tasks import list_kernel_tasks
+from model1.rl.envs.verifiers import extract_python_code
+
+
+@dataclass
+class MultiTurnEpisode:
+    task_id: str
+    full_ids: list[int]
+    assistant_mask: list[int]  # 1 on assistant-generated tokens, 0 on prompt & KernelGym feedback
+    best_reward: float
+    final_reward: float
+    passed: bool
+    best_speedup_compile: float
+    turns_used: int
+    best_code: str
+
+
+def _load_model_and_tok(ckpt_dir: Path, *, is_inkling2_graft: bool, device: str) -> tuple[Any, Any]:
+    from transformers import AutoModelForCausalLM
+
+    tok = AutoTokenizer.from_pretrained(ckpt_dir)
+    if is_inkling2_graft or (ckpt_dir / "graft_config.json").exists():
+        from experiments.inkling2_graft.modeling_osai_inkling2_graft import (
+            OSAIInkling2GraftedForCausalLM,
+        )
+
+        model = OSAIInkling2GraftedForCausalLM.load_grafted_checkpoint(
+            ckpt_dir, device=device, experts_implementation="grouped_mm"
+        )
+        return model, tok
+    model = AutoModelForCausalLM.from_pretrained(ckpt_dir, torch_dtype=torch.bfloat16).to(device)
+    return model, tok
+
+
+def _compute_sequence_token_logps(
+    model: Any,
+    input_ids: torch.Tensor,
+    *,
+    need_grad: bool,
+    slice_t: int = 256,
+) -> torch.Tensor:
+    """Compute exact per-token log-probabilities `log p(x_{t+1} | x_{<=t})` of shape `[B, T-1]`.
+
+    Supports BOTH `OSAIInkling2GraftedForCausalLM` (chunked softcap + D1 Copy-Pointer unified
+    log-prob with low peak VRAM!) AND standard HuggingFace `AutoModelForCausalLM`.
+    """
+    ctx = torch.enable_grad() if need_grad else torch.no_grad()
+    with ctx:
+        if hasattr(model, "forward_hidden") and hasattr(model, "base"):
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                h_full = model.forward_hidden(input_ids)
+            h_s = h_full[:, :-1, :]
+            ctx_ids = input_ids[:, :-1]
+            tgt = input_ids[:, 1:]
+            t_len = int(tgt.shape[1])
+            ptr_scores = model.copy_pointer.compute_scores(h_s) if getattr(model, "copy_pointer", None) is not None else None
+            chunks: list[torch.Tensor] = []
+            for c0 in range(0, t_len, slice_t):
+                c1 = min(t_len, c0 + slice_t)
+                v_logits = model.base.logit_softcap(model.base.lm_head(h_s[:, c0:c1, :]).float())
+                tgt_c = tgt[:, c0:c1]
+                logz_v = torch.logsumexp(v_logits, dim=-1)
+                z_y = v_logits.gather(-1, tgt_c.unsqueeze(-1)).squeeze(-1)
+                if ptr_scores is not None:
+                    p_anch = ptr_scores[:, c0:c1, :] + logz_v.detach().unsqueeze(-1)
+                    logz_c = torch.logsumexp(p_anch, dim=-1)
+                    logz_tot = torch.logaddexp(logz_v, logz_c)
+                    eq_mask = ctx_ids.unsqueeze(1) == tgt_c.unsqueeze(2)
+                    pos_q = torch.arange(c0, c1, device=input_ids.device).unsqueeze(1)
+                    pos_k = torch.arange(0, t_len, device=input_ids.device).unsqueeze(0)
+                    valid_match = eq_mask & (pos_k <= pos_q).unsqueeze(0)
+                    has_match = valid_match.any(dim=-1)
+                    s_match = torch.logsumexp(p_anch.masked_fill(~valid_match, -1e9), dim=-1)
+                    num = torch.where(has_match, torch.logaddexp(z_y, s_match), z_y)
+                    chunks.append(num - logz_tot)
+                else:
+                    chunks.append(z_y - logz_v)
+            return torch.cat(chunks, dim=1)
+
+        out = model(input_ids=input_ids[:, :-1], use_cache=False)
+        logits = out.logits.float() if hasattr(out, "logits") else out[0].float()
+        targets = input_ids[:, 1:]
+        log_probs = F.log_softmax(logits, dim=-1)
+        return log_probs.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+
+
+@torch.no_grad()
+def _generate_turn_tokens(
+    model: Any,
+    tok: Any,
+    prefix_ids: list[int],
+    *,
+    max_new_tokens: int,
+    temperature: float,
+    top_p: float,
+    device: str,
+) -> list[int]:
+    if hasattr(model, "forward_hidden") and hasattr(model, "base"):
+        eos = int(tok.eos_token_id if tok.eos_token_id is not None else 199999)
+        ids = torch.tensor([prefix_ids], device=device, dtype=torch.long)
+        gen_ids: list[int] = []
+        for _ in range(max_new_tokens):
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                h = model.forward_hidden(ids)
+            v_logits = model.base.logit_softcap(model.base.lm_head(h[:, -1:, :]).float()).squeeze(1)
+            if getattr(model, "copy_pointer", None) is not None:
+                logz_v = torch.logsumexp(v_logits, dim=-1, keepdim=True)
+                ptr_s = model.copy_pointer.compute_scores(h)[:, -1, :] + logz_v
+                both = torch.cat([v_logits, ptr_s], dim=-1)
+                if temperature > 0.0:
+                    both = both / temperature
+                probs_both = torch.softmax(both, dim=-1)
+                probs = probs_both[:, : v_logits.shape[-1]].clone()
+                probs.scatter_add_(1, ids, probs_both[:, v_logits.shape[-1] :])
+            else:
+                logits_t = v_logits / temperature if temperature > 0.0 else v_logits
+                probs = torch.softmax(logits_t, dim=-1)
+            if temperature <= 0.0:
+                nxt = int(probs.argmax(dim=-1).item())
+            else:
+                sorted_p, sorted_idx = torch.sort(probs[0], descending=True)
+                cdf = torch.cumsum(sorted_p, dim=-1)
+                keep = cdf <= top_p
+                keep[0] = True
+                filt_p = sorted_p[keep]
+                filt_p = filt_p / filt_p.sum().clamp_min(1e-12)
+                choice = int(torch.multinomial(filt_p, 1).item())
+                nxt = int(sorted_idx[keep][choice].item())
+            if nxt == eos:
+                break
+            gen_ids.append(nxt)
+            ids = torch.cat([ids, torch.tensor([[nxt]], device=device, dtype=torch.long)], dim=1)
+        return gen_ids
+
+    inp = torch.tensor([prefix_ids], device=device, dtype=torch.long)
+    gen = model.generate(
+        input_ids=inp,
+        max_new_tokens=max_new_tokens,
+        do_sample=temperature > 0.0,
+        temperature=max(temperature, 1e-5) if temperature > 0.0 else None,
+        top_p=top_p if temperature > 0.0 else None,
+        pad_token_id=tok.eos_token_id,
+    )
+    return [int(x) for x in gen[0, len(prefix_ids) :].tolist()]
+
+
+def _run_group_multiturn_rollouts(
+    *,
+    model: Any,
+    tok: Any,
+    task: KernelTaskSpec,
+    hw: GPUHardwareProfile,
+    verifier: KernelGymVerifier,
+    group_size: int,
+    max_turns: int,
+    max_new_tokens: int,
+    temperature: float,
+    top_p: float,
+    device: str,
+    pool: ThreadPoolExecutor,
+    harvest_dir: Path | None = None,
+) -> list[MultiTurnEpisode]:
+    """Generate `G` parallel multi-turn episodes for one task with concurrent subprocess verification."""
+    model.eval()
+    prompt_text = format_kernel_prompt(task, hw)
+    prompt_ids = [int(x) for x in tok.encode(prompt_text, add_special_tokens=True)]
+
+    seq_ids: list[list[int]] = [list(prompt_ids) for _ in range(group_size)]
+    seq_masks: list[list[int]] = [[0] * len(prompt_ids) for _ in range(group_size)]
+    active = [True] * group_size
+    best_rewards = [0.0] * group_size
+    final_rewards = [0.0] * group_size
+    best_passed = [False] * group_size
+    best_speedups = [0.0] * group_size
+    best_codes = [""] * group_size
+    turns_used = [0] * group_size
+
+    for turn in range(1, max_turns + 1):
+        live_idxs = [g for g in range(group_size) if active[g]]
+        if not live_idxs:
+            break
+
+        replies_text: dict[int, str] = {}
+        for g in live_idxs:
+            new_ids = _generate_turn_tokens(
+                model,
+                tok,
+                seq_ids[g],
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                device=device,
+            )
+            seq_ids[g].extend(new_ids)
+            seq_masks[g].extend([1] * len(new_ids))
+            turns_used[g] = turn
+            replies_text[g] = str(tok.decode(new_ids, skip_special_tokens=True))
+
+        # Verify all G candidates concurrently across isolated CUDA workers!
+        futs = {g: pool.submit(verifier.verify_code, task, replies_text[g]) for g in live_idxs}
+        for g, fut in futs.items():
+            res: KernelVerifyResult = fut.result()
+            final_rewards[g] = float(res.reward)
+            if res.reward >= best_rewards[g]:
+                best_rewards[g] = float(res.reward)
+                best_passed[g] = bool(res.passed)
+                best_speedups[g] = float(res.speedup_vs_compile)
+                best_codes[g] = extract_python_code(replies_text[g])
+
+            if harvest_dir is not None and res.passed and res.speedup_vs_compile >= 1.0:
+                harvest_dir.mkdir(parents=True, exist_ok=True)
+                tag = f"{task.task_id}_spd{res.speedup_vs_compile:.2f}x_r{res.reward:.2f}_{int(time.time())}.py"
+                (harvest_dir / tag).write_text(
+                    f"# task={task.task_id} speedup_vs_compile={res.speedup_vs_compile:.3f}x "
+                    f"speedup_vs_eager={res.speedup_vs_eager:.3f}x hbm_gbps={res.achieved_hbm_gbps:.1f}\n"
+                    + extract_python_code(replies_text[g])
+                    + "\n",
+                    encoding="utf-8",
+                )
+
+            if turn < max_turns:
+                fb_text = "\n\n" + format_kernel_feedback(res, turn_idx=turn, max_turns=max_turns) + "\n"
+                fb_ids = [int(x) for x in tok.encode(fb_text, add_special_tokens=False)]
+                seq_ids[g].extend(fb_ids)
+                seq_masks[g].extend([0] * len(fb_ids))
+
+    return [
+        MultiTurnEpisode(
+            task_id=task.task_id,
+            full_ids=seq_ids[g],
+            assistant_mask=seq_masks[g],
+            best_reward=best_rewards[g],
+            final_reward=final_rewards[g],
+            passed=best_passed[g],
+            best_speedup_compile=best_speedups[g],
+            turns_used=turns_used[g],
+            best_code=best_codes[g],
+        )
+        for g in range(group_size)
+    ]
+
+
+def _select_curriculum_tasks(
+    step: int,
+    total_steps: int,
+    base_train: tuple[KernelTaskSpec, ...],
+    fuzzed: tuple[KernelTaskSpec, ...],
+) -> tuple[KernelTaskSpec, ...]:
+    """Progressive curriculum: L1+L2 early -> full L1+L2+L3 once >30% through training."""
+    frac = float(step) / float(max(1, total_steps))
+    pool = base_train + fuzzed
+    if frac < 0.25:
+        return tuple(t for t in pool if t.tier == "L1_elementwise") or pool
+    if frac < 0.55:
+        return tuple(t for t in pool if t.tier in ("L1_elementwise", "L2_fused_reduction")) or pool
+    return pool
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Phase-3 Multi-Turn Dr. GRPO + DAPO Trainer for OSAI-Kernel-1")
+    ap.add_argument("--run-name", type=str, default="osai-kernel1-grpo-v1")
+    ap.add_argument("--ckpt-dir", type=Path, required=True, help="Starting checkpoint (Phase-1 Midtrain or Phase-2 SFT)")
+    ap.add_argument("--inkling2-graft", action="store_true")
+    ap.add_argument("--work-dir", type=Path, default=Path.home() / "runs" / "osai_kernel1_grpo")
+    ap.add_argument("--out-ckpt-dir", type=Path, default=Path.home() / "checkpoints" / "osai_kernel1_grpo")
+    ap.add_argument("--steps", type=int, default=200)
+    ap.add_argument("--prompts-per-step", type=int, default=2)
+    ap.add_argument("--group-size", type=int, default=6)
+    ap.add_argument("--max-turns", type=int, default=3)
+    ap.add_argument("--max-new-tokens", type=int, default=1280)
+    ap.add_argument("--temperature", type=float, default=0.8)
+    ap.add_argument("--top-p", type=float, default=0.95)
+    ap.add_argument("--fuzzer-count", type=int, default=120)
+    ap.add_argument("--verify-workers", type=int, default=3)
+    ap.add_argument("--timeout-sec", type=float, default=45.0)
+    ap.add_argument("--lr", type=float, default=1.5e-5)
+    ap.add_argument("--kl-coef", type=float, default=0.02)
+    ap.add_argument("--min-reward-span", type=float, default=0.10)
+    ap.add_argument("--seed", type=int, default=42)
+    args = ap.parse_args()
+
+    torch.manual_seed(args.seed)
+    rng = random.Random(args.seed)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    hw = detect_gpu_hardware_profile()
+
+    run_dir = args.work_dir / args.run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    harvest_dir = run_dir / "harvested_kernels"
+
+    print(f"=== Phase-3 OSAI-Kernel-1 Multi-Turn Dr. GRPO + DAPO ({args.run_name}) ===", flush=True)
+    print(f"  GPU: {hw.prompt_header()}", flush=True)
+
+    policy, tok = _load_model_and_tok(args.ckpt_dir, is_inkling2_graft=args.inkling2_graft, device=device)
+    ref_model, _ = _load_model_and_tok(args.ckpt_dir, is_inkling2_graft=args.inkling2_graft, device=device)
+    ref_model.eval()
+    for p in ref_model.parameters():
+        p.requires_grad_(False)
+
+    opt = torch.optim.AdamW(
+        [p for p in policy.parameters() if p.requires_grad],
+        lr=args.lr,
+        betas=(0.9, 0.95),
+        weight_decay=0.01,
+    )
+    hp = GRPOHyperparams(
+        algo="dr_grpo",
+        clip_eps_low=0.20,
+        clip_eps_high=0.28,
+        kl_coef=args.kl_coef,
+        min_reward_span=args.min_reward_span,
+    )
+    verifier = KernelGymVerifier(
+        timeout_sec=args.timeout_sec,
+        cache_dir=run_dir / "bench_cache",
+        hardware_profile=hw,
+    )
+    base_train = list_kernel_tasks(split="train")
+    fuzzed = generate_fuzzed_kernel_tasks(args.fuzzer_count, seed=args.seed)
+    log_f = (run_dir / "grpo_metrics.jsonl").open("w", encoding="utf-8")
+
+    with ThreadPoolExecutor(max_workers=max(1, args.verify_workers)) as pool:
+        for step in range(1, args.steps + 1):
+            t0 = time.perf_counter()
+            cur_tasks = _select_curriculum_tasks(step, args.steps, base_train, fuzzed)
+            batch_tasks = rng.sample(list(cur_tasks), k=min(args.prompts_per_step, len(cur_tasks)))
+
+            all_groups: list[list[MultiTurnEpisode]] = []
+            rewards_mat = np.zeros((len(batch_tasks), args.group_size), dtype=np.float64)
+            for pi, task in enumerate(batch_tasks):
+                eps = _run_group_multiturn_rollouts(
+                    model=policy,
+                    tok=tok,
+                    task=task,
+                    hw=hw,
+                    verifier=verifier,
+                    group_size=args.group_size,
+                    max_turns=args.max_turns,
+                    max_new_tokens=args.max_new_tokens,
+                    temperature=args.temperature,
+                    top_p=args.top_p,
+                    device=device,
+                    pool=pool,
+                    harvest_dir=harvest_dir,
+                )
+                all_groups.append(eps)
+                for gi, ep in enumerate(eps):
+                    # Reward max(best_reward, final_reward) slightly favoring final-turn improvement
+                    rewards_mat[pi, gi] = 0.7 * ep.best_reward + 0.3 * ep.final_reward
+
+            adv_mat, active_mask = compute_group_advantages_np(
+                rewards_mat, algo=hp.algo, adv_clip=hp.adv_clip, min_reward_span=hp.min_reward_span
+            )
+            active_frac = float(active_mask.mean())
+
+            # Policy gradient step over active groups (exact sequence-by-sequence grad accumulation -> zero pad waste!)
+            pg_acc, kl_acc, clip_acc, n_active_eps = 0.0, 0.0, 0.0, 0
+            if np.any(active_mask):
+                policy.train()
+                opt.zero_grad(set_to_none=True)
+                active_pairs = [
+                    (all_groups[pi][gi], float(adv_mat[pi, gi]))
+                    for pi in range(len(batch_tasks))
+                    if active_mask[pi]
+                    for gi in range(args.group_size)
+                ]
+                n_active_eps = len(active_pairs)
+                for ep, adv_val in active_pairs:
+                    if len(ep.full_ids) < 2:
+                        continue
+                    ids_t = torch.tensor([ep.full_ids], device=device, dtype=torch.long)
+                    mask_t = torch.tensor([ep.assistant_mask[1:]], device=device, dtype=torch.float32)
+                    if float(mask_t.sum().item()) < 1.0:
+                        continue
+                    logp_old = _compute_sequence_token_logps(policy, ids_t, need_grad=False)
+                    logp_ref = _compute_sequence_token_logps(ref_model, ids_t, need_grad=False)
+                    logp_new = _compute_sequence_token_logps(policy, ids_t, need_grad=True)
+                    loss, m = dapo_policy_loss_torch(
+                        logp_new,
+                        logp_old,
+                        torch.tensor([adv_val], device=device, dtype=torch.float32),
+                        mask_t,
+                        logp_ref=logp_ref,
+                        hp=hp,
+                        max_response_len=args.max_new_tokens * args.max_turns,
+                    )
+                    (loss / max(1, n_active_eps)).backward()
+                    pg_acc += m["pg_loss"]
+                    kl_acc += m["kl_loss"]
+                    clip_acc += m["clip_frac"]
+
+                torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
+                opt.step()
+
+            flat_eps = [ep for grp in all_groups for ep in grp]
+            pass_rate = sum(1 for e in flat_eps if e.passed) / max(1, len(flat_eps))
+            spds = [e.best_speedup_compile for e in flat_eps if e.passed and e.best_speedup_compile > 0]
+            gmean_spd = math.exp(sum(math.log(s) for s in spds) / len(spds)) if spds else 0.0
+            rec = {
+                "step": step,
+                "wall_s": round(time.perf_counter() - t0, 1),
+                "mean_reward": round(float(rewards_mat.mean()), 4),
+                "max_reward": round(float(rewards_mat.max()), 4),
+                "pass_rate": round(pass_rate, 4),
+                "gmean_spd_compile": round(gmean_spd, 4),
+                "active_group_frac": round(active_frac, 4),
+                "pg_loss": round(pg_acc / max(1, n_active_eps), 5),
+                "kl_loss": round(kl_acc / max(1, n_active_eps), 5),
+                "clip_frac": round(clip_acc / max(1, n_active_eps), 4),
+            }
+            log_f.write(json.dumps(rec) + "\n")
+            log_f.flush()
+            print(
+                f"  [GRPO {step:3d}/{args.steps}] r={rec['mean_reward']:.3f} (max={rec['max_reward']:.3f}) "
+                f"pass={rec['pass_rate'] * 100:.1f}% spd={rec['gmean_spd_compile']:.2f}x "
+                f"act={rec['active_group_frac'] * 100:.0f}% kl={rec['kl_loss']:.4f} ({rec['wall_s']:.1f}s)",
+                flush=True,
+            )
+
+    log_f.close()
+    if args.out_ckpt_dir.exists():
+        shutil.rmtree(args.out_ckpt_dir)
+    if hasattr(policy, "save_grafted_checkpoint"):
+        policy.save_grafted_checkpoint(args.out_ckpt_dir, tok)
+    else:
+        policy.save_pretrained(args.out_ckpt_dir)
+        tok.save_pretrained(args.out_ckpt_dir)
+    print(f"=== GRPO COMPLETE -> Saved checkpoint to {args.out_ckpt_dir} ===", flush=True)
+
+
+if __name__ == "__main__":
+    main()

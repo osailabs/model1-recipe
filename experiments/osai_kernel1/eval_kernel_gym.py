@@ -262,6 +262,20 @@ def _generate_reply(
 
     if hasattr(model, "generate_greedy") and temperature <= 0.0:
         return str(model.generate_greedy(tok, prompt, max_new_tokens=max_new_tokens))
+    if hasattr(model, "forward_hidden") and hasattr(model, "base"):
+        from experiments.osai_kernel1.train_kernel_grpo import _generate_turn_tokens
+
+        prefix_ids = [int(x) for x in tok.encode(prompt, add_special_tokens=True)]
+        gen_ids = _generate_turn_tokens(
+            model,
+            tok,
+            prefix_ids,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=0.95,
+            device=device,
+        )
+        return str(tok.decode(gen_ids, skip_special_tokens=True))
     inputs = tok(prompt, return_tensors="pt").to(device)
     in_len = int(inputs["input_ids"].shape[1])
     with torch.no_grad():

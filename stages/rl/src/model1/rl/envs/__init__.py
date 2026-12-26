@@ -1,5 +1,6 @@
 """RLVR verifiers and multi-turn environment interfaces."""
 
+from model1.rl.envs.kernel_fuzzer import generate_fuzzed_kernel_tasks
 from model1.rl.envs.kernel_gym import (
     GPUHardwareProfile,
     KernelASTAuditResult,
@@ -59,6 +60,7 @@ __all__ = [
     "extract_python_code",
     "format_kernel_feedback",
     "format_kernel_prompt",
+    "generate_fuzzed_kernel_tasks",
     "get_kernel_task",
     "has_valid_think_format",
     "list_kernel_tasks",
