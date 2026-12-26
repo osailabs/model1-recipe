@@ -315,7 +315,7 @@ if HAS_TRITON:
 
 
 def symm_xxt_triton(x: Any) -> Any:
-    """Blackwell upper-triangular symmetric batched Gram `X @ X^T` (~2x fewer FLOPs)."""
+    """Blackwell upper-triangular symmetric batched Gram `X @ X^T` (Triton for M<=256, tcgen05 cuBLAS for larger M)."""
     if not HAS_TORCH:
         raise ImportError("PyTorch is required for symm_xxt_triton")
     if (
@@ -323,7 +323,7 @@ def symm_xxt_triton(x: Any) -> Any:
         and x.is_cuda
         and x.ndim == 3
         and x.dtype in (torch.bfloat16, torch.float16)
-        and 64 <= x.shape[1] <= 512
+        and 64 <= x.shape[1] <= 256
         and x.shape[2] >= 32
     ):
         x_c = x.contiguous()
@@ -355,7 +355,7 @@ def symm_xxt_triton(x: Any) -> Any:
 
 
 def symm_poly_gram_triton(a: Any, beta: float, alpha: float) -> Any:
-    """Fused symmetric `beta * A + alpha * (A @ A^T)` on upper-triangular tiles + mirror."""
+    """Fused symmetric `beta * A + alpha * (A @ A^T)` (Triton upper-tri for M<=512: 1.23x faster on MoE; cuBLAS for M>512)."""
     if not HAS_TORCH:
         raise ImportError("PyTorch is required for symm_poly_gram_triton")
     if (

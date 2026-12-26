@@ -1323,7 +1323,10 @@ if HAS_TRITON:
     )
 
 
-def quantize_moe_weight_fp8_pair(w_nk: Any) -> tuple[Any, Any, Any, Any]:
+def quantize_moe_weight_fp8_pair(
+    w_nk: Any,
+    out: tuple[Any, Any, Any, Any] | None = None,
+) -> tuple[Any, Any, Any, Any]:
     """Pre-quantize 3D MoE weight `[E, N, K]` into `(wq_fwd [E,K,N], sw_fwd [E,N], wq_bwd [E,N,K], sw_bwd [E,K])`."""
     if not (HAS_TORCH and HAS_TRITON and w_nk.is_cuda):
         raise RuntimeError("quantize_moe_weight_fp8_pair requires CUDA + Triton")
@@ -1332,6 +1335,20 @@ def quantize_moe_weight_fp8_pair(w_nk: Any) -> tuple[Any, Any, Any, Any]:
     with torch.no_grad():
         w_c = w_nk.detach().to(torch.bfloat16) if w_nk.dtype != torch.bfloat16 else w_nk.detach()
         e_cnt, n_dim, k_dim = w_c.shape
+        if out is not None:
+            wq_fwd, sw_fwd, wq_bwd, sw_bwd = out
+            _quantize_rowwise_fp8(
+                w_c.contiguous().view(e_cnt * n_dim, k_dim),
+                q_out=wq_fwd.transpose(-2, -1).view(e_cnt * n_dim, k_dim),
+                scale_out=sw_fwd.view(e_cnt * n_dim, 1),
+            )
+            w_kn = w_c.transpose(-2, -1).contiguous()
+            _quantize_rowwise_fp8(
+                w_kn.view(e_cnt * k_dim, n_dim),
+                q_out=wq_bwd.transpose(-2, -1).view(e_cnt * k_dim, n_dim),
+                scale_out=sw_bwd.view(e_cnt * k_dim, 1),
+            )
+            return wq_fwd, sw_fwd, wq_bwd, sw_bwd
         wq_n, sw_n = _quantize_rowwise_fp8(w_c.contiguous().view(e_cnt * n_dim, k_dim))
         wq_fwd = wq_n.view(e_cnt, n_dim, k_dim).transpose(-2, -1)  # [E, K, N]
         sw_fwd = sw_n.view(e_cnt, n_dim).contiguous()

@@ -943,3 +943,382 @@ def test_multi_query_block_attn_res_reference_and_triton_parity() -> None:
     )
 
 
+def test_nvfp4_linear_and_moe_reference_and_triton_parity() -> None:
+    """Verify NVFP4 dense + MoE NumPy oracles, registry dispatch, and Blackwell sm_120 SQNR + opcheck parity."""
+    from model1.kernels import grouped_gemm_nvfp4_gather_ref, nvfp4_linear_ref
+
+    rng = np.random.default_rng(909)
+    x_np = rng.standard_normal((16, 32)).astype(np.float32) * 0.5
+    w_np = rng.standard_normal((48, 32)).astype(np.float32) * 0.1
+    assert dispatch_kernel("nvfp4_linear", backend=Backend.CPU, framework=Framework.NUMPY) is nvfp4_linear_ref
+    assert (
+        dispatch_kernel("grouped_gemm_nvfp4_gather", backend=Backend.CPU, framework=Framework.NUMPY)
+        is grouped_gemm_nvfp4_gather_ref
+    )
+    y_np = nvfp4_linear_ref(x_np, w_np)
+    assert_parity(y_np, x_np @ w_np.T, atol=1e-5, rtol=1e-5, label="nvfp4_linear_np")
+
+    # CPU NumPy oracle for gather grouped GEMM
+    xu_np = rng.standard_normal((8, 32)).astype(np.float32)
+    gidx_np = np.array([0, 2, 1, 3, 4, 5, 6, 7], dtype=np.int64)
+    we_np = rng.standard_normal((2, 32, 16)).astype(np.float32) * 0.1
+    offs_np = np.array([4, 8], dtype=np.int32)
+    yg_np = grouped_gemm_nvfp4_gather_ref(xu_np, gidx_np, gidx_np.reshape(8, 1), we_np, offs_np)
+    assert yg_np.shape == (8, 16)
+
+    from model1.kernels.triton._utils import HAS_TORCH, HAS_TRITON
+
+    if not HAS_TORCH:
+        return
+    import torch
+
+    from model1.kernels.triton import (
+        grouped_gemm_nvfp4_gather_triton,
+        grouped_gemm_nvfp4_swiglu_down_triton,
+        grouped_gemm_torch_ref,
+        has_blackwell_nvfp4,
+        nvfp4_linear_pair_triton,
+        nvfp4_linear_qkvg_triton,
+        nvfp4_linear_triton,
+        quantize_moe_weight_nvfp4_2d_pair,
+        quantize_weight_nvfp4_2d_cat_pair,
+        quantize_weight_nvfp4_2d_pair,
+    )
+
+    if not (HAS_TRITON and has_blackwell_nvfp4()):
+        return
+
+    def _sqnr_db(ref: torch.Tensor, est: torch.Tensor) -> float:
+        r = ref.float()
+        e = est.float()
+        err = float(((r - e) ** 2).sum().item())
+        return 200.0 if err <= 0.0 else float(10.0 * np.log10(max(float((r * r).sum().item()), 1e-30) / err))
+
+    dev = torch.device("cuda")
+    torch.manual_seed(909)
+    m_dim, k_dim, n_dim = 256, 256, 384
+
+    # 1. Single NVFP4 linear (both dw_precision="nvfp4" with RHT+SR and dw_precision="fp8") + in-place cache refresh
+    xr = (torch.randn(m_dim, k_dim, device=dev, dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+    wr = (torch.randn(n_dim, k_dim, device=dev, dtype=torch.bfloat16) * 0.05).requires_grad_(True)
+    yr = torch.nn.functional.linear(xr, wr)
+    gy = torch.randn_like(yr) * 0.01
+    (yr * gy).sum().backward()
+    assert xr.grad is not None and wr.grad is not None
+
+    for dw_prec, min_dw_sqnr in (("nvfp4", 13.0), ("fp8", 24.0)):
+        xk = xr.detach().clone().requires_grad_(True)
+        wk = wr.detach().clone().requires_grad_(True)
+        cw = quantize_weight_nvfp4_2d_pair(wk)
+        # Verify strictly in-place refresh preserves exact tensors
+        quantize_weight_nvfp4_2d_pair(wk, out=cw)
+        yk = nvfp4_linear_triton(xk, wk, cached_w=cw, dw_precision=dw_prec, use_rht=True)
+        assert _sqnr_db(yr, yk) > 15.0
+        (yk * gy).sum().backward()
+        assert xk.grad is not None and wk.grad is not None
+        assert _sqnr_db(xr.grad, xk.grad) > 13.5
+        assert _sqnr_db(wr.grad, wk.grad) > min_dw_sqnr
+
+    torch.library.opcheck(
+        torch.ops.model1.nvfp4_linear_cached_fwd,
+        (xr.detach().clone().requires_grad_(True), wr.detach().clone().requires_grad_(True), *cw, True, True),
+        test_utils=("test_autograd_registration", "test_faketensor"),
+    )
+
+    # 2. Fused 4-way QKV+Og and 2-way pair NVFP4 linear
+    wq = (torch.randn(256, k_dim, device=dev, dtype=torch.bfloat16) * 0.05).requires_grad_(True)
+    wk_ = (torch.randn(128, k_dim, device=dev, dtype=torch.bfloat16) * 0.05).requires_grad_(True)
+    wv = (torch.randn(128, k_dim, device=dev, dtype=torch.bfloat16) * 0.05).requires_grad_(True)
+    wog = (torch.randn(256, k_dim, device=dev, dtype=torch.bfloat16) * 0.05).requires_grad_(True)
+    xm = (torch.randn(2, 128, k_dim, device=dev, dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+    xm_k = xm.detach().clone().requires_grad_(True)
+    wq_k = wq.detach().clone().requires_grad_(True)
+    wk_k = wk_.detach().clone().requires_grad_(True)
+    wv_k = wv.detach().clone().requires_grad_(True)
+    wog_k = wog.detach().clone().requires_grad_(True)
+    c_qkvg = quantize_weight_nvfp4_2d_cat_pair((wq_k, wk_k, wv_k, wog_k))
+    outs_r = (
+        torch.nn.functional.linear(xm, wq),
+        torch.nn.functional.linear(xm, wk_),
+        torch.nn.functional.linear(xm, wv),
+        torch.nn.functional.linear(xm, wog),
+    )
+    outs_k = nvfp4_linear_qkvg_triton(xm_k, wq_k, wk_k, wv_k, wog_k, cached_w=c_qkvg, dw_precision="fp8")
+    for idx_o in range(4):
+        assert _sqnr_db(outs_r[idx_o], outs_k[idx_o]) > 15.0
+    gs = [torch.randn_like(o) * 0.01 for o in outs_r]
+    sum((o * g).sum() for o, g in zip(outs_r, gs, strict=True)).backward()
+    sum((o * g).sum() for o, g in zip(outs_k, gs, strict=True)).backward()
+    assert xm.grad is not None and xm_k.grad is not None
+    assert _sqnr_db(xm.grad, xm_k.grad) > 13.5
+    for pr, pk in ((wq, wq_k), (wk_, wk_k), (wv, wv_k), (wog, wog_k)):
+        assert pr.grad is not None and pk.grad is not None
+        assert _sqnr_db(pr.grad, pk.grad) > 24.0
+
+    c_pair = quantize_weight_nvfp4_2d_cat_pair((wq_k, wog_k))
+    p0, p1 = nvfp4_linear_pair_triton(xm_k.detach(), wq_k.detach(), wog_k.detach(), cached_w=c_pair)
+    assert _sqnr_db(outs_r[0], p0) > 15.0 and _sqnr_db(outs_r[3], p1) > 15.0
+
+    # 3. Fused Top-K Gather NVFP4 MoE gate_up + Super-Fused SoftcappedSwiGLU -> NVFP4 -> down_proj (exact BF16 dW!)
+    e_cnt, t_tok, top_k_g, d_ff = 4, 128, 4, 128
+    e_ids = torch.randint(0, e_cnt, (t_tok, top_k_g), device=dev, dtype=torch.int64)
+    e_ids_sorted, perm_g = torch.sort(e_ids.reshape(-1))
+    gidx_g = perm_g // top_k_g
+    invp_g = torch.empty_like(perm_g)
+    invp_g[perm_g] = torch.arange(perm_g.size(0), device=dev)
+    invp_2d = invp_g.view(t_tok, top_k_g)
+    offs_g = torch.cumsum(torch.histc(e_ids_sorted.int(), bins=e_cnt, min=0, max=e_cnt - 1), dim=0, dtype=torch.int32)
+
+    hs_r = (torch.randn(t_tok, k_dim, device=dev, dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+    wgu_r = (torch.randn(e_cnt, 2 * d_ff, k_dim, device=dev, dtype=torch.bfloat16) * 0.05).requires_grad_(True)
+    wdn_r = (torch.randn(e_cnt, k_dim, d_ff, device=dev, dtype=torch.bfloat16) * 0.05).requires_grad_(True)
+    hs_k = hs_r.detach().clone().requires_grad_(True)
+    wgu_k = wgu_r.detach().clone().requires_grad_(True)
+    wdn_k = wdn_r.detach().clone().requires_grad_(True)
+
+    c_gu = quantize_moe_weight_nvfp4_2d_pair(wgu_k.transpose(-2, -1))
+    c_dn = quantize_moe_weight_nvfp4_2d_pair(wdn_k.transpose(-2, -1))
+    quantize_moe_weight_nvfp4_2d_pair(wgu_k.transpose(-2, -1), out=c_gu)
+
+    # Exact Inkling-2 SoftcappedSwiGLU reference (gate_softcap=4.0, up_softcap=25.0)
+    gu_r = grouped_gemm_torch_ref(hs_r[gidx_g], wgu_r.transpose(-2, -1), offs_g)
+    g_p, u_p = gu_r.chunk(2, dim=-1)
+    act_r = ((4.0 * torch.tanh(g_p.float() / 4.0)) * torch.sigmoid(g_p.float()) * (25.0 * torch.tanh(u_p.float() / 25.0))).to(torch.bfloat16)
+    dn_r = grouped_gemm_torch_ref(act_r, wdn_r.transpose(-2, -1), offs_g)
+
+    gu_k = grouped_gemm_nvfp4_gather_triton(hs_k, gidx_g, invp_2d, wgu_k.transpose(-2, -1), offs_g, cached_w=c_gu)
+    # Standalone SwiGLU->NVFP4->down fwd + exact BF16 dW parity (exact gu_r input)
+    gu_solo_r = gu_r.detach().clone().requires_grad_(True)
+    wdn_solo_r = wdn_r.detach().clone().requires_grad_(True)
+    gu_solo_k = gu_r.detach().clone().requires_grad_(True)
+    wdn_solo_k = wdn_r.detach().clone().requires_grad_(True)
+    gp_s, up_s = gu_solo_r.chunk(2, dim=-1)
+    act_sr = ((4.0 * torch.tanh(gp_s.float() / 4.0)) * torch.sigmoid(gp_s.float()) * (25.0 * torch.tanh(up_s.float() / 25.0))).to(torch.bfloat16)
+    dn_solo_r = grouped_gemm_torch_ref(act_sr, wdn_solo_r.transpose(-2, -1), offs_g)
+    dn_solo = grouped_gemm_nvfp4_swiglu_down_triton(
+        gu_solo_k, wdn_solo_k.transpose(-2, -1), offs_g, cached_w=c_dn, gate_softcap=4.0, up_softcap=25.0
+    )
+    assert _sqnr_db(dn_solo_r, dn_solo) > 15.0
+    gdn_s = torch.randn_like(dn_solo_r) * 0.01
+    (dn_solo_r * gdn_s).sum().backward()
+    (dn_solo * gdn_s).sum().backward()
+    assert gu_solo_r.grad is not None and gu_solo_k.grad is not None
+    assert wdn_solo_r.grad is not None and wdn_solo_k.grad is not None
+    assert _sqnr_db(gu_solo_r.grad, gu_solo_k.grad) > 13.5
+    assert _sqnr_db(wdn_solo_r.grad, wdn_solo_k.grad) > 35.0  # Exact BF16 direct dW!
+    # Standalone gate_up backward d_hs parity (1-stage 4-bit GEMM + SR)
+    hs_s = hs_r.detach().clone().requires_grad_(True)
+    wgu_s = wgu_r.detach().clone().requires_grad_(True)
+    hs_sr = hs_r.detach().clone().requires_grad_(True)
+    wgu_sr = wgu_r.detach().clone().requires_grad_(True)
+    gu_sr = grouped_gemm_torch_ref(hs_sr[gidx_g], wgu_sr.transpose(-2, -1), offs_g)
+    gu_sk = grouped_gemm_nvfp4_gather_triton(hs_s, gidx_g, invp_2d, wgu_s.transpose(-2, -1), offs_g, cached_w=c_gu)
+    ggu = torch.randn_like(gu_sr) * 0.01
+    (gu_sr * ggu).sum().backward()
+    (gu_sk * ggu).sum().backward()
+    assert hs_sr.grad is not None and hs_s.grad is not None
+    assert wgu_sr.grad is not None and wgu_s.grad is not None
+    assert _sqnr_db(hs_sr.grad, hs_s.grad) > 13.5
+    assert _sqnr_db(wgu_sr.grad, wgu_s.grad) > 35.0  # Exact BF16 gather-direct dW!
+
+    # End-to-end chained gate_up + SwiGLU->NVFP4->down fwd + bwd parity (4 chained 4-bit GEMMs through quadratic SwiGLU)
+    dn_k = grouped_gemm_nvfp4_swiglu_down_triton(
+        gu_k, wdn_k.transpose(-2, -1), offs_g, cached_w=c_dn, gate_softcap=4.0, up_softcap=25.0
+    )
+    assert _sqnr_db(gu_r, gu_k) > 14.5
+    assert _sqnr_db(dn_r, dn_k) > 11.5
+    gdn = torch.randn_like(dn_r) * 0.01
+    (dn_r * gdn).sum().backward()
+    (dn_k * gdn).sum().backward()
+    assert hs_r.grad is not None and hs_k.grad is not None
+    assert wgu_r.grad is not None and wgu_k.grad is not None
+    assert wdn_r.grad is not None and wdn_k.grad is not None
+    assert _sqnr_db(hs_r.grad, hs_k.grad) > 9.5
+    assert _sqnr_db(wdn_r.grad, wdn_k.grad) > 12.0
+    assert _sqnr_db(wgu_r.grad, wgu_k.grad) > 10.5
+
+    torch.library.opcheck(
+        torch.ops.model1.grouped_gemm_nvfp4_gather_fwd,
+        (
+            hs_k.detach().clone().requires_grad_(True),
+            gidx_g,
+            invp_2d,
+            wgu_k.detach().clone().transpose(-2, -1).requires_grad_(True),
+            offs_g,
+            *c_gu,
+        ),
+        test_utils=("test_autograd_registration", "test_faketensor"),
+    )
+    torch.library.opcheck(
+        torch.ops.model1.grouped_gemm_nvfp4_swiglu_down_fwd,
+        (
+            gu_k.detach().clone().requires_grad_(True),
+            wdn_k.detach().clone().transpose(-2, -1).requires_grad_(True),
+            offs_g,
+            *c_dn,
+            4.0,
+            25.0,
+        ),
+        test_utils=("test_autograd_registration", "test_faketensor"),
+    )
+
+    # 4. Hybrid FP8(fwd+dX) + Exact BF16(dW) with non-16-aligned N (e.g. 200,058 LMHead -> padded to 16)
+    from model1.kernels.triton import fp8_linear_hybrid_dw_triton, quantize_weight_fp8_pair
+
+    w_unaligned = (torch.randn(394, k_dim, device=dev, dtype=torch.bfloat16) * 0.05).requires_grad_(True)
+    x_ua = (torch.randn(m_dim, k_dim, device=dev, dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+    w_ua_k = w_unaligned.detach().clone().requires_grad_(True)
+    x_ua_k = x_ua.detach().clone().requires_grad_(True)
+    cw_ua = quantize_weight_fp8_pair(w_ua_k)
+    quantize_weight_fp8_pair(w_ua_k, out=cw_ua)
+    y_ua_r = torch.nn.functional.linear(x_ua, w_unaligned)
+    y_ua_k_pad = fp8_linear_hybrid_dw_triton(x_ua_k, w_ua_k, cached_w=cw_ua)
+    assert y_ua_k_pad.shape == (m_dim, 400)
+    y_ua_k = y_ua_k_pad[:, :394]
+    assert _sqnr_db(y_ua_r, y_ua_k) > 25.0
+    g_ua = torch.randn_like(y_ua_r) * 0.01
+    (y_ua_r * g_ua).sum().backward()
+    g_ua_pad = torch.nn.functional.pad(g_ua, (0, 6))
+    (y_ua_k_pad * g_ua_pad).sum().backward()
+    assert x_ua.grad is not None and x_ua_k.grad is not None
+    assert w_unaligned.grad is not None and w_ua_k.grad is not None
+    assert _sqnr_db(x_ua.grad, x_ua_k.grad) > 25.0
+    assert _sqnr_db(w_unaligned.grad, w_ua_k.grad) > 35.0  # Exact BF16 dW!
+    torch.library.opcheck(
+        torch.ops.model1.fp8_linear_hybrid_dw_fwd,
+        (x_ua.detach().clone().requires_grad_(True), w_ua_k.detach().clone().requires_grad_(True), *cw_ua),
+        test_utils=("test_autograd_registration", "test_faketensor"),
+    )
+
+
+def test_softcap_lse_gather_and_strided_rpb_and_large_symm_gram() -> None:
+    """Verify NumPy + Blackwell Triton parity & opcheck for softcap_lse_gather, strided RPB, and M=2304 Gram."""
+    from model1.kernels import dispatch_kernel, softcap_lse_gather_ref
+
+    rng = np.random.default_rng(777)
+    logits_np = rng.standard_normal((2, 16, 40)).astype(np.float32) * 8.0
+    targets_np = rng.integers(0, 34, size=(2, 15), dtype=np.int64)
+    assert dispatch_kernel("softcap_lse_gather", backend=Backend.CPU, framework=Framework.NUMPY) is softcap_lse_gather_ref
+    lse_np, zy_np = softcap_lse_gather_ref(logits_np, targets_np, softcap=30.0, n_valid_vocab=34)
+    assert lse_np.shape == (2, 15) and zy_np.shape == (2, 15)
+    u_ref = 30.0 * np.tanh(logits_np[:, :15, :34].astype(np.float64) / 30.0)
+    m_ref = np.max(u_ref, axis=-1, keepdims=True)
+    lse_chk = (m_ref.squeeze(-1) + np.log(np.sum(np.exp(u_ref - m_ref), axis=-1))).astype(np.float32)
+    assert_parity(lse_np, lse_chk, atol=1e-5, rtol=1e-5, label="softcap_lse_np")
+
+    from model1.kernels.triton._utils import HAS_TORCH, HAS_TRITON
+
+    if not HAS_TORCH:
+        return
+    import torch
+
+    from model1.kernels.triton import (
+        flash_rpb_sink_torch_ref,
+        flash_rpb_sink_triton,
+        fused_softcap_lse_gather_torch_ref,
+        fused_softcap_lse_gather_triton,
+        symm_poly_gram_triton,
+        symm_xxt_triton,
+    )
+
+    if not (HAS_TRITON and torch.cuda.is_available()):
+        return
+
+    dev = torch.device("cuda")
+    torch.manual_seed(777)
+
+    # 1. Fused Softcap + LSE + Target Gather (padded T=16->15, padded V=8208->8198, exact BF16 bwd + zero pad grads!)
+    x_r = (torch.randn(2, 16, 8208, device=dev, dtype=torch.bfloat16) * 12.0).requires_grad_(True)
+    x_k = x_r.detach().clone().requires_grad_(True)
+    y_t = torch.randint(0, 8198, (2, 15), device=dev, dtype=torch.long)
+    lse_r, zy_r = fused_softcap_lse_gather_torch_ref(x_r, y_t, softcap=30.0, n_valid_vocab=8198)
+    lse_k, zy_k = fused_softcap_lse_gather_triton(x_k, y_t, softcap=30.0, n_valid_vocab=8198)
+    assert_parity(lse_k.detach().cpu().numpy(), lse_r.detach().cpu().numpy(), atol=5e-3, rtol=1e-3, label="softcap_lse_fwd")
+    assert_parity(zy_k.detach().cpu().numpy(), zy_r.detach().cpu().numpy(), atol=5e-3, rtol=1e-3, label="softcap_zy_fwd")
+
+    g_lse = torch.randn_like(lse_r) * 0.2
+    g_zy = torch.randn_like(zy_r) * 0.2
+    (lse_r * g_lse + zy_r * g_zy).sum().backward()
+    (lse_k * g_lse + zy_k * g_zy).sum().backward()
+    assert x_r.grad is not None and x_k.grad is not None
+    assert float(x_k.grad[:, 15:, :].abs().max().item()) == 0.0
+    assert float(x_k.grad[:, :, 8198:].abs().max().item()) == 0.0
+    assert_parity(x_k.grad.float().cpu().numpy(), x_r.grad.float().cpu().numpy(), atol=5e-3, rtol=2e-2, label="softcap_lse_bwd")
+    torch.library.opcheck(
+        torch.ops.model1.softcap_lse_gather_fwd,
+        (x_r.detach().clone().requires_grad_(True), y_t, 30.0, 8198),
+        test_utils=("test_autograd_registration", "test_faketensor"),
+    )
+
+    # 2. Zero-copy strided [B, T, H, D].transpose(1, 2) Flash-RPB-Sink parity + opcheck!
+    q_base = (torch.randn(2, 128, 12, 64, device=dev, dtype=torch.bfloat16) * 0.25).requires_grad_(True)
+    k_base = (torch.randn(2, 128, 4, 64, device=dev, dtype=torch.bfloat16) * 0.25).requires_grad_(True)
+    v_base = (torch.randn(2, 128, 4, 64, device=dev, dtype=torch.bfloat16) * 0.25).requires_grad_(True)
+    rs_base = (torch.randn(2, 128, 12, 16, device=dev, dtype=torch.bfloat16) * 0.1).requires_grad_(True)
+    proj_r = (torch.randn(16, 128, device=dev, dtype=torch.bfloat16) * 0.1).requires_grad_(True)
+    sinks_base = (torch.randn(2, 128, 12, device=dev, dtype=torch.bfloat16) * 0.2).requires_grad_(True)
+
+    q_k = q_base.detach().clone().requires_grad_(True)
+    k_k = k_base.detach().clone().requires_grad_(True)
+    v_k = v_base.detach().clone().requires_grad_(True)
+    rs_k = rs_base.detach().clone().requires_grad_(True)
+    proj_k = proj_r.detach().clone().requires_grad_(True)
+    sinks_k = sinks_base.detach().clone().requires_grad_(True)
+
+    o_r, l_r = flash_rpb_sink_torch_ref(
+        q_base.transpose(1, 2),
+        k_base.transpose(1, 2),
+        v_base.transpose(1, 2),
+        rs_base.transpose(1, 2),
+        proj_r,
+        sinks_base.transpose(1, 2),
+    )
+    o_k, l_k = flash_rpb_sink_triton(
+        q_k.transpose(1, 2),
+        k_k.transpose(1, 2),
+        v_k.transpose(1, 2),
+        rs_k.transpose(1, 2),
+        proj_k,
+        sinks_k.transpose(1, 2),
+    )
+    assert o_k.stride() == q_k.transpose(1, 2).stride()
+    assert_parity(o_k.float().detach().cpu().numpy(), o_r.float().detach().cpu().numpy(), atol=2e-2, rtol=2e-2, label="rpb_strided_o")
+    assert_parity(l_k.float().detach().cpu().numpy(), l_r.float().detach().cpu().numpy(), atol=2e-2, rtol=2e-2, label="rpb_strided_lse")
+    go = torch.randn_like(o_r) * 0.1
+    (o_r * go).sum().backward()
+    (o_k * go).sum().backward()
+    for name_g, pr, pk in (
+        ("q", q_base, q_k),
+        ("k", k_base, k_k),
+        ("v", v_base, v_k),
+        ("rs", rs_base, rs_k),
+        ("proj", proj_r, proj_k),
+        ("sinks", sinks_base, sinks_k),
+    ):
+        assert pr.grad is not None and pk.grad is not None
+        assert_parity(pk.grad.float().cpu().numpy(), pr.grad.float().cpu().numpy(), atol=3e-2, rtol=3e-2, label=f"rpb_strided_d{name_g}")
+    torch.library.opcheck(
+        torch.ops.model1.flash_rpb_sink_fwd,
+        (
+            q_k.detach().clone().transpose(1, 2).requires_grad_(True),
+            k_k.detach().clone().transpose(1, 2).requires_grad_(True),
+            v_k.detach().clone().transpose(1, 2).requires_grad_(True),
+            rs_k.detach().clone().transpose(1, 2).requires_grad_(True),
+            proj_k.detach().clone().requires_grad_(True),
+            sinks_k.detach().clone().transpose(1, 2).requires_grad_(True),
+            64**-0.5,
+        ),
+        test_utils=("test_autograd_registration", "test_faketensor"),
+    )
+
+    # 3. Extended M=2304 upper-triangular symmetric Gram + fused polynomial (for Inkling-2 dense NorMuon!)
+    xg = torch.randn(2, 2304, 3072, device=dev, dtype=torch.bfloat16) * 0.02
+    g_ref = torch.bmm(xg, xg.transpose(1, 2))
+    g_tri = symm_xxt_triton(xg)
+    assert_parity(g_tri.float().cpu().numpy(), g_ref.float().cpu().numpy(), atol=2e-2, rtol=2e-2, label="symm_xxt_2304")
+    p_ref = torch.baddbmm(g_ref, g_ref, g_ref, beta=-2.9, alpha=0.55)
+    p_tri = symm_poly_gram_triton(g_tri, -2.9, 0.55)
+    assert_parity(p_tri.float().cpu().numpy(), p_ref.float().cpu().numpy(), atol=4e-2, rtol=4e-2, label="symm_poly_2304")
+
+
+

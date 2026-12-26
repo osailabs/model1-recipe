@@ -35,6 +35,7 @@ from model1.kernels.triton.flash_rpb_sink import (
     flash_rpb_sink_triton,
 )
 from model1.kernels.triton.fp8_linear import (
+    fp8_linear_hybrid_dw_triton,
     fp8_linear_pair_triton,
     fp8_linear_qkvg_triton,
     fp8_linear_torch_ref,
@@ -47,6 +48,11 @@ from model1.kernels.triton.grouped_gemm import (
     grouped_gemm_torch_ref,
     grouped_gemm_triton,
     quantize_moe_weight_fp8_pair,
+)
+from model1.kernels.triton.grouped_gemm_nvfp4 import (
+    grouped_gemm_nvfp4_gather_triton,
+    grouped_gemm_nvfp4_swiglu_down_triton,
+    quantize_moe_weight_nvfp4_2d_pair,
 )
 from model1.kernels.triton.moe import (
     moe_scatter_scale_add_torch_ref,
@@ -66,6 +72,15 @@ from model1.kernels.triton.muon import (
     symm_xxt_torch_ref,
     symm_xxt_triton,
 )
+from model1.kernels.triton.nvfp4_linear import (
+    has_blackwell_nvfp4,
+    nvfp4_linear_pair_triton,
+    nvfp4_linear_qkvg_triton,
+    nvfp4_linear_torch_ref,
+    nvfp4_linear_triton,
+    quantize_weight_nvfp4_2d_cat_pair,
+    quantize_weight_nvfp4_2d_pair,
+)
 from model1.kernels.triton.ring_rmsnorm import (
     pin4_ring_rmsnorm_torch_ref,
     pin4_ring_rmsnorm_triton,
@@ -84,6 +99,10 @@ from model1.kernels.triton.short_conv import (
 from model1.kernels.triton.sigreg import (
     sigreg_char_fn_torch_ref,
     sigreg_char_fn_triton,
+)
+from model1.kernels.triton.softcap_lse import (
+    fused_softcap_lse_gather_torch_ref,
+    fused_softcap_lse_gather_triton,
 )
 from model1.kernels.triton.spin4 import (
     spin4_rotate_heads_torch_ref,
@@ -118,14 +137,20 @@ __all__ = [
     "engram_hash_triton",
     "flash_rpb_sink_torch_ref",
     "flash_rpb_sink_triton",
+    "fp8_linear_hybrid_dw_triton",
     "fp8_linear_pair_triton",
     "fp8_linear_qkvg_triton",
     "fp8_linear_torch_ref",
     "fp8_linear_triton",
+    "fused_softcap_lse_gather_torch_ref",
+    "fused_softcap_lse_gather_triton",
     "get_num_sms",
     "grouped_gemm_gather_triton",
+    "grouped_gemm_nvfp4_gather_triton",
+    "grouped_gemm_nvfp4_swiglu_down_triton",
     "grouped_gemm_torch_ref",
     "grouped_gemm_triton",
+    "has_blackwell_nvfp4",
     "interleaved_rope_torch_ref",
     "moe_scatter_scale_add_torch_ref",
     "moe_scatter_scale_add_triton",
@@ -133,14 +158,21 @@ __all__ = [
     "moe_topk_unpermute_triton",
     "multi_query_block_attn_res_torch_ref",
     "multi_query_block_attn_res_triton",
+    "nvfp4_linear_pair_triton",
+    "nvfp4_linear_qkvg_triton",
+    "nvfp4_linear_torch_ref",
+    "nvfp4_linear_triton",
     "pin4_ring_rmsnorm_torch_ref",
     "pin4_ring_rmsnorm_triton",
     "polar_express_schedule",
     "polar_express_torch_ref",
     "polar_express_triton",
     "quantize_moe_weight_fp8_pair",
+    "quantize_moe_weight_nvfp4_2d_pair",
     "quantize_weight_fp8_cat_pair",
     "quantize_weight_fp8_pair",
+    "quantize_weight_nvfp4_2d_cat_pair",
+    "quantize_weight_nvfp4_2d_pair",
     "quat_prefix_scan_torch_ref",
     "quat_prefix_scan_triton",
     "quat_swiglu_packed_torch_ref",

@@ -29,6 +29,7 @@ preserving **exact checkpoint `state_dict` compatibility** and `<1e-3` BF16 nume
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import torch
@@ -122,7 +123,7 @@ if HAS_TRITON:
         out_off = (pid_b.to(tl.int64) * n_splits + pid_s.to(tl.int64)) * N + rn.to(tl.int64)
         tl.store(vc_part_ptr + out_off, acc * (1.0 / M), mask=n_mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["seed_m", "seed_w"])
     def _fused_sr_factored_adamw_kernel(
         p_ptr,
         g_ptr,
@@ -182,7 +183,7 @@ if HAS_TRITON:
         w_i32 = (w_new.to(tl.int32, bitcast=True) + rw_u16) & (-65536)
         tl.store(p_ptr + offs, w_i32.to(tl.float32, bitcast=True).to(tl.bfloat16), mask=mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["seed_m"])
     def _muon_momentum_nesterov_sr_kernel(
         g_ptr,
         m_ptr,
@@ -210,7 +211,7 @@ if HAS_TRITON:
         out_f = (m_new * beta1 + g_f * one_minus_beta1) if NESTEROV else m_new
         tl.store(buf_ptr + offs, out_f.to(tl.bfloat16), mask=mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["seed_w"])
     def _cautious_wd_sr_apply_kernel(
         p_ptr,
         u_ptr,
@@ -277,7 +278,7 @@ if HAS_TRITON:
         v_hat = tl.maximum(vr_new * inv_bc2, 1e-12)
         tl.store(rnsq_ptr + vr_off, row_sq / v_hat, mask=m_mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["seed_w"])
     def _normuon_fused_apply_sr_kernel(
         p_ptr,
         o_ptr,
@@ -357,12 +358,14 @@ class FusedStochasticBF16FactoredAdamW:
         self.cautious_wd = bool(cautious_wd)
 
     def zero_grad(self, set_to_none: bool = True) -> None:
-        for pg in self.param_groups:
-            for p in pg["params"]:
-                if set_to_none:
+        if set_to_none:
+            for pg in self.param_groups:
+                for p in pg["params"]:
                     p.grad = None
-                elif p.grad is not None:
-                    p.grad.zero_()
+        else:
+            grads = [p.grad for pg in self.param_groups for p in pg["params"] if p.grad is not None]
+            if grads:
+                torch._foreach_zero_(grads)
 
     @torch.no_grad()
     def step(self) -> None:
@@ -440,8 +443,8 @@ class FusedStochasticBF16FactoredAdamW:
 
                     n_elem = int(p.numel())
                     block = 1024
-                    seed_m = (self._seed + self.step_num * 1000003 + p_idx * 9176) & 0x7FFFFFFF
-                    seed_w = (seed_m ^ 0x5A5A5A5A) & 0x7FFFFFFF
+                    seed_m = ((self._seed + self.step_num * 1000003 + p_idx * 9176) & 0x7FFFFFFF) | 1
+                    seed_w = ((seed_m ^ 0x5A5A5A5A) & 0x7FFFFFFF) | 1
                     _fused_sr_factored_adamw_kernel[(triton.cdiv(n_elem, block),)](
                         p.data,
                         g_c,
@@ -661,12 +664,14 @@ class FusedPolarExpressNorMuonSR:
         self.n_adam_params = sum(p.numel() for pg in self.adamw.param_groups for p in pg["params"])
 
     def zero_grad(self, set_to_none: bool = True) -> None:
-        for pg in self.param_groups:
-            for p in pg["params"]:
-                if set_to_none:
+        if set_to_none:
+            for pg in self.param_groups:
+                for p in pg["params"]:
                     p.grad = None
-                elif p.grad is not None:
-                    p.grad.zero_()
+        else:
+            grads = [p.grad for pg in self.param_groups for p in pg["params"] if p.grad is not None]
+            if grads:
+                torch._foreach_zero_(grads)
 
     @torch.no_grad()
     def step(self) -> None:
@@ -724,7 +729,7 @@ class FusedPolarExpressNorMuonSR:
                     g_c = g_c.to(torch.bfloat16)
                 buf = torch.empty_like(g_c)
                 n_el = int(p_tensor.numel())
-                seed_m = (self._seed + self.step_num * 1000003 + idx_i * 9176) & 0x7FFFFFFF
+                seed_m = ((self._seed + self.step_num * 1000003 + idx_i * 9176) & 0x7FFFFFFF) | 1
                 if use_triton and p_tensor.is_cuda and p_tensor.is_contiguous():
                     block = 1024
                     _muon_momentum_nesterov_sr_kernel[(triton.cdiv(n_el, block),)](
@@ -756,7 +761,7 @@ class FusedPolarExpressNorMuonSR:
             ) -> None:
                 st_i = self.muon_state[id(p_tensor)]
                 vr = st_i["v_row"]  # [B_s, M_s] FP32
-                seed_w = ((self._seed + self.step_num * 1000003 + idx_i * 9176) ^ 0x5A5A5A5A) & 0x7FFFFFFF
+                seed_w = (((self._seed + self.step_num * 1000003 + idx_i * 9176) ^ 0x5A5A5A5A) & 0x7FFFFFFF) | 1
 
                 if (
                     use_triton
@@ -832,7 +837,7 @@ class FusedPolarExpressNorMuonSR:
 
             # 2. Process 2D dense hidden matrices in shape-matched batches
             for (m_raw, n_raw, split_gu), items in dense_buckets.items():
-                chunk_sz = 8 if max(m_raw, n_raw) >= 1536 else 24
+                chunk_sz = 24
                 for c0 in range(0, len(items), chunk_sz):
                     sub = items[c0 : c0 + chunk_sz]
                     bufs = []
@@ -1004,19 +1009,32 @@ def _fast_linear(
     x: torch.Tensor,
     lin: nn.Linear,
     use_fp8: bool,
-    cached_w: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    cached_w: tuple[torch.Tensor, ...] | None = None,
+    *,
+    use_nvfp4: bool = False,
+    nvfp4_dw_precision: str = "fp8",
 ) -> torch.Tensor:
     if (
-        use_fp8
+        (use_nvfp4 or use_fp8)
         and x.is_cuda
         and x.dtype == torch.bfloat16
         and lin.weight.dtype == torch.bfloat16
-        and min(lin.in_features, lin.out_features) >= 384
+        and min(lin.in_features, lin.out_features) >= 1536
         and max(lin.in_features, lin.out_features) >= 2048
     ):
+        if use_nvfp4:
+            from model1.kernels.triton import nvfp4_linear_triton
+
+            return nvfp4_linear_triton(
+                x,
+                lin.weight,
+                bias=lin.bias,
+                cached_w=cached_w,  # type: ignore[arg-type]
+                dw_precision=nvfp4_dw_precision,
+            )
         from model1.kernels.triton import fp8_linear_triton
 
-        return fp8_linear_triton(x, lin.weight, bias=lin.bias, cached_w=cached_w)
+        return fp8_linear_triton(x, lin.weight, bias=lin.bias, cached_w=cached_w)  # type: ignore[arg-type]
     return F.linear(x, lin.weight, lin.bias)
 
 
@@ -1030,8 +1048,10 @@ def _fast_self_attn(
     *,
     is_full: bool,
     use_fp8: bool,
+    use_nvfp4: bool = False,
+    nvfp4_dw_precision: str = "fp8",
     use_fast_rpb_attn: bool = False,
-    fp8_w: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
+    fp8_w: dict[str, tuple[torch.Tensor, ...]] | None = None,
     ekv_k: torch.Tensor | None = None,
     ekv_v: torch.Tensor | None = None,
     ekv_scale_k: torch.Tensor | None = None,
@@ -1050,7 +1070,31 @@ def _fast_self_attn(
     # Q, K, V, O_gate projections: fuse 4-way QKV+Og (sliding non-msg) or 2-way Q+Og (all other layers!)
     same_qkv = (k_in is q_in) and (v_in is q_in) and (reused_k_ctx is None) and (reused_v_ctx is None)
     o_gate_raw: torch.Tensor | None = None
-    if use_fp8 and same_qkv and ("qkvg" in fw):
+    if use_nvfp4 and same_qkv and ("qkvg" in fw):
+        from model1.kernels.triton import nvfp4_linear_qkvg_triton
+
+        q_lin, k_lin, v_lin, o_gate_raw = nvfp4_linear_qkvg_triton(
+            q_in,
+            attn.q_proj.linear.weight,
+            attn.k_proj.linear.weight,
+            attn.v_proj.linear.weight,
+            attn.o_proj.gate_proj.weight,
+            cached_w=fw["qkvg"],  # type: ignore[arg-type]
+            dw_precision=nvfp4_dw_precision,
+        )
+    elif use_nvfp4 and ("qog" in fw):
+        from model1.kernels.triton import nvfp4_linear_pair_triton
+
+        q_lin, o_gate_raw = nvfp4_linear_pair_triton(
+            q_in,
+            attn.q_proj.linear.weight,
+            attn.o_proj.gate_proj.weight,
+            cached_w=fw["qog"],  # type: ignore[arg-type]
+            dw_precision=nvfp4_dw_precision,
+        )
+        k_lin = None
+        v_lin = None
+    elif use_fp8 and same_qkv and ("qkvg" in fw):
         from model1.kernels.triton import fp8_linear_qkvg_triton
 
         q_lin, k_lin, v_lin, o_gate_raw = fp8_linear_qkvg_triton(
@@ -1059,7 +1103,7 @@ def _fast_self_attn(
             attn.k_proj.linear.weight,
             attn.v_proj.linear.weight,
             attn.o_proj.gate_proj.weight,
-            cached_w=fw["qkvg"],
+            cached_w=fw["qkvg"],  # type: ignore[arg-type]
         )
     elif use_fp8 and ("qog" in fw):
         from model1.kernels.triton import fp8_linear_pair_triton
@@ -1068,12 +1112,19 @@ def _fast_self_attn(
             q_in,
             attn.q_proj.linear.weight,
             attn.o_proj.gate_proj.weight,
-            cached_w=fw["qog"],
+            cached_w=fw["qog"],  # type: ignore[arg-type]
         )
         k_lin = None
         v_lin = None
     else:
-        q_lin = _fast_linear(q_in, attn.q_proj.linear, use_fp8, fw.get("q"))
+        q_lin = _fast_linear(
+            q_in,
+            attn.q_proj.linear,
+            use_fp8,
+            fw.get("q"),
+            use_nvfp4=use_nvfp4,
+            nvfp4_dw_precision=nvfp4_dw_precision,
+        )
         k_lin = None
         v_lin = None
 
@@ -1085,7 +1136,18 @@ def _fast_self_attn(
         k_ctx = reused_k_ctx
     else:
         assert k_in is not None
-        k_ctx = k_lin if k_lin is not None else _fast_linear(k_in, attn.k_proj.linear, use_fp8, fw.get("k"))
+        k_ctx = (
+            k_lin
+            if k_lin is not None
+            else _fast_linear(
+                k_in,
+                attn.k_proj.linear,
+                use_fp8,
+                fw.get("k"),
+                use_nvfp4=use_nvfp4,
+                nvfp4_dw_precision=nvfp4_dw_precision,
+            )
+        )
         if is_full:
             k_ctx = _fast_dyn_short_conv_4tap(
                 k_ctx, k_in, attn.k_proj.sconv.static_weight, attn.k_proj.sconv.weight_proj, n_kv
@@ -1107,7 +1169,18 @@ def _fast_self_attn(
         v_ctx = reused_v_ctx
     else:
         assert v_in is not None
-        v_ctx = v_lin if v_lin is not None else _fast_linear(v_in, attn.v_proj.linear, use_fp8, fw.get("v"))
+        v_ctx = (
+            v_lin
+            if v_lin is not None
+            else _fast_linear(
+                v_in,
+                attn.v_proj.linear,
+                use_fp8,
+                fw.get("v"),
+                use_nvfp4=use_nvfp4,
+                nvfp4_dw_precision=nvfp4_dw_precision,
+            )
+        )
         if is_full:
             v_ctx = _fast_dyn_short_conv_4tap(
                 v_ctx, v_in, attn.v_proj.sconv.static_weight, attn.v_proj.sconv.weight_proj, n_kv
@@ -1157,10 +1230,33 @@ def _fast_self_attn(
         out = (out_h.float() * gate).to(q.dtype).transpose(1, 2).reshape(bsz, seq_len, -1)
 
     # Gated output projection (reusing fused o_gate_raw when computed alongside Q!)
-    og_pre = o_gate_raw if o_gate_raw is not None else _fast_linear(q_in, attn.o_proj.gate_proj, use_fp8, fw.get("og"))
+    og_pre = (
+        o_gate_raw
+        if o_gate_raw is not None
+        else _fast_linear(
+            q_in,
+            attn.o_proj.gate_proj,
+            use_fp8,
+            fw.get("og"),
+            use_nvfp4=use_nvfp4,
+            nvfp4_dw_precision=nvfp4_dw_precision,
+        )
+    )
     o_gate = torch.sigmoid(og_pre.float())
     out = (out.float() * o_gate).to(out.dtype)
-    return _fast_linear(out, attn.o_proj.linear, use_fp8, fw.get("o")), k_ctx, v_ctx
+    # O_proj [3072, 2304] is 1.19x faster AND higher precision (28.5 dB) in Step-Cached FP8 than NVFP4 on sm_120!
+    return (
+        _fast_linear(
+            out,
+            attn.o_proj.linear,
+            use_fp8 or use_nvfp4,
+            fw.get("o"),
+            use_nvfp4=False,
+            nvfp4_dw_precision=nvfp4_dw_precision,
+        ),
+        k_ctx,
+        v_ctx,
+    )
 
 
 def _fast_moe_with_hub(
@@ -1171,7 +1267,12 @@ def _fast_moe_with_hub(
     *,
     use_fp8: bool,
     use_fp8_moe: bool = False,
-    fp8_w: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
+    use_nvfp4: bool = False,
+    use_nvfp4_moe: bool = False,
+    nvfp4_dw_precision: str = "fp8",
+    mlp_gate_softcap: float = 0.0,
+    mlp_up_softcap: float = 0.0,
+    fp8_w: dict[str, tuple[torch.Tensor, ...]] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact Inkling2LoopSparseMoeBlock + LoopMoEPassBias + SharedSwiGLUHub returning `(out, selected_experts)`."""
     bsz, seq_len, hidden_dim = hidden_states.shape
@@ -1188,9 +1289,11 @@ def _fast_moe_with_hub(
     weights = scores.gather(1, indices)
     weights = (weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)) * gate.routed_scaling_factor
 
-    # Zero-host-sync Blackwell Triton Grouped GEMM (Fused Top-K Gather + sm_120 FP8!) + Zero-Atomic Top-K Unpermute!
+    # Zero-host-sync Blackwell Triton Grouped GEMM (NVFP4 Super-Fused or FP8!) + Zero-Atomic Top-K Unpermute!
     from model1.kernels.triton import (
         grouped_gemm_gather_triton,
+        grouped_gemm_nvfp4_gather_triton,
+        grouped_gemm_nvfp4_swiglu_down_triton,
         grouped_gemm_triton,
         moe_topk_unpermute_triton,
     )
@@ -1209,24 +1312,42 @@ def _fast_moe_with_hub(
     tokens_per_expert = torch.histc(expert_ids_g.int(), bins=experts.num_experts, min=0, max=experts.num_experts - 1)
     offsets = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
 
-    proj_out = grouped_gemm_gather_triton(
-        hs_flat.to(experts.gate_up_proj.dtype),
-        gather_idx,
-        inv_perm_2d,
-        experts.gate_up_proj.transpose(-2, -1),
-        offsets,
-        use_fp8=use_fp8_moe,
-        cached_w=fw.get("moe_gu"),
-    )
-    gate_part, up_part = proj_out.chunk(2, dim=-1)
-    act_out = experts.act_fn(gate_part, up_part)
-    down_out = grouped_gemm_triton(
-        act_out.to(experts.down_proj.dtype),
-        experts.down_proj.transpose(-2, -1),
-        offsets,
-        use_fp8=use_fp8_moe,
-        cached_w=fw.get("moe_down"),
-    )
+    if use_nvfp4_moe:
+        proj_out = grouped_gemm_nvfp4_gather_triton(
+            hs_flat.to(experts.gate_up_proj.dtype),
+            gather_idx,
+            inv_perm_2d,
+            experts.gate_up_proj.transpose(-2, -1),
+            offsets,
+            cached_w=fw.get("moe_gu"),  # type: ignore[arg-type]
+        )
+        down_out = grouped_gemm_nvfp4_swiglu_down_triton(
+            proj_out,
+            experts.down_proj.transpose(-2, -1),
+            offsets,
+            cached_w=fw.get("moe_down"),  # type: ignore[arg-type]
+            gate_softcap=mlp_gate_softcap,
+            up_softcap=mlp_up_softcap,
+        )
+    else:
+        proj_out = grouped_gemm_gather_triton(
+            hs_flat.to(experts.gate_up_proj.dtype),
+            gather_idx,
+            inv_perm_2d,
+            experts.gate_up_proj.transpose(-2, -1),
+            offsets,
+            use_fp8=use_fp8_moe,
+            cached_w=fw.get("moe_gu"),  # type: ignore[arg-type]
+        )
+        gate_part, up_part = proj_out.chunk(2, dim=-1)
+        act_out = experts.act_fn(gate_part, up_part)
+        down_out = grouped_gemm_triton(
+            act_out.to(experts.down_proj.dtype),
+            experts.down_proj.transpose(-2, -1),
+            offsets,
+            use_fp8=use_fp8_moe,
+            cached_w=fw.get("moe_down"),  # type: ignore[arg-type]
+        )
 
     routed = moe_topk_unpermute_triton(
         down_out,
@@ -1237,9 +1358,23 @@ def _fast_moe_with_hub(
     routed = routed.view(bsz, seq_len, hidden_dim)
 
     if shared_hub is not None:
-        gu = _fast_linear(hidden_states, shared_hub.gate_up, use_fp8, fw.get("hub_gu"))
+        gu = _fast_linear(
+            hidden_states,
+            shared_hub.gate_up,
+            use_fp8,
+            fw.get("hub_gu"),
+            use_nvfp4=use_nvfp4,
+            nvfp4_dw_precision=nvfp4_dw_precision,
+        )
         hg, hu = gu.chunk(2, dim=-1)
-        hub_out = _fast_linear(F.silu(hg) * hu, shared_hub.down, use_fp8, fw.get("hub_down"))
+        hub_out = _fast_linear(
+            F.silu(hg) * hu,
+            shared_hub.down,
+            use_fp8,
+            fw.get("hub_down"),
+            use_nvfp4=use_nvfp4,
+            nvfp4_dw_precision=nvfp4_dw_precision,
+        )
         routed = routed + hub_out
 
     return routed, tokens_per_expert
@@ -1260,8 +1395,13 @@ class _CompiledLayerBlock(nn.Module):
         ekv_p2_stage: nn.Module | None = None,
         use_fp8: bool = False,
         use_fp8_moe: bool = False,
+        use_nvfp4: bool = False,
+        use_nvfp4_moe: bool = False,
+        nvfp4_dw_precision: str = "fp8",
+        mlp_gate_softcap: float = 0.0,
+        mlp_up_softcap: float = 0.0,
         use_fast_rpb_attn: bool = False,
-        fp8_w: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
+        fp8_w: dict[str, tuple[torch.Tensor, ...]] | None = None,
     ) -> None:
         super().__init__()
         self.layer = layer
@@ -1273,6 +1413,11 @@ class _CompiledLayerBlock(nn.Module):
         self.ekv_p2_stage = ekv_p2_stage
         self.use_fp8 = use_fp8
         self.use_fp8_moe = use_fp8_moe
+        self.use_nvfp4 = use_nvfp4
+        self.use_nvfp4_moe = use_nvfp4_moe
+        self.nvfp4_dw_precision = nvfp4_dw_precision
+        self.mlp_gate_softcap = float(mlp_gate_softcap)
+        self.mlp_up_softcap = float(mlp_up_softcap)
         self.use_fast_rpb_attn = use_fast_rpb_attn
         self.fp8_w = fp8_w or {}
 
@@ -1364,6 +1509,8 @@ class _CompiledLayerBlock(nn.Module):
             block_mask,
             is_full=self.is_full,
             use_fp8=self.use_fp8,
+            use_nvfp4=self.use_nvfp4,
+            nvfp4_dw_precision=self.nvfp4_dw_precision,
             use_fast_rpb_attn=self.use_fast_rpb_attn,
             fp8_w=self.fp8_w,
             ekv_k=ekv_k,
@@ -1401,6 +1548,11 @@ class _CompiledLayerBlock(nn.Module):
             self.shared_hub,
             use_fp8=self.use_fp8,
             use_fp8_moe=self.use_fp8_moe,
+            use_nvfp4=self.use_nvfp4,
+            use_nvfp4_moe=self.use_nvfp4_moe,
+            nvfp4_dw_precision=self.nvfp4_dw_precision,
+            mlp_gate_softcap=self.mlp_gate_softcap,
+            mlp_up_softcap=self.mlp_up_softcap,
             fp8_w=self.fp8_w,
         )
         mlp_out = _fast_short_conv_4tap(mlp_out, layer.post_mlp_convolution.conv1d.weight)
@@ -1455,7 +1607,13 @@ class FastGraftedInkling2Engine:
         ckpt_fraction: float = 0.35,
         use_fp8_linear: bool = False,
         use_fp8_moe: bool = False,
+        use_nvfp4_linear: bool = False,
+        use_nvfp4_moe: bool = False,
+        nvfp4_dw_precision: str = "fp8",
+        nvfp4_skip_edge_layers: int = 1,
+        use_fp8_lm_head: bool = False,
         use_fast_rpb_attn: bool = False,
+        use_cuda_graphs: bool = False,
         cache_fp8_weights: bool = True,
         router_bias_gamma: float = 1e-3,
     ) -> None:
@@ -1466,30 +1624,47 @@ class FastGraftedInkling2Engine:
         self.seq_len = int(seq_len)
         self.ckpt_mode = str(ckpt_mode)
         self.ckpt_fraction = float(ckpt_fraction)
-        self.use_fp8_linear = bool(use_fp8_linear)
-        self.use_fp8_moe = bool(use_fp8_moe)
+        self.use_nvfp4_linear = bool(use_nvfp4_linear)
+        self.use_nvfp4_moe = bool(use_nvfp4_moe)
+        self.nvfp4_dw_precision = str(nvfp4_dw_precision)
+        self.nvfp4_skip_edge_layers = int(nvfp4_skip_edge_layers)
+        self.use_fp8_lm_head = bool(use_fp8_lm_head)
+        # Edge layers (e.g. layers 0 & 23) automatically retain Step-Cached FP8 when NVFP4 is enabled!
+        self.use_fp8_linear = bool(use_fp8_linear or self.use_nvfp4_linear)
+        self.use_fp8_moe = bool(use_fp8_moe or self.use_nvfp4_moe)
         self.use_fast_rpb_attn = bool(use_fast_rpb_attn)
         self.cache_fp8_weights = bool(cache_fp8_weights)
         self.router_bias_gamma = float(router_bias_gamma)
 
         self.device = next(model.parameters()).device
+        self.use_cuda_graphs = bool(use_cuda_graphs and compile_layers and self.device.type == "cuda")
         self.n_layers = int(self.cfg.num_hidden_layers)
         self.n_experts = int(self.cfg.n_routed_experts)
         self.core_s = int(self.cfg.loop_layer_index_start)
         self.core_e = int(self.cfg.loop_layer_index_end)
         self.n_passes = int(self.cfg.loop_num_passes)
         self.total_eff_layers = self.n_layers + (self.n_passes - 1) * (self.core_e - self.core_s)
+        self.mlp_gate_softcap = float(getattr(self.cfg, "mlp_gate_softcap", 0.0) or 0.0)
+        self.mlp_up_softcap = float(getattr(self.cfg, "mlp_up_softcap", 0.0) or 0.0)
 
-        # Static step-cached FP8 weight buffers (updated in-place once per opt.step() -> 24x core amortization, 0 recompiles!)
-        self._fp8_cache_specs: list[
-            tuple[str, Any, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]
-        ] = []
-        self._layer_fp8_w: list[dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]] = []
-        if self.cache_fp8_weights and (self.use_fp8_linear or self.use_fp8_moe) and self.device.type == "cuda":
+        def _is_nvfp4_layer(li: int) -> bool:
+            sk = self.nvfp4_skip_edge_layers
+            return sk <= li < (self.n_layers - sk)
+
+        # Static step-cached FP8/NVFP4 weight buffers (refreshed strictly in-place once per opt.step() -> 0 DtoD copies!)
+        self._fp8_cache_specs: list[tuple[str, Any, tuple[torch.Tensor, ...]]] = []
+        self._layer_fp8_w: list[dict[str, tuple[torch.Tensor, ...]]] = []
+        if (
+            self.cache_fp8_weights
+            and (self.use_fp8_linear or self.use_fp8_moe or self.use_nvfp4_linear or self.use_nvfp4_moe)
+            and self.device.type == "cuda"
+        ):
             from model1.kernels.triton import (
                 quantize_moe_weight_fp8_pair,
+                quantize_moe_weight_nvfp4_2d_pair,
                 quantize_weight_fp8_cat_pair,
                 quantize_weight_fp8_pair,
+                quantize_weight_nvfp4_2d_cat_pair,
             )
 
             for li in range(self.n_layers):
@@ -1497,8 +1672,13 @@ class FastGraftedInkling2Engine:
                 is_full_l = self.cfg.layer_types[li] != "hybrid_sliding"
                 is_core_l = self.core_s <= li < self.core_e
                 hub = model.shared_hubs[li] if self.gcfg.enable_shared_hub else None
-                fw: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-                if self.use_fp8_linear:
+                fw: dict[str, tuple[torch.Tensor, ...]] = {}
+                layer_nvfp4_lin = self.use_nvfp4_linear and _is_nvfp4_layer(li)
+                layer_nvfp4_moe = self.use_nvfp4_moe and _is_nvfp4_layer(li)
+
+                if layer_nvfp4_lin or self.use_fp8_linear:
+                    q_cat = quantize_weight_nvfp4_2d_cat_pair if layer_nvfp4_lin else quantize_weight_fp8_cat_pair
+                    k_cat = "nvfp4_cat" if layer_nvfp4_lin else "fp8_cat"
                     attn_m = layer.self_attn
                     if (not is_full_l) and (not is_core_l) and (not getattr(self.gcfg, "enable_engram_kv", False)):
                         # Preamble/Coda sliding layers: fuse 4-way (Q, K, V, O_gate) into 1 [8192, 2304] GEMM!
@@ -1508,41 +1688,56 @@ class FastGraftedInkling2Engine:
                             attn_m.v_proj.linear.weight,
                             attn_m.o_proj.gate_proj.weight,
                         )
-                        bufs = quantize_weight_fp8_cat_pair(w_tup)
+                        bufs = q_cat(w_tup)
                         fw["qkvg"] = bufs
-                        self._fp8_cache_specs.append(("cat", w_tup, bufs))
+                        self._fp8_cache_specs.append((k_cat, w_tup, bufs))
                     else:
-                        # Core & Full layers: fuse 2-way (Q, O_gate) [6144, 2304] + separate K, V!
+                        # Core & Full layers: fuse 2-way (Q, O_gate) [6144, 2304] in NVFP4/FP8; K/V [512, 2304] stay exact BF16 (2.5-3.9x faster!)
                         w_qog = (attn_m.q_proj.linear.weight, attn_m.o_proj.gate_proj.weight)
-                        bufs_qog = quantize_weight_fp8_cat_pair(w_qog)
+                        bufs_qog = q_cat(w_qog)
                         fw["qog"] = bufs_qog
-                        self._fp8_cache_specs.append(("cat", w_qog, bufs_qog))
-                        for key, lin in (("k", attn_m.k_proj.linear), ("v", attn_m.v_proj.linear)):
-                            bufs = quantize_weight_fp8_pair(lin.weight)
-                            fw[key] = bufs
-                            self._fp8_cache_specs.append(("lin", lin.weight, bufs))
+                        self._fp8_cache_specs.append((k_cat, w_qog, bufs_qog))
                     bufs_o = quantize_weight_fp8_pair(attn_m.o_proj.linear.weight)
                     fw["o"] = bufs_o
-                    self._fp8_cache_specs.append(("lin", attn_m.o_proj.linear.weight, bufs_o))
-                    if hub is not None:
-                        for key, lin in (("hub_gu", hub.gate_up), ("hub_down", hub.down)):
-                            bufs = quantize_weight_fp8_pair(lin.weight)
-                            fw[key] = bufs
-                            self._fp8_cache_specs.append(("lin", lin.weight, bufs))
-                if self.use_fp8_moe:
+                    self._fp8_cache_specs.append(("fp8_lin", attn_m.o_proj.linear.weight, bufs_o))
+
+                if layer_nvfp4_moe:
+                    for key, w_p in (
+                        ("moe_gu", layer.mlp.experts.gate_up_proj),
+                        ("moe_down", layer.mlp.experts.down_proj),
+                    ):
+                        bufs = quantize_moe_weight_nvfp4_2d_pair(w_p.transpose(-2, -1))
+                        fw[key] = bufs
+                        self._fp8_cache_specs.append(("nvfp4_moe", w_p, bufs))
+                elif self.use_fp8_moe:
                     for key, w_p in (
                         ("moe_gu", layer.mlp.experts.gate_up_proj),
                         ("moe_down", layer.mlp.experts.down_proj),
                     ):
                         bufs = quantize_moe_weight_fp8_pair(w_p)
                         fw[key] = bufs
-                        self._fp8_cache_specs.append(("moe", w_p, bufs))
+                        self._fp8_cache_specs.append(("fp8_moe", w_p, bufs))
                 self._layer_fp8_w.append(fw)
         else:
             self._layer_fp8_w = [{} for _ in range(self.n_layers)]
 
+        # Optional Step-Cached Hybrid FP8(fwd+dX) + Exact BF16(dW) 200K LMHead (`1.28x` faster, zero-copy N=200058->200064!)
+        self._lm_head_fp8_w: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        if (
+            self.use_fp8_lm_head
+            and self.device.type == "cuda"
+            and self.base.lm_head.weight.dtype == torch.bfloat16
+            and self.base.lm_head.weight.shape[1] % 16 == 0
+        ):
+            from model1.kernels.triton import quantize_weight_fp8_pair
+
+            lm_bufs = quantize_weight_fp8_pair(self.base.lm_head.weight)
+            self._lm_head_fp8_w = lm_bufs
+            self._fp8_cache_specs.append(("fp8_lin", self.base.lm_head.weight, lm_bufs))
+
         # Build stateless layer wrappers (referencing exact existing modules/parameters!)
         self._blocks: list[Any] = []
+        blk_compile_mode = "reduce-overhead" if self.use_cuda_graphs else "default"
         ekv_stages = getattr(model, "ekv_p2_stage", None)
         for li in range(self.n_layers):
             layer = self.base.model.layers[li]
@@ -1556,6 +1751,8 @@ class FastGraftedInkling2Engine:
                 if (ekv_stages is not None and len(ekv_stages) > 0 and self.core_s <= li < self.core_e)
                 else None
             )
+            layer_nvfp4_lin = self.use_nvfp4_linear and _is_nvfp4_layer(li)
+            layer_nvfp4_moe = self.use_nvfp4_moe and _is_nvfp4_layer(li)
             blk = _CompiledLayerBlock(
                 layer,
                 is_full=is_full,
@@ -1564,12 +1761,17 @@ class FastGraftedInkling2Engine:
                 ple=ple,
                 engram_ple=ep_l,
                 ekv_p2_stage=p2_st,
-                use_fp8=self.use_fp8_linear,
-                use_fp8_moe=self.use_fp8_moe,
+                use_fp8=self.use_fp8_linear and (not layer_nvfp4_lin),
+                use_fp8_moe=self.use_fp8_moe and (not layer_nvfp4_moe),
+                use_nvfp4=layer_nvfp4_lin,
+                use_nvfp4_moe=layer_nvfp4_moe,
+                nvfp4_dw_precision=self.nvfp4_dw_precision,
+                mlp_gate_softcap=self.mlp_gate_softcap,
+                mlp_up_softcap=self.mlp_up_softcap,
                 use_fast_rpb_attn=self.use_fast_rpb_attn,
                 fp8_w=self._layer_fp8_w[li],
             )
-            self._blocks.append(torch.compile(blk) if compile_layers else blk)
+            self._blocks.append(torch.compile(blk, mode=blk_compile_mode) if compile_layers else blk)
         self._ep_bank_fn = (
             torch.compile(model.ep_bank)
             if (compile_layers and getattr(model, "ep_bank", None) is not None)
@@ -1581,7 +1783,10 @@ class FastGraftedInkling2Engine:
             else getattr(model, "ekv_bank", None)
         )
 
-        # Compiled zero-sync chunked vocab + copy-pointer slice op!
+        # Compiled zero-sync chunked vocab + copy-pointer slice op (zero FP32 logits, zero SliceBackward0 copy!)
+        lm_fp8_w = self._lm_head_fp8_w
+        n_valid_vocab = int(self.base.lm_head.weight.shape[0])
+
         def _slice_loss_op(
             h_c: torch.Tensor,
             lm_w: torch.Tensor,
@@ -1591,10 +1796,17 @@ class FastGraftedInkling2Engine:
             has_match: torch.Tensor,
             softcap: float,
         ) -> tuple[torch.Tensor, torch.Tensor]:
-            logits = F.linear(h_c, lm_w).float()
-            logits = torch.tanh(logits * (1.0 / softcap)) * softcap
-            logz_v = torch.logsumexp(logits, dim=-1)
-            z_y = logits.gather(-1, tgt_c.unsqueeze(-1)).squeeze(-1)
+            from model1.kernels.triton import fused_softcap_lse_gather_triton
+
+            if lm_fp8_w is not None:
+                from model1.kernels.triton import fp8_linear_hybrid_dw_triton
+
+                logits = fp8_linear_hybrid_dw_triton(h_c, lm_w, cached_w=lm_fp8_w)
+            else:
+                logits = F.linear(h_c, lm_w)
+            logz_v, z_y = fused_softcap_lse_gather_triton(
+                logits, tgt_c, softcap=softcap, n_valid_vocab=n_valid_vocab
+            )
             if p_c is not None:
                 p_anch = p_c + logz_v.detach().unsqueeze(-1)
                 logz_c = torch.logsumexp(p_anch, dim=-1)
@@ -1639,26 +1851,31 @@ class FastGraftedInkling2Engine:
 
     @torch.no_grad()
     def refresh_fp8_weight_cache(self) -> None:
-        """Refresh static FP8 weight buffers in-place ONCE after `opt.step()` (24x core amortization, 0 recompiles)."""
+        """Refresh static FP8/NVFP4 weight buffers STRICTLY IN-PLACE ONCE after `opt.step()` (0 DtoD copies!)."""
         if not self._fp8_cache_specs:
             return
         from model1.kernels.triton import (
             quantize_moe_weight_fp8_pair,
+            quantize_moe_weight_nvfp4_2d_pair,
             quantize_weight_fp8_cat_pair,
             quantize_weight_fp8_pair,
+            quantize_weight_nvfp4_2d_cat_pair,
+            quantize_weight_nvfp4_2d_pair,
         )
 
-        for kind, w_spec, (b0, b1, b2, b3) in self._fp8_cache_specs:
-            if kind == "moe":
-                n0, n1, n2, n3 = quantize_moe_weight_fp8_pair(w_spec)
-            elif kind == "cat":
-                n0, n1, n2, n3 = quantize_weight_fp8_cat_pair(w_spec)
+        for kind, w_spec, bufs in self._fp8_cache_specs:
+            if kind == "nvfp4_moe":
+                quantize_moe_weight_nvfp4_2d_pair(w_spec.transpose(-2, -1), out=bufs)  # type: ignore[arg-type]
+            elif kind == "nvfp4_cat":
+                quantize_weight_nvfp4_2d_cat_pair(w_spec, out=bufs)  # type: ignore[arg-type]
+            elif kind == "nvfp4_lin":
+                quantize_weight_nvfp4_2d_pair(w_spec, out=bufs)  # type: ignore[arg-type]
+            elif kind == "fp8_moe":
+                quantize_moe_weight_fp8_pair(w_spec, out=bufs)  # type: ignore[arg-type]
+            elif kind == "fp8_cat":
+                quantize_weight_fp8_cat_pair(w_spec, out=bufs)  # type: ignore[arg-type]
             else:
-                n0, n1, n2, n3 = quantize_weight_fp8_pair(w_spec)
-            b0.copy_(n0)
-            b1.copy_(n1)
-            b2.copy_(n2)
-            b3.copy_(n3)
+                quantize_weight_fp8_pair(w_spec, out=bufs)  # type: ignore[arg-type]
 
     def _call_layer(
         self,
@@ -1835,6 +2052,12 @@ class FastGraftedInkling2Engine:
                 self.router_counts[li] += sel.to(torch.float64)
         return out, k_ctx_out, v_ctx_out
 
+    def preallocate_static_grads(self) -> None:
+        """Pre-allocate static `.grad` buffers required by CUDA Graphs (`set_to_none=False`)."""
+        for p in self.model.parameters():
+            if p.requires_grad and p.grad is None:
+                p.grad = torch.zeros_like(p)
+
     def forward_hidden(
         self,
         input_ids: torch.Tensor,
@@ -1842,6 +2065,8 @@ class FastGraftedInkling2Engine:
         is_train: bool = True,
         n_passes: int | None = None,
     ) -> torch.Tensor:
+        if self.use_cuda_graphs:
+            torch.compiler.cudagraph_mark_step_begin()
         active_passes = self.n_passes if n_passes is None else int(n_passes)
         bsz, seq_len = input_ids.shape
         pos = self._get_pos(seq_len)
@@ -2092,7 +2317,15 @@ class FastGraftedInkling2Engine:
 
         for c0 in range(0, t_len, slice_t):
             c1 = min(t_len, c0 + slice_t)
-            h_c = h_s[:, c0:c1, :].detach().requires_grad_(True) if do_backward else h_s[:, c0:c1, :]
+            cur_len = c1 - c0
+            h_raw = h_s[:, c0:c1, :]
+            pad_t = 0
+            if self._lm_head_fp8_w is not None and ((cur_len * _b) % 16 != 0):
+                step_t = 16 // math.gcd(16, _b)
+                pad_t = (step_t - (cur_len % step_t)) % step_t
+                if pad_t > 0:
+                    h_raw = F.pad(h_raw, (0, 0, 0, pad_t))
+            h_c = h_raw.detach().requires_grad_(True) if do_backward else h_raw
             p_c = (
                 (ptr_scores_full[:, c0:c1, :].detach().requires_grad_(True) if do_backward else ptr_scores_full[:, c0:c1, :])
                 if ptr_scores_full is not None
@@ -2105,7 +2338,7 @@ class FastGraftedInkling2Engine:
             if do_backward:
                 (nll_tok.mean() * scale).backward()
                 assert d_h_all is not None and h_c.grad is not None
-                d_h_all[:, c0:c1, :] = h_c.grad
+                d_h_all[:, c0:c1, :] = h_c.grad[:, :cur_len, :] if pad_t > 0 else h_c.grad
                 if p_c is not None:
                     assert d_ptr_all is not None and p_c.grad is not None
                     d_ptr_all[:, c0:c1, :] = p_c.grad

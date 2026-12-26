@@ -872,3 +872,71 @@ def multi_query_block_attn_res_ref(
     w = ex / np.sum(ex, axis=-1, keepdims=True)
     out = np.einsum("...qs,...sd->...qd", w, k)
     return out.astype(orig_dtype)
+
+
+@register_kernel(
+    "nvfp4_linear",
+    backend=Backend.CPU,
+    framework=Framework.NUMPY,
+    priority=-100,
+    dtypes=("fp64", "fp32", "bf16"),
+    description="Reference float64 linear projection (`x @ weight^T + bias`) for Blackwell sm_120 NVFP4 parity",
+)
+def nvfp4_linear_ref(
+    x: np.ndarray,
+    weight: np.ndarray,
+    bias: np.ndarray | None = None,
+) -> np.ndarray:
+    """Exact float64 linear reference for `nvfp4_linear` (`x @ weight^T + bias`)."""
+    return fp8_linear_ref(x, weight, bias)
+
+
+@register_kernel(
+    "grouped_gemm_nvfp4_gather",
+    backend=Backend.CPU,
+    framework=Framework.NUMPY,
+    priority=-100,
+    dtypes=("fp64", "fp32", "bf16"),
+    description="Reference float64 gather grouped GEMM (`x_unique[gather_idx] @ weights[e]`) for NVFP4 MoE parity",
+)
+def grouped_gemm_nvfp4_gather_ref(
+    x_unique: np.ndarray,
+    gather_idx: np.ndarray,
+    _inv_perm_2d: np.ndarray,
+    weights: np.ndarray,
+    offs: np.ndarray,
+) -> np.ndarray:
+    """Exact float64 gather grouped GEMM reference for `grouped_gemm_nvfp4_gather`."""
+    x_sorted = np.asarray(x_unique)[np.asarray(gather_idx, dtype=np.int64)]
+    return grouped_gemm_ref(x_sorted, weights, offs)
+
+
+@register_kernel(
+    "softcap_lse_gather",
+    backend=Backend.CPU,
+    framework=Framework.NUMPY,
+    priority=-100,
+    dtypes=("fp64", "fp32", "bf16"),
+    description="Reference float64 Softcapped LogSumExp + Target Logit Gather over optional padded vocab/seq",
+)
+def softcap_lse_gather_ref(
+    logits: np.ndarray,
+    targets: np.ndarray,
+    *,
+    softcap: float = 30.0,
+    n_valid_vocab: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pure NumPy float64 reference returning `(logz_v [B, T_real], z_y [B, T_real])`."""
+    t_real = int(targets.shape[1])
+    v_pad = int(logits.shape[-1])
+    v_valid = v_pad if (n_valid_vocab is None or n_valid_vocab <= 0) else min(int(n_valid_vocab), v_pad)
+    x = np.asarray(logits[:, :t_real, :v_valid], dtype=np.float64)
+    u = float(softcap) * np.tanh(x / float(softcap)) if float(softcap) > 0.0 else x
+    m = np.max(u, axis=-1, keepdims=True)
+    logz_v = (m.squeeze(-1) + np.log(np.sum(np.exp(u - m), axis=-1))).astype(np.float32)
+    y = np.asarray(targets, dtype=np.int64)
+    y_valid = (y >= 0) & (y < v_valid)
+    y_safe = np.where(y_valid, y, 0)
+    z_y = np.take_along_axis(u, y_safe[..., None], axis=-1).squeeze(-1)
+    z_y = np.where(y_valid, z_y, 0.0).astype(np.float32)
+    return logz_v, z_y

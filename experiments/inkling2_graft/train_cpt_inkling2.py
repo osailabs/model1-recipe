@@ -746,7 +746,13 @@ def main() -> None:
     ap.add_argument("--ckpt-fraction", type=float, default=0.12)
     ap.add_argument("--fp8-linear", action="store_true")
     ap.add_argument("--fp8-moe", action="store_true")
+    ap.add_argument("--nvfp4-linear", action="store_true")
+    ap.add_argument("--nvfp4-moe", action="store_true")
+    ap.add_argument("--nvfp4-dw-precision", choices=("fp8", "nvfp4"), default="fp8")
+    ap.add_argument("--nvfp4-skip-edge-layers", type=int, default=1)
+    ap.add_argument("--fp8-lm-head", action="store_true")
     ap.add_argument("--fast-rpb-attn", action="store_true")
+    ap.add_argument("--cuda-graphs", action="store_true")
     ap.add_argument("--no-fp8-weight-cache", action="store_true")
     ap.add_argument("--engram-ple", action="store_true")
     ap.add_argument("--engram-ple-d-head", type=int, default=64)
@@ -861,10 +867,18 @@ def main() -> None:
         ckpt_fraction=args.ckpt_fraction,
         use_fp8_linear=args.fp8_linear,
         use_fp8_moe=args.fp8_moe,
+        use_nvfp4_linear=args.nvfp4_linear,
+        use_nvfp4_moe=args.nvfp4_moe,
+        nvfp4_dw_precision=args.nvfp4_dw_precision,
+        nvfp4_skip_edge_layers=args.nvfp4_skip_edge_layers,
+        use_fp8_lm_head=args.fp8_lm_head,
         use_fast_rpb_attn=args.fast_rpb_attn,
+        use_cuda_graphs=args.cuda_graphs,
         cache_fp8_weights=not args.no_fp8_weight_cache,
         router_bias_gamma=1e-3,
     )
+    if args.cuda_graphs:
+        engine.preallocate_static_grads()
 
     opt: Any
     if args.optimizer == "normuon":
@@ -916,7 +930,10 @@ def main() -> None:
         f"(base={n_base / 1e9:.3f}B + graft={n_graft / 1e6:.2f}M) | {flops_per_tok / 1e9:.2f} GFLOPs/tok (R={full_passes}) ===\n"
         f"  steps={total_steps} | tok/step={toks_per_step:,} (B={args.micro_bs} x ga={args.grad_accum} x T={args.seq_len}) | "
         f"target={total_steps * toks_per_step / 1e6:.2f}M tok | ckpt={args.ckpt_mode}({args.ckpt_fraction}) | "
-        f"fp8_linear={args.fp8_linear} fp8_moe={args.fp8_moe} fast_rpb={args.fast_rpb_attn} "
+        f"fp8_linear={args.fp8_linear} fp8_moe={args.fp8_moe} "
+        f"nvfp4_linear={args.nvfp4_linear} nvfp4_moe={args.nvfp4_moe} "
+        f"(dw={args.nvfp4_dw_precision}, skip_edge={args.nvfp4_skip_edge_layers}) "
+        f"fp8_lm_head={args.fp8_lm_head} fast_rpb={args.fast_rpb_attn} cuda_graphs={args.cuda_graphs} "
         f"fp8_cache={not args.no_fp8_weight_cache} | engram_kv={model.graft_cfg.enable_engram_kv}"
         f"(p2_share={model.graft_cfg.engram_kv_share_pass2}, r={model.graft_cfg.engram_kv_stage_rank}, "
         f"kv={kv_stats['kv_bytes_per_tok'] / 1024:.1f}KB/tok [{-kv_stats['kv_savings_pct']:+.1f}%]) | "
@@ -980,7 +997,7 @@ def main() -> None:
                 pg["lr"] = lr_cur * float(pg.get("lr_mult", 1.0))
 
             model.train()
-            opt.zero_grad(set_to_none=True)
+            opt.zero_grad(set_to_none=not args.cuda_graphs)
             torch.cuda.synchronize()
             ts0 = time.perf_counter()
 
@@ -1135,9 +1152,9 @@ def main() -> None:
 
     final_ev = post_eval_swa if (swa_selected and post_eval_swa is not None) else post_eval_raw
 
-    # When training in FP8, also verify final Wave-2 holdout in exact pure BF16 for apples-to-apples frontier parity!
+    # When training in FP8/NVFP4, also verify final Wave-2 holdout in exact pure BF16 for apples-to-apples frontier parity!
     post_eval_exact_bf16: dict[str, Any] | None = None
-    if args.fp8_linear or args.fp8_moe:
+    if args.fp8_linear or args.fp8_moe or args.nvfp4_linear or args.nvfp4_moe or args.fp8_lm_head:
         bf16_eval_eng = FastGraftedInkling2Engine(
             model,
             seq_len=args.seq_len,
@@ -1146,6 +1163,9 @@ def main() -> None:
             ckpt_fraction=0.0,
             use_fp8_linear=False,
             use_fp8_moe=False,
+            use_nvfp4_linear=False,
+            use_nvfp4_moe=False,
+            use_fp8_lm_head=False,
             use_fast_rpb_attn=True,
             cache_fp8_weights=False,
         )
@@ -1242,7 +1262,13 @@ def main() -> None:
         "ckpt_fraction": args.ckpt_fraction,
         "fp8_linear": args.fp8_linear,
         "fp8_moe": args.fp8_moe,
+        "nvfp4_linear": args.nvfp4_linear,
+        "nvfp4_moe": args.nvfp4_moe,
+        "nvfp4_dw_precision": args.nvfp4_dw_precision,
+        "nvfp4_skip_edge_layers": args.nvfp4_skip_edge_layers,
+        "fp8_lm_head": args.fp8_lm_head,
         "fast_rpb_attn": args.fast_rpb_attn,
+        "cuda_graphs": args.cuda_graphs,
         "fp8_weight_cache": not args.no_fp8_weight_cache,
         "engram_ple": bool(model.graft_cfg.enable_engram_ple),
         "engram_kv": bool(model.graft_cfg.enable_engram_kv),

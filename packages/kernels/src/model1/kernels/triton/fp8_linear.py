@@ -182,12 +182,17 @@ if HAS_TRITON:
             mask=c_mask[:, None] & r_mask[None, :],
         )
 
-    def _quantize_rowwise_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Quantize 2D `[M, K]` tensor rowwise into `(q [M, K] fp8, scale [M, 1] fp32)`."""
+    def _quantize_rowwise_fp8(
+        x: torch.Tensor,
+        *,
+        q_out: torch.Tensor | None = None,
+        scale_out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Quantize 2D `[M, K]` tensor rowwise into `(q [M, K] fp8, scale [M, 1] fp32)` (optional in-place `out`)."""
         x_c = x.contiguous()
         m_dim, k_dim = x_c.shape
-        q = torch.empty((m_dim, k_dim), device=x_c.device, dtype=torch.float8_e4m3fn)
-        scale = torch.empty((m_dim, 1), device=x_c.device, dtype=torch.float32)
+        q = q_out if q_out is not None else torch.empty((m_dim, k_dim), device=x_c.device, dtype=torch.float8_e4m3fn)
+        scale = scale_out if scale_out is not None else torch.empty((m_dim, 1), device=x_c.device, dtype=torch.float32)
         if k_dim <= 4096:
             block_k = max(64, triton.next_power_of_2(k_dim))
             block_m = 16 if block_k <= 256 else (8 if block_k <= 1024 else 4)
@@ -221,8 +226,13 @@ if HAS_TRITON:
             )
         return q, scale
 
-    def _quantize_transpose_rowwise_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Quantize + transpose 2D `[R, C]` into `(q_t [C, R] fp8 row-major, scale [C, 1] fp32)`."""
+    def _quantize_transpose_rowwise_fp8(
+        x: torch.Tensor,
+        *,
+        qt_out: torch.Tensor | None = None,
+        scale_out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Quantize + transpose 2D `[R, C]` into `(q_t [C, R] fp8 row-major, scale [C, 1] fp32)` (optional in-place)."""
         x_c = x.contiguous()
         r_dim, c_dim = x_c.shape
         block_r_amax = 256
@@ -239,14 +249,21 @@ if HAS_TRITON:
             BLOCK_C=block_c_amax,
             num_warps=4,
         )
-        scale = (part.amax(dim=0) / 448.0).clamp_min(1e-12).contiguous()
+        if scale_out is not None:
+            scale_1d = scale_out.view(-1)
+            torch.amax(part, dim=0, out=scale_1d)
+            scale_1d.mul_(1.0 / 448.0).clamp_min_(1e-12)
+            scale_ret = scale_out
+        else:
+            scale_1d = (part.amax(dim=0) / 448.0).clamp_min(1e-12).contiguous()
+            scale_ret = scale_1d.unsqueeze(1)
 
-        q_t = torch.empty((c_dim, r_dim), device=x_c.device, dtype=torch.float8_e4m3fn)
+        q_t = qt_out if qt_out is not None else torch.empty((c_dim, r_dim), device=x_c.device, dtype=torch.float8_e4m3fn)
         block_r = 64
         block_c = 64
         _fp8_quant_transpose_2d_kernel[(triton.cdiv(r_dim, block_r), triton.cdiv(c_dim, block_c))](
             x_c,
-            scale,
+            scale_1d,
             q_t,
             x_c.stride(0),
             q_t.stride(0),
@@ -256,7 +273,7 @@ if HAS_TRITON:
             BLOCK_C=block_c,
             num_warps=4,
         )
-        return q_t, scale.unsqueeze(1)
+        return q_t, scale_ret
 
     @torch.library.custom_op("model1::fp8_linear_fwd", mutates_args=())
     def _fp8_linear_fwd_op(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -821,20 +838,138 @@ if HAS_TRITON:
         _fp8_linear_pair_cached_autograd_bwd, setup_context=_fp8_linear_pair_cached_setup_ctx
     )
 
+    @torch.library.custom_op("model1::fp8_linear_hybrid_dw_fwd", mutates_args=())
+    def _fp8_linear_hybrid_dw_fwd_op(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        wq: torch.Tensor,
+        sw: torch.Tensor,
+        wt_q: torch.Tensor,
+        s_wt: torch.Tensor,
+    ) -> torch.Tensor:
+        """Zero-copy Step-Cached FP8 `fwd+dX` + Exact BF16 `dW` returning padded `[..., N_pad]` (0 copy for 200,058->200,064!)."""
+        _ = (weight, wt_q, s_wt)
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, orig_shape[-1])
+        xq, sx = _quantize_rowwise_fp8(x_2d)
+        out = torch._scaled_mm(
+            xq,
+            wq.t(),
+            scale_a=sx,
+            scale_b=sw.t(),
+            out_dtype=x.dtype,
+            use_fast_accum=True,
+        )
+        return out.view(*orig_shape[:-1], wq.shape[0])
 
-def quantize_weight_fp8_pair(weight: Any) -> tuple[Any, Any, Any, Any]:
-    """Pre-quantize a 2D weight `[N, K]` into `(wq, sw, wt_q, s_wt)` once per optimizer step."""
+    @_fp8_linear_hybrid_dw_fwd_op.register_fake
+    def _fp8_linear_hybrid_dw_fwd_fake(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        wq: torch.Tensor,
+        sw: torch.Tensor,
+        wt_q: torch.Tensor,
+        s_wt: torch.Tensor,
+    ) -> torch.Tensor:
+        _ = (weight, sw, wt_q, s_wt)
+        return torch.empty((*x.shape[:-1], wq.shape[0]), device=x.device, dtype=x.dtype)
+
+    @torch.library.custom_op("model1::fp8_linear_hybrid_dw_bwd", mutates_args=())
+    def _fp8_linear_hybrid_dw_bwd_op(
+        grad_out: torch.Tensor,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        wt_q: torch.Tensor,
+        s_wt: torch.Tensor,
+        need_dx: bool,
+        need_dw: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        orig_shape = x.shape
+        k_dim = orig_shape[-1]
+        n_real = int(weight.shape[0])
+        n_pad = int(wt_q.shape[1])
+        x_2d = x.reshape(-1, k_dim)
+        dy_2d = grad_out.to(x.dtype).reshape(-1, n_pad)
+
+        if need_dx:
+            dy_q, s_dy = _quantize_rowwise_fp8(dy_2d)
+            dx = torch._scaled_mm(
+                dy_q,
+                wt_q.t(),
+                scale_a=s_dy,
+                scale_b=s_wt.t(),
+                out_dtype=x.dtype,
+                use_fast_accum=False,
+            ).view(orig_shape)
+        else:
+            dx = torch.empty((0,), device=x.device, dtype=x.dtype)
+
+        if need_dw:
+            # Exact BF16 dW using strided view dy_2d[:, :n_real] -> 0 copy, 201 dB SQNR!
+            dw = torch.matmul(dy_2d[:, :n_real].t(), x_2d).to(weight.dtype)
+        else:
+            dw = torch.empty((0,), device=weight.device, dtype=weight.dtype)
+        return dx, dw
+
+    @_fp8_linear_hybrid_dw_bwd_op.register_fake
+    def _fp8_linear_hybrid_dw_bwd_fake(
+        grad_out: torch.Tensor,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        wt_q: torch.Tensor,
+        s_wt: torch.Tensor,
+        need_dx: bool,
+        need_dw: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        _ = (grad_out, wt_q, s_wt)
+        dx = torch.empty(x.shape, device=x.device, dtype=x.dtype) if need_dx else torch.empty((0,), device=x.device, dtype=x.dtype)
+        dw = torch.empty(weight.shape, device=weight.device, dtype=weight.dtype) if need_dw else torch.empty((0,), device=weight.device, dtype=weight.dtype)
+        return dx, dw
+
+    def _fp8_linear_hybrid_dw_setup_ctx(ctx: Any, inputs: Any, output: Any) -> None:
+        x, weight, _wq, _sw, wt_q, s_wt = inputs
+        _ = output
+        ctx.save_for_backward(x, weight, wt_q, s_wt)
+
+    def _fp8_linear_hybrid_dw_autograd_bwd(ctx: Any, grad_out: Any) -> tuple[Any, Any, None, None, None, None]:
+        x, weight, wt_q, s_wt = ctx.saved_tensors
+        need_dx = bool(ctx.needs_input_grad[0])
+        need_dw = bool(ctx.needs_input_grad[1])
+        dx, dw = _fp8_linear_hybrid_dw_bwd_op(grad_out, x, weight, wt_q, s_wt, need_dx, need_dw)
+        return (dx if need_dx else None), (dw if need_dw else None), None, None, None, None
+
+    _fp8_linear_hybrid_dw_fwd_op.register_autograd(
+        _fp8_linear_hybrid_dw_autograd_bwd, setup_context=_fp8_linear_hybrid_dw_setup_ctx
+    )
+
+
+def quantize_weight_fp8_pair(
+    weight: Any,
+    out: tuple[Any, Any, Any, Any] | None = None,
+) -> tuple[Any, Any, Any, Any]:
+    """Pre-quantize a 2D weight `[N, K]` (zero-padding `N` to multiple of 16 if needed) into `(wq, sw, wt_q, s_wt)`."""
     if not (HAS_TORCH and HAS_TRITON and weight.is_cuda):
         raise RuntimeError("quantize_weight_fp8_pair requires CUDA + Triton")
     with torch.no_grad():
         w_c = weight.detach().to(torch.bfloat16) if weight.dtype != torch.bfloat16 else weight.detach()
+        pad_n = (16 - (int(w_c.shape[0]) % 16)) % 16
+        if pad_n > 0:
+            w_c = F.pad(w_c, (0, 0, 0, pad_n))
+        if out is not None:
+            b0, b1, b2, b3 = out
+            _quantize_rowwise_fp8(w_c, q_out=b0, scale_out=b1)
+            _quantize_transpose_rowwise_fp8(w_c, qt_out=b2, scale_out=b3)
+            return b0, b1, b2, b3
         wq, sw = _quantize_rowwise_fp8(w_c)
         wt_q, s_wt = _quantize_transpose_rowwise_fp8(w_c)
     return wq, sw, wt_q, s_wt
 
 
-def quantize_weight_fp8_cat_pair(weights: tuple[Any, ...]) -> tuple[Any, Any, Any, Any]:
-    """Pre-quantize concatenated 2D weights `cat([w_i], dim=0)` into one combined FP8 pair."""
+def quantize_weight_fp8_cat_pair(
+    weights: tuple[Any, ...],
+    out: tuple[Any, Any, Any, Any] | None = None,
+) -> tuple[Any, Any, Any, Any]:
+    """Pre-quantize concatenated 2D weights `cat([w_i], dim=0)` into one combined FP8 pair (in-place if `out=`)."""
     if not (HAS_TORCH and HAS_TRITON and weights[0].is_cuda):
         raise RuntimeError("quantize_weight_fp8_cat_pair requires CUDA + Triton")
     with torch.no_grad():
@@ -842,6 +977,11 @@ def quantize_weight_fp8_cat_pair(weights: tuple[Any, ...]) -> tuple[Any, Any, An
             [w.detach().to(torch.bfloat16) if w.dtype != torch.bfloat16 else w.detach() for w in weights],
             dim=0,
         )
+        if out is not None:
+            b0, b1, b2, b3 = out
+            _quantize_rowwise_fp8(w_cat, q_out=b0, scale_out=b1)
+            _quantize_transpose_rowwise_fp8(w_cat, qt_out=b2, scale_out=b3)
+            return b0, b1, b2, b3
         wq, sw = _quantize_rowwise_fp8(w_cat)
         wt_q, s_wt = _quantize_transpose_rowwise_fp8(w_cat)
     return wq, sw, wt_q, s_wt
@@ -913,6 +1053,36 @@ def fp8_linear_qkvg_triton(
         F.linear(x, w_v.to(x.dtype)),
         F.linear(x, w_og.to(x.dtype)),
     )
+
+
+def fp8_linear_hybrid_dw_triton(
+    x: Any,
+    weight: Any,
+    *,
+    cached_w: tuple[Any, Any, Any, Any] | None = None,
+) -> Any:
+    """Blackwell Step-Cached FP8 `fwd+dX` + Exact BF16 `dW` Linear (handles non-16-aligned `N`, e.g. 200,058 LMHead)."""
+    if not HAS_TORCH:
+        raise ImportError("PyTorch is required for fp8_linear_hybrid_dw_triton")
+    k_dim = x.shape[-1]
+    n_dim = weight.shape[0]
+    m_dim = int(x.numel()) // max(1, k_dim)
+    if (
+        HAS_TRITON
+        and x.is_cuda
+        and weight.is_cuda
+        and hasattr(torch, "float8_e4m3fn")
+        and hasattr(torch, "_scaled_mm")
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and m_dim >= 64
+        and m_dim % 16 == 0
+        and k_dim >= 64
+        and k_dim % 16 == 0
+        and n_dim >= 64
+    ):
+        cw = cached_w if cached_w is not None else quantize_weight_fp8_pair(weight)
+        return _fp8_linear_hybrid_dw_fwd_op(x, weight, cw[0], cw[1], cw[2], cw[3])
+    return fp8_linear_torch_ref(x, weight)
 
 
 def fp8_linear_triton(

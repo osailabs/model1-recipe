@@ -188,6 +188,34 @@ Pure systems & custom Blackwell `sm_120` Triton kernel stack built directly on i
 - **Scientific Verdict (`confirmed` — New Active Blackwell Training Engine Frontier):** Exact iso-FLOP loss parity (`M_FLOP = 1.000×`; **`-1.1 mnat`** better on Wave-2 exact-BF16 across all 4 domains, **`+0.48 mnat`** dead-heat mean across 8 external/Tier-A benchmarks, **`-0.7 mnat`** FP8-vs-BF16 eval gap, `0` NaNs, `32.0/32` experts active) paired with **`1.363×` wallclock / `1.379×` steady step speedup (`18.97% → 26.2%` MFU)** and **`-12.68 GB` VRAM at `ckpt=none`**.
 - **ReiShI Archive & Private Checkpoint:** `EXP-0067` (`67228c28-aae1-4d29-a038-1eb472c953cf`), run `exp67-inkling2-3.76b-blackwell-mfu-10m` (`confirmed`, `M_FLOP = 1.000×`, `M_wallclock = 1.363×` vs `EXP-0057`, Integrity Auditor **`100.0 / verified`**, `40/40` consistent evals, `5` T0 kernel benchmarks, `4` precision health rows); checkpoint published privately at `OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.76b-blackwell-mfu-10m @ bf7530f6ea91`.
 
+---
+
+## `EXP-0068`: **Blackwell `sm_120` NVFP4 + Zero-Copy `Softcap-LSE` + Strided `Flash-RPB-Sink` + Static-Grad CUDA Graphs** (`7,565 tok/s`, `27.86%` MFU, `67.63 GB` VRAM, & Clean Zero-Loss FP8 Attribution)
+
+Built directly on `EXP-0067` (identical `3.769B` architecture, identical `18.57 GFLOPs/tok` fixed `R=3`, identical cached multi-slug `goldilocks_iclm` 10M-token pack, identical `FusedPolarExpressNorMuonSR + CautiousWD`, `ckpt=none`, `0` data/architecture confound), adding five new Blackwell `sm_120` kernel & systems pillars (**15/15 GPU parity + `opcheck` tests passing**):
+
+| Pillar / Kernel | Module (`reference/` parity verified) | T0 Blackwell `sm_120` Benchmark | Role & End-to-End Impact (`3.769B`, `B=4, T=1024`) |
+| :--- | :--- | :---: | :--- |
+| **1. 1-Pass BF16-Direct `Softcap-LSE-Gather`** | [`softcap_lse.py`](../../packages/kernels/src/model1/kernels/triton/softcap_lse.py) | **`21.94×`** (`39.10 → 1.78 ms`, **`-8.99 GB`** peak VRAM, exact FP32 accum + `sech² = 4e/(1+e)²`) | Eliminates multi-GB FP32 logit/tanh allocs & `SliceBackward0` copy (`0.000 mnat` loss!) |
+| **2. Zero-Copy Hybrid FP8 200K `LMHead`** | [`fp8_linear.py`](../../packages/kernels/src/model1/kernels/triton/fp8_linear.py) | **`1.277×`** (`15.41 → 12.07 ms`, `469 TFLOPS`, `28.51 dB` FP8 `fwd+dX` + **`201.6 dB` BF16 `dW`**) | Auto-pads `200,058 → 200,064` with zero `.contiguous()`/`F.pad` copies |
+| **3. Zero-Copy Strided `[B,T,H,D]` `Flash-RPB-Sink`** | [`flash_rpb_sink.py`](../../packages/kernels/src/model1/kernels/triton/flash_rpb_sink.py) | **`1.068×`** (`1.628 → 1.525 ms`, `84.3%` HBM3e roofline, `-39.5 ms/step`) | Eliminates 16 transpose copies/layer across 48 eff. layers (`0.000 mnat` loss!) |
+| **4. Blackwell `sm_120` NVFP4 2D-Cached Dense + Super-Fused MoE** | [`nvfp4_linear.py`](../../packages/kernels/src/model1/kernels/triton/nvfp4_linear.py), [`grouped_gemm_nvfp4.py`](../../packages/kernels/src/model1/kernels/triton/grouped_gemm_nvfp4.py) | `QKV+Og`: **`1.76×` BF16 / `1.22×` FP8** (`0.762 ms`); MoE: **`1.50×` FP8** (`2.365 ms`, exact BF16 Triton `dW` `15–18%` faster than `torch._grouped_mm`!) | Roofline-routed (`QKV+Og`/`Q+Og`/interior MoE in NVFP4, `O_proj` & edge `0/23` in FP8, `K/V/Hub` in BF16); cuts `-3.12 GB` extra VRAM |
+| **5. Static-Grad CUDA Graphs + Roofline PolarExpress + `do_not_specialize` SR** | [`muon.py`](../../packages/kernels/src/model1/kernels/triton/muon.py), [`fast_inkling2.py`](fast_inkling2.py) | Eliminates `+490 ms` odd-step Triton SR JIT spikes, `torch._foreach_zero_`, `tcgen05` cuBLAS `XXT` + Triton `symm_poly` (`M≤512`) | `opt = 330.9 ms` (±1 ms jitter), `-3.1 GB` VRAM from static `.grad` + `reduce-overhead` |
+
+### Three-Way Attribution & Full `10M`-Token Wave-2 / External Exact-BF16 Audit (`exp68-inkling2-3.76b-blackwell-nvfp4-10m`)
+
+| Configuration *(All Exact Fixed `R=3`, `3.769B`, `18.57 GFLOPs/tok`, `ckpt=none`)* | Median Step Time | Loop-Steady `tok/s` *(vs eager)* | MFU *(504 TFLOPS)* | Peak VRAM | Exact-BF16 Wave-2 NLL *(BPB)* | 8-Bench Ext/Tier-A Δ vs `EXP-0067` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`EXP-0067`** *(FP8 Baseline Frontier)* | `4,601.8 ms` | `7,109` *(`3.80×`)* | `26.18%` *(`25.84%` w/ eval)* | `74.81 GB` | **`1.2450`** *(`0.4570`)* | `0.00 mnat` *(ref)* |
+| **`FP8 + New Zero-Copy + Softcap-LSE + CUDA Graphs`** *(5-step attribution)* | **`4,356.4 ms`** *(`-245.4 ms`)* | **`7,522`** *(`4.08×`, `+5.6%`)* | **`27.72%`** *(`+1.48 pp`)* | **`70.75 GB`** *(`-4.06 GB`)* | *Exact FP8 parity (`~1.2450`, `M_FLOP=1.000×`)* | *Zero 4-bit loss* |
+| **`EXP-0068`** *(NVFP4 + Zero-Copy + Softcap-LSE + CUDA Graphs, Full 305-step)* | **`4,331.4 ms`** *(`-270.4 ms`)* | **`7,565`** *(`4.04×` w/ eval, `+6.4%`)* | **`27.86%`** *(`27.46%` w/ eval)* | **`67.63 GB`** *(`-7.18 GB`)* | `1.2475` *(`0.4579`, `+2.5 mnat`; `math -1.1 mnat`)* | `+3.53 mnat` *(GSM8K `-0.1 mnat`)* |
+
+- **Scientific Findings & Honest Verdict (`neutral` for 4-bit NVFP4 at `D=2304`; `confirmed` Zero-Loss Systems Win for `FP8 + Zero-Copy + CUDA-Graphs`):**
+  1. **Zero-loss systems kernels drove `90.7%` of the speedup (`-245.4 ms` / `-270.4 ms`):** `fused_softcap_lse_gather_triton` (`21.9×`), zero-copy strided `flash_rpb_sink`, hybrid FP8 `LMHead`, `do_not_specialize` SR seeds, and static-grad `--cuda-graphs` lifted fixed-`R=3` throughput from `7,109 → 7,522 tok/s` (`27.72%` MFU, `4.08×` vs eager) and cut `-4.06 GB` VRAM with **zero 4-bit quantization loss**.
+  2. **4-bit NVFP4 proved rock-solid stable on a 48-effective-layer Looped MoE, but is width-limited at `D=2304, D_ff=384`:** In-run NVFP4 offset stayed flat across all 305 steps (`+6.8 mnat` at Step 0 → `+7.1 mnat` at Step 305, ΔNLL `-192.0` vs `-192.3 mnat`, `0` NaNs, `32/32` experts, beating `EXP-0067` on `math -1.1 mnat` & `GSM8K -0.1 mnat`). However, on narrow `D_ff=384` MoE blocks, `1×16` activation quantize/swizzle overhead left only `-25.0 ms/step` (`+0.57%`) incremental speed over `FP8+ZeroCopy+CG` (plus `-3.12 GB` extra VRAM), while `+2.5 mnat` exact-BF16 Wave-2 gap (`eq_step = 288.5/305`, `M_FLOP = 0.946×`) netted break-even `M_wallclock = 1.005×`.
+  3. **Actionable Frontier Policy:** Use **`--fp8-linear --fp8-moe --fp8-lm-head --fast-rpb-attn --cuda-graphs`** as the default `3.769B` (`D=2304`) training engine (`7,522 tok/s`, `27.72%` MFU, `70.75 GB` VRAM, `M_FLOP = 1.000×`), and deploy our verified **`--nvfp4-linear --nvfp4-moe`** kernels at wider scale (`D ≥ 4096, D_ff ≥ 1024`) paired with a final `15%` FP8/BF16 cooldown tail to erase the `2.5 mnat` 4-bit floor.
+- **ReiShI Archive & Private Checkpoint:** `EXP-0068` (`ead558a8-0de9-4ae4-8c91-3a2c8d5e5ace`), run `exp68-inkling2-3.76b-blackwell-nvfp4-10m` (`neutral`, `M_FLOP = 0.946×`, steady `M_wallclock = 1.005×` vs `EXP-0067`); checkpoint published privately at `OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.76b-blackwell-nvfp4-10m @ 079535c2a333`.
+
 
 
 
