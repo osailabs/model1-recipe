@@ -1452,8 +1452,13 @@ class KernelGymVerifier:
 
     def verify_code(self, task: KernelTaskSpec, response_text: str) -> KernelVerifyResult:
         """Audit, execute in an isolated subprocess, run 8 diagnostic channels, benchmark, and score."""
-        rep_loop = detect_repetition_loop(response_text)
         code = extract_python_code(response_text)
+        # Check repetition on prose/thinking with standard sensitivity, and on code only for extreme loops
+        # (legitimate unrolled Triton kernels naturally repeat `tl.load(..., mask=m, other=0.0).to(tl.float32)`!)
+        prose_only = response_text.replace(code, "") if code else response_text
+        rep_loop = detect_repetition_loop(prose_only, ngram=6, max_repeat=5) or (
+            bool(code) and detect_repetition_loop(code, ngram=12, max_repeat=12)
+        )
         if not code:
             return KernelVerifyResult(
                 task_id=task.task_id,
