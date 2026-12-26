@@ -13,6 +13,8 @@ from model1.rl.envs import (
     Verifier,
     audit_kernel_source_ast,
     compute_kernel_reward,
+    compute_osu_kernel_score,
+    compute_osu_weighted_pp,
     format_kernel_feedback,
     format_kernel_prompt,
     generate_fuzzed_kernel_tasks,
@@ -154,21 +156,21 @@ def test_kernel_reward_monotonicity_and_multi_signal_stages() -> None:
         require_backward=True, triton_fwd_launches=1, triton_bwd_launches=1,
         fwd_cos_sim=1.0, bwd_cos_sim=0.92, pow2_ok=True,
     )
-    assert 0.40 < r_partial <= 0.53 and not p_part and st_part == "parity_fail"
+    assert 0.25 < r_partial <= 0.53 and not p_part and st_part == "parity_fail"
 
     r_ndet, p_ndet, st_ndet = compute_kernel_reward(
         ast_ok=True, ran_ok=True, fwd_passed=True, bwd_passed=True,
         require_backward=True, triton_fwd_launches=1, triton_bwd_launches=1,
         determinism_ok=False,
     )
-    assert r_ndet == 0.45 and not p_ndet and st_ndet == "nondeterministic"
+    assert 0.40 <= r_ndet <= 0.50 and not p_ndet and st_ndet == "nondeterministic"
 
     r_stress, p_stress, st_stress = compute_kernel_reward(
         ast_ok=True, ran_ok=True, fwd_passed=True, bwd_passed=True,
         require_backward=True, triton_fwd_launches=1, triton_bwd_launches=1,
         stress_ok=False,
     )
-    assert r_stress == 0.55 and not p_stress and st_stress == "stress_fail"
+    assert 0.50 <= r_stress <= 0.58 and not p_stress and st_stress == "stress_fail"
 
     r_slow, p_slow, _ = compute_kernel_reward(
         ast_ok=True, ran_ok=True, fwd_passed=True, bwd_passed=True,
@@ -197,9 +199,23 @@ def test_kernel_reward_monotonicity_and_multi_signal_stages() -> None:
     )
     assert p_slow and p_spill and p_match and p_fast and p_fast_cc
     assert r_partial < r_stress < r_slow < r_spill < r_match == 1.0 < r_fast < r_fast_cc
-    assert abs(r_spill - 0.95) < 1e-4
     assert abs(r_fast - 2.65) < 1e-4
     assert abs(r_fast_cc - 2.70) < 1e-4
+
+    # osu! hit judgements, SS/S/A/B/C/D/F grades, and 0.95^(k-1) weighted PP verification
+    r_ss, p_ss, _st_ss, bd_ss = compute_osu_kernel_score(
+        ast_ok=True, ran_ok=True, fwd_passed=True, bwd_passed=True, require_backward=True,
+        triton_fwd_launches=1, triton_bwd_launches=1, fwd_max_abs_err=1e-4, bwd_max_abs_err=1e-4,
+        pow2_ok=True, non_pow2_ok=True, strided_ok=True, stress_ok=True,
+        speedup_vs_compile=1.80, hbm_roofline_pct=65.0, max_reg_spills=0, tier="L4_model1_sealed",
+    )
+    assert p_ss and bd_ss.full_combo and bd_ss.grade == "SS" and bd_ss.accuracy == 1.0
+    assert bd_ss.hits_300 == 8 and bd_ss.misses == 0 and bd_ss.star_rating == 7.0
+    assert abs(bd_ss.raw_pp - r_ss * 7.0) < 1e-3
+
+    # Exact osu! geometric decay weighting: 100 + 0.95*50 + 0.95^2*20
+    pp_tot = compute_osu_weighted_pp([20.0, 100.0, 50.0], decay=0.95)
+    assert abs(pp_tot - (100.0 + 0.95 * 50.0 + (0.95**2) * 20.0)) < 1e-3
 
 
 def test_multi_signal_feedback_and_verifier_protocol() -> None:

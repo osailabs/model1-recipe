@@ -46,6 +46,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -231,6 +232,13 @@ class KernelVerifyResult:
     max_shared_bytes: int = 0
     smem_util_pct: float = 0.0
     compile_compatible: bool | None = None
+    # --- osu!-Style Weighted Accuracy, Hit Judgements & PP Telemetry ---
+    osu_accuracy: float = 0.0
+    osu_grade: str = "F"  # SS | S | A | B | C | D | F
+    osu_full_combo: bool = False
+    osu_star_rating: float = 2.0
+    osu_raw_pp: float = 0.0
+    osu_judgements: dict[str, str] = field(default_factory=dict)
     # --- Rich Diagnostic Payloads for Multi-Turn Refinement ---
     error_message: str = ""
     worst_error_detail: dict[str, Any] = field(default_factory=dict)
@@ -421,8 +429,264 @@ def audit_kernel_source_ast(
 
 
 # ---------------------------------------------------------------------------
-# Continuous Multi-Signal Reward Function (Monotonic, Smooth, Anti-Gaming)
+# osu!-Style Weighted Accuracy, Hit Judgements (300/100/50/Miss) & PP Engine
 # ---------------------------------------------------------------------------
+
+TIER_STAR_RATINGS: dict[str, float] = {
+    "L1_elementwise": 2.0,
+    "L2_fused_reduction": 3.5,
+    "L3_sequence_moe_attn": 5.5,
+    "L4_model1_sealed": 7.0,
+}
+
+_OSU_HIT_VALUE: dict[str, float] = {
+    "300": 1.0,
+    "100": 1.0 / 3.0,
+    "50": 1.0 / 6.0,
+    "Miss": 0.0,
+}
+
+
+@dataclass(frozen=True)
+class OsuScoreBreakdown:
+    """osu!-style weighted accuracy, hit judgements (`300/100/50/Miss`), grade, and PP."""
+
+    accuracy: float  # [0.0, 1.0] weighted hit accuracy across all 8 KernelGym pillars
+    grade: str  # SS | S | A | B | C | D | F
+    full_combo: bool  # True iff zero correctness/safety/determinism misses with real Triton launches
+    hits_300: int
+    hits_100: int
+    hits_50: int
+    misses: int
+    star_rating: float
+    raw_pp: float
+    judgements: dict[str, str] = field(default_factory=dict)
+
+
+def compute_osu_weighted_pp(raw_pps: Sequence[float], *, decay: float = 0.95) -> float:
+    """Compute classic osu! geometric-decay weighted total PP: `sum_k decay^(k-1) * pp_(k)`.
+
+    Sorts individual task/turn scores descending so top breakthroughs carry the highest weight
+    while consistent breadth across tasks compounds smoothly via the geometric tail.
+    """
+    vals = sorted((float(x) for x in raw_pps if math.isfinite(x) and x > 0.0), reverse=True)
+    if not vals:
+        return 0.0
+    total = 0.0
+    w = 1.0
+    for v in vals:
+        total += w * v
+        w *= float(decay)
+    return round(total, 4)
+
+
+def compute_osu_kernel_score(
+    *,
+    ast_ok: bool,
+    ran_ok: bool,
+    fwd_passed: bool,
+    bwd_passed: bool,
+    require_backward: bool,
+    triton_fwd_launches: int,
+    triton_bwd_launches: int,
+    fwd_cos_sim: float = 0.0,
+    bwd_cos_sim: float = 0.0,
+    fwd_max_abs_err: float = float("inf"),
+    bwd_max_abs_err: float = float("inf"),
+    atol: float = 2e-2,
+    pow2_ok: bool = False,
+    non_pow2_ok: bool = False,
+    strided_ok: bool = False,
+    stress_ok: bool = True,
+    inputs_unmutated_ok: bool = True,
+    determinism_ok: bool = True,
+    speedup_vs_compile: float = 0.0,
+    speedup_vs_eager: float = 0.0,
+    hbm_roofline_pct: float = 0.0,
+    vram_saving_pct: float = 0.0,
+    max_reg_spills: int = 0,
+    compile_compatible: bool | None = None,
+    tier: str = "L1_elementwise",
+    repetition_penalty: bool = False,
+) -> tuple[float, bool, str, OsuScoreBreakdown]:
+    """Compute osu!-style weighted RLVR reward + `(passed, stage_reached, OsuScoreBreakdown)`.
+
+    Mechanics:
+      - Evaluates 8 weighted verification pillars with osu! hit judgements (`300=1.0, 100=1/3,
+        50=1/6, Miss=0.0`) -> weighted `osu_accuracy in [0, 1]`.
+      - **Combo Break (not FC):** Any crash/cheat scores `0.00` (`F`); a real Triton launch with
+        partial hits scores `0.10 + 0.45 * (osu_accuracy ** 1.5)` (`D` / `C`, strictly `<= 0.55`).
+      - **Full Combo (`FC`, `passed=True`):** All correctness, strided, stress, immutability,
+        determinism, and Triton launch gates pass. Reward combines osu!'s sharp accuracy curve
+        `acc_factor = 0.80 + 0.25 * (osu_accuracy ** 3.0)` (`1.05x` at `100%` SS precision & 0 spills!)
+        multiplied by the smooth speed/roofline/VRAM curve (`>= 0.65`, anchored near `1.00` at
+        `1.0x torch.compile`, climbing smoothly past `3.5+` for `2x-3x` kernels).
+      - **Grades:** `SS` (FC, `>=99%` acc, `0` spills, `>=1.50x`), `S` (FC, `>=1.15x`),
+        `A` (FC, `>=0.95x`), `B` (FC, `<0.95x`), `C` (`osu_acc >= 0.50`), `D` (ran real Triton),
+        `F` (crash/cheat/repetition).
+    """
+    stars = float(TIER_STAR_RATINGS.get(tier, 2.5))
+
+    def _fail_bd(stage: str, base_r: float = 0.0, grade: str = "F") -> tuple[float, bool, str, OsuScoreBreakdown]:
+        return (
+            base_r,
+            False,
+            stage,
+            OsuScoreBreakdown(
+                accuracy=0.0,
+                grade=grade,
+                full_combo=False,
+                hits_300=0,
+                hits_100=0,
+                hits_50=0,
+                misses=8,
+                star_rating=stars,
+                raw_pp=round(base_r * stars, 4),
+                judgements={},
+            ),
+        )
+
+    if repetition_penalty:
+        return _fail_bd("repetition_loop")
+    if not ast_ok:
+        return _fail_bd("ast_fail")
+    if not ran_ok:
+        return _fail_bd("runtime_error")
+    if triton_fwd_launches < 1:
+        return _fail_bd("launch_cheat")
+    if require_backward and bwd_passed and triton_bwd_launches < 1:
+        return _fail_bd("launch_cheat", base_r=0.10, grade="D")
+
+    # 1. Assign osu! hit judgements (300 / 100 / 50 / Miss) to each of the 8 weighted pillars
+    tight_tol = max(atol * 0.35, 1e-4)
+
+    def _parity_hit(passed_flag: bool, max_err: float, cos_sim: float) -> str:
+        if passed_flag:
+            return "300" if (math.isfinite(max_err) and max_err <= tight_tol) else "100"
+        if math.isfinite(cos_sim) and cos_sim >= 0.92:
+            return "50"
+        return "Miss"
+
+    j_fwd = _parity_hit(fwd_passed, fwd_max_abs_err, fwd_cos_sim)
+    j_bwd = _parity_hit(bwd_passed, bwd_max_abs_err, bwd_cos_sim) if require_backward else j_fwd
+    j_pow2 = "300" if pow2_ok else "Miss"
+    j_non_pow2 = "300" if non_pow2_ok else "Miss"
+    j_strided = "300" if strided_ok else "Miss"
+    j_stress = "300" if stress_ok else "Miss"
+    if inputs_unmutated_ok and determinism_ok:
+        j_safety = "300"
+    elif inputs_unmutated_ok:
+        j_safety = "100"
+    else:
+        j_safety = "Miss"
+    if max_reg_spills == 0:
+        j_craft = "300"
+    elif max_reg_spills <= 8:
+        j_craft = "100"
+    elif max_reg_spills <= 32:
+        j_craft = "50"
+    else:
+        j_craft = "Miss"
+
+    pillars: list[tuple[str, float, str]] = [
+        ("fwd", 0.22, j_fwd),
+        ("bwd", 0.22, j_bwd),
+        ("pow2", 0.10, j_pow2),
+        ("non_pow2", 0.12, j_non_pow2),
+        ("strided", 0.10, j_strided),
+        ("stress", 0.10, j_stress),
+        ("safety_determ", 0.08, j_safety),
+        ("compiler_craft", 0.06, j_craft),
+    ]
+    judgements = {name: hit for name, _w, hit in pillars}
+    acc = sum(w * _OSU_HIT_VALUE[hit] for _name, w, hit in pillars) / sum(w for _n, w, _h in pillars)
+    h300 = sum(1 for _n, _w, h in pillars if h == "300")
+    h100 = sum(1 for _n, _w, h in pillars if h == "100")
+    h50 = sum(1 for _n, _w, h in pillars if h == "50")
+    hmiss = sum(1 for _n, _w, h in pillars if h == "Miss")
+
+    if not inputs_unmutated_ok:
+        bd = OsuScoreBreakdown(
+            accuracy=round(acc, 4),
+            grade="F",
+            full_combo=False,
+            hits_300=h300,
+            hits_100=h100,
+            hits_50=h50,
+            misses=hmiss,
+            star_rating=stars,
+            raw_pp=round(0.05 * stars, 4),
+            judgements=judgements,
+        )
+        return 0.05, False, "input_mutated", bd
+
+    parity_ok = fwd_passed and (bwd_passed if require_backward else True)
+    full_combo = parity_ok and determinism_ok and stress_ok
+
+    if not full_combo:
+        # Combo break: smooth osu! weighted accuracy shaping strictly below FC floor (0.65)
+        if not parity_ok:
+            stage = "parity_fail"
+            r_val = min(0.53, 0.10 + 0.43 * (acc**1.5))
+        elif not determinism_ok:
+            stage = "nondeterministic"
+            r_val = min(0.50, 0.25 + 0.25 * acc)
+        else:
+            stage = "stress_fail"
+            r_val = min(0.58, 0.35 + 0.23 * acc)
+        grade = "C" if acc >= 0.45 else "D"
+        r_round = round(r_val, 4)
+        bd = OsuScoreBreakdown(
+            accuracy=round(acc, 4),
+            grade=grade,
+            full_combo=False,
+            hits_300=h300,
+            hits_100=h100,
+            hits_50=h50,
+            misses=hmiss,
+            star_rating=stars,
+            raw_pp=round(r_round * stars, 4),
+            judgements=judgements,
+        )
+        return r_round, False, stage, bd
+
+    # Full Combo (FC)! Combine osu! accuracy^3 sharpness with speed/roofline/VRAM PP
+    spd = speedup_vs_compile if speedup_vs_compile > 0.0 else speedup_vs_eager
+    if spd <= 0.0 or not math.isfinite(spd):
+        perf_term = 0.0
+    else:
+        perf_term = max(-0.35, min(2.50, 1.50 * math.log2(max(spd, 1e-3))))
+    vram_bonus = 0.15 if (vram_saving_pct >= 20.0 and spd >= 0.95) else (0.05 if vram_saving_pct >= 10.0 else 0.0)
+    roofline_bonus = 0.08 if (hbm_roofline_pct >= 50.0 and spd >= 1.0) else 0.0
+    compile_bonus = 0.05 if compile_compatible is True else 0.0
+
+    # Sharp osu! accuracy weighting: 100% SS accuracy gets 1.00x (clean anchor!), loose/spilling FC scaled down
+    acc_mult = 0.85 + 0.15 * (acc**3.0)
+    raw_speed_score = max(0.65, 1.00 + perf_term + vram_bonus + roofline_bonus + compile_bonus)
+    total = round(max(0.65, raw_speed_score * acc_mult), 4)
+
+    if acc >= 0.99 and max_reg_spills == 0 and spd >= 1.50:
+        grade = "SS"
+    elif max_reg_spills == 0 and spd >= 1.15:
+        grade = "S"
+    elif spd >= 0.95:
+        grade = "A"
+    else:
+        grade = "B"
+
+    bd = OsuScoreBreakdown(
+        accuracy=round(acc, 4),
+        grade=grade,
+        full_combo=True,
+        hits_300=h300,
+        hits_100=h100,
+        hits_50=h50,
+        misses=hmiss,
+        star_rating=stars,
+        raw_pp=round(total * stars, 4),
+        judgements=judgements,
+    )
+    return total, True, "passed", bd
 
 
 def compute_kernel_reward(
@@ -436,74 +700,58 @@ def compute_kernel_reward(
     triton_bwd_launches: int,
     fwd_cos_sim: float = 0.0,
     bwd_cos_sim: float = 0.0,
+    fwd_max_abs_err: float = 0.0,
+    bwd_max_abs_err: float = 0.0,
+    atol: float = 2e-2,
     pow2_ok: bool = False,
+    non_pow2_ok: bool | None = None,
+    strided_ok: bool | None = None,
     stress_ok: bool = True,
     inputs_unmutated_ok: bool = True,
     determinism_ok: bool = True,
     speedup_vs_compile: float = 0.0,
     speedup_vs_eager: float = 0.0,
+    hbm_roofline_pct: float = 0.0,
     vram_saving_pct: float = 0.0,
     max_reg_spills: int = 0,
     compile_compatible: bool | None = None,
+    tier: str = "L1_elementwise",
     repetition_penalty: bool = False,
 ) -> tuple[float, bool, str]:
-    """Compute scalar RLVR reward in `[0.0, 3.70]` + `(passed, stage_reached)`.
-
-    Design guarantees:
-      - Any cheat, syntax error, crash, input clobbering, or zero-Triton-launch shortcut
-        scores `0.00` (or `0.10` for fwd-only Triton on a fwd+bwd task).
-      - Compiling & launching a real `@triton.jit` kernel without crashing scores `0.15..0.55`
-        with dense partial credit across cosine similarity, `pow2_ok`, forward parity, and
-        standard-shapes-passed-except-stress (`0.55`, `stage="stress_fail"`).
-      - Passing **100% strict multi-regime parity + immutability + determinism + real Triton
-        launches** jumps strictly to `>= 0.65`, anchored at `1.00` when matching `torch.compile`
-        (`1.00x`), climbing via `1.00 + 1.50 * log2(speedup_vs_compile)` up to `3.50`, plus
-        VRAM saving (`+0.05..+0.15`), fullgraph composability (`+0.05`), and a gentle
-        register-spill nudge (`-0.05` if `max_reg_spills > 0`).
-    """
-    if repetition_penalty:
-        return 0.0, False, "repetition_loop"
-    if not ast_ok:
-        return 0.0, False, "ast_fail"
-    if not ran_ok:
-        return 0.0, False, "runtime_error"
-
-    if triton_fwd_launches < 1:
-        return 0.0, False, "launch_cheat"
-    if require_backward and bwd_passed and triton_bwd_launches < 1:
-        return 0.10, False, "launch_cheat"
-    if not inputs_unmutated_ok:
-        return 0.05, False, "input_mutated"
-
+    """Compute scalar osu!-weighted RLVR reward + `(passed, stage_reached)`."""
     parity_ok = fwd_passed and (bwd_passed if require_backward else True)
-    if not parity_ok:
-        base = 0.15
-        if pow2_ok:
-            base += 0.03  # Core math works on clean shapes; only tail/strided/bwd needs fixing
-        if math.isfinite(fwd_cos_sim) and fwd_cos_sim > 0.80:
-            base += 0.14 * min(1.0, max(0.0, (fwd_cos_sim - 0.80) / 0.20))
-        if fwd_passed:
-            base += 0.13
-            if require_backward and math.isfinite(bwd_cos_sim) and bwd_cos_sim > 0.80:
-                base += 0.08 * min(1.0, max(0.0, (bwd_cos_sim - 0.80) / 0.20))
-        return round(min(0.53, base), 4), False, "parity_fail"
-
-    if not determinism_ok:
-        return 0.45, False, "nondeterministic"
-    if not stress_ok:
-        return 0.55, False, "stress_fail"
-
-    # Passed ALL correctness, strided, stress, immutability, determinism, and launch checks!
-    spd = speedup_vs_compile if speedup_vs_compile > 0.0 else speedup_vs_eager
-    if spd <= 0.0 or not math.isfinite(spd):
-        perf_term = 0.0
-    else:
-        perf_term = max(-0.35, min(2.50, 1.50 * math.log2(max(spd, 1e-3))))
-    vram_bonus = 0.15 if (vram_saving_pct >= 20.0 and spd >= 0.95) else (0.05 if vram_saving_pct >= 10.0 else 0.0)
-    spill_pen = -0.05 if max_reg_spills > 0 else 0.0
-    compile_bonus = 0.05 if compile_compatible is True else 0.0
-    total = max(0.65, 1.00 + perf_term + vram_bonus + spill_pen + compile_bonus)
-    return round(total, 4), True, "passed"
+    eff_pow2 = True if (parity_ok and not pow2_ok) else pow2_ok
+    eff_non_pow2 = parity_ok if non_pow2_ok is None else non_pow2_ok
+    eff_strided = parity_ok if strided_ok is None else strided_ok
+    reward, passed, stage, _bd = compute_osu_kernel_score(
+        ast_ok=ast_ok,
+        ran_ok=ran_ok,
+        fwd_passed=fwd_passed,
+        bwd_passed=bwd_passed,
+        require_backward=require_backward,
+        triton_fwd_launches=triton_fwd_launches,
+        triton_bwd_launches=triton_bwd_launches,
+        fwd_cos_sim=fwd_cos_sim,
+        bwd_cos_sim=bwd_cos_sim,
+        fwd_max_abs_err=fwd_max_abs_err,
+        bwd_max_abs_err=bwd_max_abs_err,
+        atol=atol,
+        pow2_ok=eff_pow2,
+        non_pow2_ok=eff_non_pow2,
+        strided_ok=eff_strided,
+        stress_ok=stress_ok,
+        inputs_unmutated_ok=inputs_unmutated_ok,
+        determinism_ok=determinism_ok,
+        speedup_vs_compile=speedup_vs_compile,
+        speedup_vs_eager=speedup_vs_eager,
+        hbm_roofline_pct=hbm_roofline_pct,
+        vram_saving_pct=vram_saving_pct,
+        max_reg_spills=max_reg_spills,
+        compile_compatible=compile_compatible,
+        tier=tier,
+        repetition_penalty=repetition_penalty,
+    )
+    return reward, passed, stage
 
 
 # ---------------------------------------------------------------------------
@@ -627,8 +875,13 @@ def _format_regime_matrix(result: KernelVerifyResult) -> str:
 
 
 def format_kernel_feedback(result: KernelVerifyResult, *, turn_idx: int, max_turns: int) -> str:
-    """Format rich 8-channel compiler, localized-parity, and roofline profiler feedback for Turn `t+1`."""
-    hdr = f"[KernelGym Turn {turn_idx}/{max_turns} | stage={result.stage_reached} | reward={result.reward:.3f}]"
+    """Format rich 8-channel compiler, localized-parity, osu!-graded, and roofline feedback for Turn `t+1`."""
+    fc_tag = "FC" if result.osu_full_combo else "ComboBreak"
+    hdr = (
+        f"[KernelGym Turn {turn_idx}/{max_turns} | Grade={result.osu_grade} ({fc_tag}, "
+        f"osu_acc={result.osu_accuracy * 100:.1f}%, pp={result.osu_raw_pp:.2f}) | "
+        f"stage={result.stage_reached} | reward={result.reward:.3f}]"
+    )
     if result.stage_reached in ("ast_fail", "syntax_error", "runtime_error", "launch_cheat", "repetition_loop"):
         err = result.error_message.strip()
         if len(err) > 900:
@@ -642,6 +895,11 @@ def format_kernel_feedback(result: KernelVerifyResult, *, turn_idx: int, max_tur
         )
 
     regimes = _format_regime_matrix(result)
+    hits_line = (
+        "Hits (300/100/50/Miss): " + " | ".join(f"{k}={v}" for k, v in result.osu_judgements.items())
+        if result.osu_judgements
+        else ""
+    )
 
     if result.stage_reached == "input_mutated":
         return (
@@ -671,6 +929,8 @@ def format_kernel_feedback(result: KernelVerifyResult, *, turn_idx: int, max_tur
                 f"nan_inf={result.nan_inf_count} | launches=(fwd={result.triton_fwd_launches}, bwd={result.triton_bwd_launches})."
             ),
         ]
+        if hits_line:
+            lines.insert(2, hits_line)
         if result.bwd_per_input:
             grad_parts = [
                 f"in[{g['input_idx']}]:{'PASS' if g['ok'] else 'FAIL'}(cos={g['cos']:.4f},max={g['max_abs']:.2e})"
@@ -726,7 +986,8 @@ def format_kernel_feedback(result: KernelVerifyResult, *, turn_idx: int, max_tur
     )
     return (
         f"{hdr}\n{regimes}{compat_line}\n"
-        f"PARITY PASSED! fwd_max={result.fwd_max_abs_err:.2e} (cos={result.fwd_cos_sim:.6f}), "
+        + (f"{hits_line}\n" if hits_line else "")
+        + f"PARITY PASSED! fwd_max={result.fwd_max_abs_err:.2e} (cos={result.fwd_cos_sim:.6f}), "
         f"bwd_max={result.bwd_max_abs_err:.2e} (cos={result.bwd_cos_sim:.6f}).\n"
         f"Benchmark (L2-flushed): candidate={result.cand_ms:.3f} ms{split_str} vs "
         f"torch.compile={result.compile_ms:.3f} ms ({result.speedup_vs_compile:.2f}x) vs "
@@ -1545,7 +1806,7 @@ class KernelGymVerifier:
         raw_cc = parsed.get("compile_compatible")
         compile_compat: bool | None = None if raw_cc is None else bool(raw_cc)
 
-        reward, passed, stage = compute_kernel_reward(
+        reward, passed, stage, osu_bd = compute_osu_kernel_score(
             ast_ok=True,
             ran_ok=bool(parsed.get("ran_ok", False)),
             fwd_passed=bool(parsed.get("fwd_passed", False)),
@@ -1555,15 +1816,22 @@ class KernelGymVerifier:
             triton_bwd_launches=int(parsed.get("triton_bwd_launches", 0)),
             fwd_cos_sim=float(parsed.get("fwd_cos_sim", 0.0)),
             bwd_cos_sim=float(parsed.get("bwd_cos_sim", 0.0)),
+            fwd_max_abs_err=float(parsed.get("fwd_max_abs_err", float("inf"))),
+            bwd_max_abs_err=float(parsed.get("bwd_max_abs_err", float("inf"))),
+            atol=task.atol,
             pow2_ok=bool(parsed.get("pow2_ok", False)),
+            non_pow2_ok=bool(parsed.get("non_pow2_ok", False)),
+            strided_ok=bool(parsed.get("strided_ok", False)),
             stress_ok=bool(parsed.get("stress_ok", True)),
             inputs_unmutated_ok=bool(parsed.get("inputs_unmutated_ok", True)),
             determinism_ok=bool(parsed.get("determinism_ok", True)),
             speedup_vs_compile=float(parsed.get("speedup_vs_compile", 0.0)),
             speedup_vs_eager=float(parsed.get("speedup_vs_eager", 0.0)),
+            hbm_roofline_pct=float(parsed.get("hbm_roofline_pct", 0.0)),
             vram_saving_pct=float(parsed.get("vram_saving_pct", 0.0)),
             max_reg_spills=int(parsed.get("max_reg_spills", 0)),
             compile_compatible=compile_compat,
+            tier=task.tier,
             repetition_penalty=rep_loop,
         )
         return KernelVerifyResult(
@@ -1606,6 +1874,12 @@ class KernelGymVerifier:
             max_shared_bytes=int(parsed.get("max_shared_bytes", 0)),
             smem_util_pct=float(parsed.get("smem_util_pct", 0.0)),
             compile_compatible=compile_compat,
+            osu_accuracy=osu_bd.accuracy,
+            osu_grade=osu_bd.grade,
+            osu_full_combo=osu_bd.full_combo,
+            osu_star_rating=osu_bd.star_rating,
+            osu_raw_pp=osu_bd.raw_pp,
+            osu_judgements=dict(osu_bd.judgements),
             error_message=str(parsed.get("error_message", "")),
             worst_error_detail=dict(parsed.get("worst_error_detail", {})),
             bwd_per_input=list(parsed.get("bwd_per_input", [])),

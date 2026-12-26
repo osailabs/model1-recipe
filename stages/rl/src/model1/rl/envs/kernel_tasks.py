@@ -518,8 +518,8 @@ def reference_op(x, gate):
         outs.append(h)
     return torch.stack(outs, dim=1).to(x.dtype)
 """,
-        bench_shape={"B": 4, "T": 1024, "D": 1024},
-        parity_shapes=({"B": 2, "T": 63, "D": 128}, {"B": 2, "T": 256, "D": 256}),
+        bench_shape={"B": 16, "T": 128, "D": 1024},
+        parity_shapes=({"B": 2, "T": 63, "D": 128}, {"B": 2, "T": 128, "D": 256}),
     ),
     KernelTaskSpec(
         task_id="l2_multi_query_bar",

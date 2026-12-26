@@ -2,13 +2,17 @@
 
 from model1.rl.envs.kernel_fuzzer import generate_fuzzed_kernel_tasks
 from model1.rl.envs.kernel_gym import (
+    TIER_STAR_RATINGS,
     GPUHardwareProfile,
     KernelASTAuditResult,
     KernelGymVerifier,
     KernelTaskSpec,
     KernelVerifyResult,
+    OsuScoreBreakdown,
     audit_kernel_source_ast,
     compute_kernel_reward,
+    compute_osu_kernel_score,
+    compute_osu_weighted_pp,
     detect_gpu_hardware_profile,
     format_kernel_feedback,
     format_kernel_prompt,
@@ -37,6 +41,7 @@ from model1.rl.envs.verifiers import (
 
 __all__ = [
     "KERNEL_TASK_BANK",
+    "TIER_STAR_RATINGS",
     "CompositeVerifier",
     "GPUHardwareProfile",
     "KernelASTAuditResult",
@@ -46,12 +51,15 @@ __all__ = [
     "LogicVerifier",
     "MCQVerifier",
     "MathVerifier",
+    "OsuScoreBreakdown",
     "PythonCodeVerifier",
     "RewardResult",
     "Trajectory",
     "Verifier",
     "audit_kernel_source_ast",
     "compute_kernel_reward",
+    "compute_osu_kernel_score",
+    "compute_osu_weighted_pp",
     "detect_gpu_hardware_profile",
     "detect_repetition_loop",
     "extract_boxed",

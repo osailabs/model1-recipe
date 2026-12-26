@@ -244,7 +244,7 @@ def reference_op(x, w):
 def _fuzz_l2_diag_recurrence(rng: random.Random, idx: int) -> KernelTaskSpec:
     decay_mode = rng.choice(["sigmoid", "exp_neg_softplus"])
     separate_b = rng.choice([True, False])
-    t_bench = rng.choice([512, 1024])
+    t_bench = rng.choice([64, 128])
     d_bench = rng.choice([512, 1024])
 
     a_expr = "torch.sigmoid(g.float())" if decay_mode == "sigmoid" else "torch.exp(-torch.nn.functional.softplus(g.float()))"

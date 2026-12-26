@@ -46,6 +46,7 @@ from model1.rl.envs.kernel_gym import (
     KernelGymVerifier,
     KernelTaskSpec,
     KernelVerifyResult,
+    compute_osu_weighted_pp,
     detect_gpu_hardware_profile,
     format_kernel_feedback,
     format_kernel_prompt,
@@ -59,8 +60,13 @@ class MultiTurnEpisode:
     task_id: str
     full_ids: list[int]
     assistant_mask: list[int]  # 1 on assistant-generated tokens, 0 on prompt & KernelGym feedback
+    turn_rewards: list[float]
     best_reward: float
     final_reward: float
+    osu_episode_reward: float
+    osu_grade: str
+    osu_accuracy: float
+    osu_raw_pp: float
     passed: bool
     best_speedup_compile: float
     turns_used: int
@@ -238,8 +244,12 @@ def _run_group_multiturn_rollouts(
     seq_ids: list[list[int]] = [list(prompt_ids) for _ in range(group_size)]
     seq_masks: list[list[int]] = [[0] * len(prompt_ids) for _ in range(group_size)]
     active = [True] * group_size
+    turn_rewards: list[list[float]] = [[] for _ in range(group_size)]
     best_rewards = [0.0] * group_size
     final_rewards = [0.0] * group_size
+    best_grades = ["F"] * group_size
+    best_accs = [0.0] * group_size
+    best_pps = [0.0] * group_size
     best_passed = [False] * group_size
     best_speedups = [0.0] * group_size
     best_codes = [""] * group_size
@@ -288,8 +298,12 @@ def _run_group_multiturn_rollouts(
         for g, fut in futs.items():
             res: KernelVerifyResult = fut.result()
             final_rewards[g] = float(res.reward)
+            turn_rewards[g].append(float(res.reward))
             if res.reward >= best_rewards[g]:
                 best_rewards[g] = float(res.reward)
+                best_grades[g] = str(res.osu_grade)
+                best_accs[g] = float(res.osu_accuracy)
+                best_pps[g] = float(res.osu_raw_pp)
                 best_passed[g] = bool(res.passed)
                 best_speedups[g] = float(res.speedup_vs_compile)
                 best_codes[g] = extract_python_code(replies_text[g])
@@ -311,20 +325,34 @@ def _run_group_multiturn_rollouts(
                 seq_ids[g].extend(fb_ids)
                 seq_masks[g].extend([0] * len(fb_ids))
 
-    return [
-        MultiTurnEpisode(
-            task_id=task.task_id,
-            full_ids=seq_ids[g],
-            assistant_mask=seq_masks[g],
-            best_reward=best_rewards[g],
-            final_reward=final_rewards[g],
-            passed=best_passed[g],
-            best_speedup_compile=best_speedups[g],
-            turns_used=turns_used[g],
-            best_code=best_codes[g],
+    episodes: list[MultiTurnEpisode] = []
+    for g in range(group_size):
+        tr = turn_rewards[g]
+        # osu!-style normalized geometric-decay episode score across sorted turns + comeback improvement bonus
+        decay = 0.70
+        w_sum = sum(decay**k for k in range(len(tr))) if tr else 1.0
+        osu_ep = compute_osu_weighted_pp(tr, decay=decay) / max(w_sum, 1e-6)
+        if len(tr) >= 2 and tr[-1] > tr[0] + 0.05:
+            osu_ep += 0.08 * min(1.0, (tr[-1] - tr[0]) / 0.5)
+        episodes.append(
+            MultiTurnEpisode(
+                task_id=task.task_id,
+                full_ids=seq_ids[g],
+                assistant_mask=seq_masks[g],
+                turn_rewards=tr,
+                best_reward=best_rewards[g],
+                final_reward=final_rewards[g],
+                osu_episode_reward=round(osu_ep, 4),
+                osu_grade=best_grades[g],
+                osu_accuracy=best_accs[g],
+                osu_raw_pp=best_pps[g],
+                passed=best_passed[g],
+                best_speedup_compile=best_speedups[g],
+                turns_used=turns_used[g],
+                best_code=best_codes[g],
+            )
         )
-        for g in range(group_size)
-    ]
+    return episodes
 
 
 def _select_curriculum_tasks(
@@ -444,7 +472,7 @@ def main() -> None:
                 )
                 all_groups.append(eps)
                 for gi, ep in enumerate(eps):
-                    rewards_mat[pi, gi] = 0.7 * ep.best_reward + 0.3 * ep.final_reward
+                    rewards_mat[pi, gi] = ep.osu_episode_reward
 
             adv_mat, active_mask = compute_group_advantages_np(
                 rewards_mat, algo=hp.algo, adv_clip=hp.adv_clip, min_reward_span=hp.min_reward_span
@@ -500,11 +528,17 @@ def main() -> None:
             pass_rate = sum(1 for e in flat_eps if e.passed) / max(1, len(flat_eps))
             spds = [e.best_speedup_compile for e in flat_eps if e.passed and e.best_speedup_compile > 0]
             gmean_spd = math.exp(sum(math.log(s) for s in spds) / len(spds)) if spds else 0.0
+            batch_pp = compute_osu_weighted_pp([e.osu_raw_pp for e in flat_eps], decay=0.95)
+            mean_acc = sum(e.osu_accuracy for e in flat_eps) / max(1, len(flat_eps))
+            grades_str = ",".join(e.osu_grade for e in flat_eps)
             rec = {
                 "step": step,
                 "wall_s": round(time.perf_counter() - t0, 1),
                 "mean_reward": round(float(rewards_mat.mean()), 4),
                 "max_reward": round(float(rewards_mat.max()), 4),
+                "mean_osu_acc": round(mean_acc, 4),
+                "batch_osu_pp": batch_pp,
+                "grades": grades_str,
                 "pass_rate": round(pass_rate, 4),
                 "gmean_spd_compile": round(gmean_spd, 4),
                 "active_group_frac": round(active_frac, 4),
@@ -517,6 +551,7 @@ def main() -> None:
             log_f.flush()
             print(
                 f"  [GRPO {step:3d}/{args.steps}] r={rec['mean_reward']:.3f} (max={rec['max_reward']:.3f}) "
+                f"acc={rec['mean_osu_acc'] * 100:.1f}% pp={rec['batch_osu_pp']:.1f} [{grades_str}] "
                 f"pass={rec['pass_rate'] * 100:.1f}% spd={rec['gmean_spd_compile']:.2f}x "
                 f"act={rec['active_group_frac'] * 100:.0f}% kl={rec['kl_loss']:.4f} "
                 f"vram={rec['peak_vram_gb']:.1f}GB ({rec['wall_s']:.1f}s)",

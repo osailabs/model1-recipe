@@ -22,6 +22,7 @@ from model1.rl.envs.kernel_gym import (
     KernelGymVerifier,
     KernelTaskSpec,
     KernelVerifyResult,
+    compute_osu_weighted_pp,
     detect_gpu_hardware_profile,
     format_kernel_feedback,
     format_kernel_prompt,
@@ -218,6 +219,13 @@ def _summarize_results(episodes: list[dict[str, Any]]) -> dict[str, Any]:
     spds = [e["best"]["speedup_vs_compile"] for e in episodes if e["best"]["passed"] and e["best"]["speedup_vs_compile"] > 0]
     gmean_spd = math.exp(sum(math.log(s) for s in spds) / len(spds)) if spds else 0.0
     mean_reward = sum(float(e["best"]["reward"]) for e in episodes) / n
+    mean_acc = sum(float(e["best"].get("osu_accuracy", 0.0)) for e in episodes) / n
+    raw_pps = [float(e["best"].get("osu_raw_pp", 0.0)) for e in episodes]
+    total_pp = compute_osu_weighted_pp(raw_pps, decay=0.95)
+    grades: dict[str, int] = {g: 0 for g in ("SS", "S", "A", "B", "C", "D", "F")}
+    for e in episodes:
+        gr = str(e["best"].get("osu_grade", "F"))
+        grades[gr] = grades.get(gr, 0) + 1
     return {
         "n_tasks": len(episodes),
         "pass_at_turn1": round(pass_t1 / n, 4),
@@ -226,6 +234,9 @@ def _summarize_results(episodes: list[dict[str, Any]]) -> dict[str, Any]:
         "fast_p_1_25x": round(fast_125 / n, 4),
         "gmean_speedup_vs_compile_passing": round(gmean_spd, 4),
         "mean_best_reward": round(mean_reward, 4),
+        "mean_osu_accuracy": round(mean_acc, 4),
+        "osu_weighted_total_pp": total_pp,
+        "osu_grade_counts": grades,
     }
 
 

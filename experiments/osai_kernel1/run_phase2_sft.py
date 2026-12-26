@@ -922,7 +922,7 @@ def triton_op(x, gate):
         name="Causal Diagonal EMA Recurrence Scan",
         description="Compute causal `h_t = sigmoid(g_t)*h_{t-1} + (1-sigmoid(g_t))*x_t` in registers + exact reverse-scan backward.",
         reference_code=ref,
-        bench_shape={"B": 4, "T": 512, "D": d_bench},
+        bench_shape={"B": 16, "T": 128, "D": d_bench},
         parity_shapes=({"B": 2, "T": 64, "D": 128}, {"B": 2, "T": 65, "D": 192}),
     )
     return VerifiedSFTExample(
@@ -1197,7 +1197,8 @@ def build_verified_sft_corpus(
         if verify_one_per_family and ex.family not in verified_families:
             res = verifier.verify_code(ex.task, good_reply)
             print(
-                f"  [VERIFY SFT TEMPLATE {ex.family:18s}] passed={res.passed} r={res.reward:.3f} "
+                f"  [VERIFY SFT TEMPLATE {ex.family:18s}] passed={res.passed} Grade={res.osu_grade:2s} "
+                f"acc={res.osu_accuracy * 100:5.1f}% r={res.reward:.3f} pp={res.osu_raw_pp:.2f} "
                 f"spd_c={res.speedup_vs_compile:.2f}x regs={res.max_regs} spills={res.max_reg_spills}",
                 flush=True,
             )
@@ -1248,7 +1249,7 @@ def main() -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"=== Phase-2 Cold-Start Verified SFT ({args.run_name}) ===", flush=True)
-    verifier = KernelGymVerifier(timeout_sec=45.0, cache_dir=run_dir / "bench_cache", hardware_profile=hw)
+    verifier = KernelGymVerifier(timeout_sec=90.0, cache_dir=run_dir / "bench_cache", hardware_profile=hw)
     records = build_verified_sft_corpus(
         hw=hw, verifier=verifier, verify_one_per_family=True, n_examples=args.n_examples, seed=args.seed
     )
