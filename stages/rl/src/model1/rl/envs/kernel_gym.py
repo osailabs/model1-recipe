@@ -1611,12 +1611,16 @@ try:
             compile_ms = float(bdata["compile_ms"])
             compile_peak_mb = float(bdata["compile_peak_mb"])
         else:
-            eager_ms, _, _, _ = _time_fn(reference_op)
-            try:
-                compiled_ref = torch.compile(reference_op)
-                compile_ms, _, _, compile_peak_mb = _time_fn(compiled_ref)
-            except Exception:
-                compile_ms, compile_peak_mb = eager_ms, 0.0
+            eager_ms, _, _, eager_peak_mb = _time_fn(reference_op)
+            if "for t in range(" in payload["reference_code"]:
+                # Sequential Python scan loops stall TorchInductor for minutes trying to unroll T steps
+                compile_ms, compile_peak_mb = eager_ms, eager_peak_mb
+            else:
+                try:
+                    compiled_ref = torch.compile(reference_op)
+                    compile_ms, _, _, compile_peak_mb = _time_fn(compiled_ref)
+                except Exception:
+                    compile_ms, compile_peak_mb = eager_ms, eager_peak_mb
             base_cache.write_text(
                 json.dumps({"eager_ms": eager_ms, "compile_ms": compile_ms, "compile_peak_mb": compile_peak_mb}),
                 encoding="utf-8",
