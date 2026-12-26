@@ -443,6 +443,20 @@ def evaluate_model_on_split(
 
             assert best_res is not None
             episodes.append({"task_id": task.task_id, "tier": task.tier, "best": best_res.to_dict(), "turns": turn_results})
+            # Incremental checkpoint after every task so timeouts never lose completed results
+            partial_report = {
+                "ckpt_dir": str(ckpt_dir),
+                "split": split,
+                "max_turns": max_turns,
+                "pass_k": pass_k,
+                "temperature": temperature,
+                "wall_sec": round(time.perf_counter() - t0, 2),
+                "hardware": hw.__dict__,
+                "summary": _summarize_results(episodes),
+                "episodes": episodes,
+            }
+            out_json.parent.mkdir(parents=True, exist_ok=True)
+            out_json.write_text(json.dumps(partial_report, indent=2), encoding="utf-8")
 
     summary = _summarize_results(episodes)
     report = {

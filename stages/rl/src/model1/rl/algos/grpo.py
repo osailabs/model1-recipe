@@ -100,10 +100,10 @@ def kl_penalty_k3_np(logp_policy: np.ndarray, logp_ref: np.ndarray) -> np.ndarra
     """Schulman `k3` non-negative unbiased KL estimator: `exp(logp_ref - logp) - (logp_ref - logp) - 1`."""
     delta = np.clip(
         np.asarray(logp_ref, dtype=np.float64) - np.asarray(logp_policy, dtype=np.float64),
-        -20.0,
-        20.0,
+        -10.0,
+        10.0,
     )
-    return (np.exp(delta) - delta - 1.0).astype(np.float32)
+    return np.clip(np.exp(delta) - delta - 1.0, 0.0, 100.0).astype(np.float32)
 
 
 def dapo_policy_loss_torch(
@@ -148,8 +148,8 @@ def dapo_policy_loss_torch(
 
     kl_loss = torch.zeros((), device=logp_new.device, dtype=torch.float32)
     if logp_ref is not None and cfg.kl_coef > 0.0:
-        delta = (logp_ref.float() - logp_new.float()).clamp(-20.0, 20.0)
-        kl_tok = torch.exp(delta) - delta - 1.0
+        delta = (logp_ref.float() - logp_new.float()).clamp(-10.0, 10.0)
+        kl_tok = (torch.exp(delta) - delta - 1.0).clamp(max=100.0)
         kl_loss = (kl_tok * mask).sum() / mask.sum().clamp_min(1.0)
 
     total_loss = pg_loss + cfg.kl_coef * kl_loss

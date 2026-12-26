@@ -397,8 +397,10 @@ def main() -> None:
     ap.add_argument("--verify-workers", type=int, default=2)
     ap.add_argument("--timeout-sec", type=float, default=45.0)
     ap.add_argument("--optimizer", choices=("factored_adamw", "adamw"), default="factored_adamw")
-    ap.add_argument("--lr", type=float, default=1.5e-5)
+    ap.add_argument("--lr", type=float, default=5.0e-6)
+    ap.add_argument("--warmup-steps", type=int, default=5, help="Linear LR warmup steps (prevents Step-1 FactoredAdamW sign shock)")
     ap.add_argument("--kl-coef", type=float, default=0.02)
+    ap.add_argument("--max-kl-guard", type=float, default=20.0, help="Skip optimizer step if batch mean k3 KL exceeds guard")
     ap.add_argument("--min-reward-span", type=float, default=0.05)
     ap.add_argument("--save-every", type=int, default=40)
     ap.add_argument("--max-wall-minutes", type=float, default=0.0, help="Graceful wallclock cap in minutes (0 = unlimited)")
@@ -521,6 +523,10 @@ def main() -> None:
                     for _pe in range(max(1, args.ppo_epochs)):
                         policy.train()
                         opt.zero_grad(set_to_none=True)
+                        lr_scale = min(1.0, float(step) / float(max(1, args.warmup_steps)))
+                        for pg in opt.param_groups:
+                            pg["lr"] = args.lr * lr_scale
+                        ep_kl_sum = 0.0
                         for ep, adv_val, ids_t, mask_t, logp_old, logp_ref in active_items:
                             logp_new = _compute_sequence_token_logps(policy, ids_t, need_grad=True)
                             loss, m = dapo_policy_loss_torch(
@@ -541,8 +547,14 @@ def main() -> None:
                                 policy._ctx.clear()
                             pg_acc += m["pg_loss"]
                             kl_acc += m["kl_loss"]
+                            ep_kl_sum += m["kl_loss"]
                             clip_acc += m["clip_frac"]
                             n_updates += 1
+                        mean_ep_kl = ep_kl_sum / float(len(active_items))
+                        if args.max_kl_guard > 0.0 and mean_ep_kl > args.max_kl_guard:
+                            print(f"  [GRPO WARN] Skipping PPO epoch {_pe}: mean k3 KL={mean_ep_kl:.2f} > guard {args.max_kl_guard:.1f}", flush=True)
+                            opt.zero_grad(set_to_none=True)
+                            break
                         torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
                         opt.step()
                     torch.cuda.empty_cache()
