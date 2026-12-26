@@ -138,11 +138,30 @@ def test_kernel_reward_monotonicity_and_multi_signal_stages() -> None:
     )
     assert r_cheat == 0.0 and not p_cheat and st_cheat == "ast_fail"
 
+    # Wrong-arity TypeError / compile error before any Triton launch must receive 0.0 (anti-reward-hacking)
     r_run_err, p_run_err, st_run_err = compute_kernel_reward(
         ast_ok=True, ran_ok=False, fwd_passed=False, bwd_passed=False,
         require_backward=True, triton_fwd_launches=0, triton_bwd_launches=0,
     )
-    assert r_run_err == 0.03 and not p_run_err and st_run_err == "runtime_error"
+    assert r_run_err == 0.0 and not p_run_err and st_run_err == "runtime_error"
+
+    # Runtime error AFTER compiling and launching a real Triton kernel gets small credit (0.04)
+    r_run_launch, p_run_launch, st_run_launch = compute_kernel_reward(
+        ast_ok=True, ran_ok=False, fwd_passed=False, bwd_passed=False,
+        require_backward=True, triton_fwd_launches=1, triton_bwd_launches=0,
+    )
+    assert r_run_launch == 0.04 and not p_run_launch and st_run_launch == "runtime_error"
+
+    # Memorized wrong-task kernel (cos=0.0, NaN/Inf, or tuple/shape mismatch) must be Grade F and < min_reward_span (0.02)
+    r_wrong, p_wrong, st_wrong, bd_wrong = compute_osu_kernel_score(
+        ast_ok=True, ran_ok=True, fwd_passed=False, bwd_passed=False,
+        require_backward=False, triton_fwd_launches=1, triton_bwd_launches=0,
+        fwd_cos_sim=0.0, fwd_max_abs_err=float("inf"),
+        pow2_ok=True, non_pow2_ok=True, strided_ok=True, stress_ok=True,
+        inputs_unmutated_ok=True, determinism_ok=True, max_reg_spills=0,
+    )
+    assert r_wrong == 0.01 and not p_wrong and st_wrong == "parity_fail"
+    assert bd_wrong.grade == "F" and bd_wrong.hits_300 == 0 and bd_wrong.misses == 8
 
     r_dead, p_dead, st_dead = compute_kernel_reward(
         ast_ok=True, ran_ok=True, fwd_passed=True, bwd_passed=True,

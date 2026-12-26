@@ -551,11 +551,19 @@ def compute_osu_kernel_score(
     if not ast_ok:
         return _fail_bd("ast_fail")
     if not ran_ok:
-        return _fail_bd("runtime_error", base_r=0.07 if triton_fwd_launches >= 1 else 0.03)
+        # Only award tiny credit if a real Triton kernel actually compiled and launched before crashing
+        # (never reward TypeError wrong-arity stubs!).
+        if triton_fwd_launches >= 1:
+            return _fail_bd("runtime_error", base_r=0.04)
+        return _fail_bd("runtime_error", base_r=0.0)
     if triton_fwd_launches < 1:
         return _fail_bd("launch_cheat")
     if require_backward and bwd_passed and triton_bwd_launches < 1:
         return _fail_bd("launch_cheat", base_r=0.10, grade="D")
+
+    # Anti-reward-hacking guard: if forward failed and output has near-zero cosine similarity (<0.30)
+    # to reference_op (e.g., memorized wrong-task kernel or shape/tuple mismatch), block free regime/craft credit!
+    wrong_math = (not fwd_passed) and (not math.isfinite(fwd_cos_sim) or fwd_cos_sim < 0.30)
 
     # 1. Assign osu! hit judgements (300 / 100 / 50 / Miss) to each of the 8 weighted pillars
     tight_tol = max(atol * 0.35, 1e-4)
@@ -569,24 +577,28 @@ def compute_osu_kernel_score(
 
     j_fwd = _parity_hit(fwd_passed, fwd_max_abs_err, fwd_cos_sim)
     j_bwd = _parity_hit(bwd_passed, bwd_max_abs_err, bwd_cos_sim) if require_backward else j_fwd
-    j_pow2 = "300" if pow2_ok else "Miss"
-    j_non_pow2 = "300" if non_pow2_ok else "Miss"
-    j_strided = "300" if strided_ok else "Miss"
-    j_stress = "300" if stress_ok else "Miss"
-    if inputs_unmutated_ok and determinism_ok:
-        j_safety = "300"
-    elif inputs_unmutated_ok:
-        j_safety = "100"
-    else:
+    j_pow2 = "300" if (pow2_ok and not wrong_math) else "Miss"
+    j_non_pow2 = "300" if (non_pow2_ok and not wrong_math) else "Miss"
+    j_strided = "300" if (strided_ok and not wrong_math) else "Miss"
+    j_stress = "300" if (stress_ok and not wrong_math) else "Miss"
+    if wrong_math:
         j_safety = "Miss"
-    if max_reg_spills == 0:
-        j_craft = "300"
-    elif max_reg_spills <= 8:
-        j_craft = "100"
-    elif max_reg_spills <= 32:
-        j_craft = "50"
-    else:
         j_craft = "Miss"
+    else:
+        if inputs_unmutated_ok and determinism_ok:
+            j_safety = "300"
+        elif inputs_unmutated_ok:
+            j_safety = "100"
+        else:
+            j_safety = "Miss"
+        if max_reg_spills == 0:
+            j_craft = "300"
+        elif max_reg_spills <= 8:
+            j_craft = "100"
+        elif max_reg_spills <= 32:
+            j_craft = "50"
+        else:
+            j_craft = "Miss"
 
     pillars: list[tuple[str, float, str]] = [
         ("fwd", 0.22, j_fwd),
@@ -627,14 +639,21 @@ def compute_osu_kernel_score(
         # Combo break: smooth osu! weighted accuracy shaping strictly below FC floor (0.65)
         if not parity_ok:
             stage = "parity_fail"
-            r_val = min(0.53, 0.10 + 0.43 * (acc**1.5))
+            if wrong_math:
+                # Strictly below DAPO min_reward_span (0.02) so wrong-task memorized kernels never gain advantage over syntax/compile errors!
+                r_val = 0.01
+                grade = "F"
+            else:
+                r_val = min(0.53, 0.10 + 0.43 * (acc**1.5))
+                grade = "C" if acc >= 0.45 else "D"
         elif not determinism_ok:
             stage = "nondeterministic"
             r_val = min(0.50, 0.25 + 0.25 * acc)
+            grade = "C" if acc >= 0.45 else "D"
         else:
             stage = "stress_fail"
             r_val = min(0.58, 0.35 + 0.23 * acc)
-        grade = "C" if acc >= 0.45 else "D"
+            grade = "C" if acc >= 0.45 else "D"
         r_round = round(r_val, 4)
         bd = OsuScoreBreakdown(
             accuracy=round(acc, 4),
@@ -1295,6 +1314,10 @@ try:
     non_pow2_ok = True
     strided_ok = True
     stress_ok = True
+    saw_pow2 = False
+    saw_non_pow2 = False
+    saw_strided = False
+    saw_stress = False
     inputs_unmutated_ok = True
     parity_msgs = []
     worst_detail = {}
@@ -1342,10 +1365,15 @@ try:
                 parity_msgs.append(f"Input[{ii}] mutated in-place during forward ({regime}, shape={shape_cfg})")
 
         if len(ref_outs) != len(cand_outs):
-            if regime == "stress":
-                stress_ok = False
-            else:
-                all_fwd_ok = False
+            all_fwd_ok = False
+            all_bwd_ok = False
+            pow2_ok = False
+            non_pow2_ok = False
+            strided_ok = False
+            stress_ok = False
+            worst_fwd_cos = 0.0
+            worst_bwd_cos = 0.0
+            worst_fwd_err = float("inf")
             parity_msgs.append(f"Output tuple len mismatch: expected {len(ref_outs)}, got {len(cand_outs)}")
             break
 
@@ -1441,17 +1469,32 @@ try:
 
         case_ok = case_fwd_ok and (case_bwd_ok if req_bwd else True)
         if regime == "pow2":
+            saw_pow2 = True
             pow2_ok = pow2_ok and case_ok
         elif regime == "non_pow2":
+            saw_non_pow2 = True
             non_pow2_ok = non_pow2_ok and case_ok
         elif regime == "strided":
+            saw_strided = True
             strided_ok = strided_ok and case_ok
         elif regime == "stress":
+            saw_stress = True
             stress_ok = stress_ok and case_ok
 
         if regime != "stress":
             all_fwd_ok = all_fwd_ok and case_fwd_ok
             all_bwd_ok = all_bwd_ok and case_bwd_ok
+
+    # Any regime not explicitly evaluated inherits overall correctness (never free True on failing kernels!)
+    overall_std_ok = bool(all_fwd_ok and (all_bwd_ok if req_bwd else True))
+    if not saw_pow2:
+        pow2_ok = overall_std_ok
+    if not saw_non_pow2:
+        non_pow2_ok = overall_std_ok
+    if not saw_strided:
+        strided_ok = overall_std_ok
+    if not saw_stress:
+        stress_ok = overall_std_ok
 
     # 5. Determinism / Race-Condition Check (Channel 5)
     determinism_ok = True

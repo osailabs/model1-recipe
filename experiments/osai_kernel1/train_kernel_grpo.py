@@ -475,6 +475,8 @@ def main() -> None:
     t_run_start = time.perf_counter()
     steps_done = 0
     hist_records: list[dict[str, Any]] = []
+    task_deck: list[KernelTaskSpec] = []
+    deck_pool_key: tuple[str, ...] = ()
 
     with ThreadPoolExecutor(max_workers=max(1, args.verify_workers)) as pool:
         for step in range(1, args.steps + 1):
@@ -483,7 +485,20 @@ def main() -> None:
                 break
             t0 = time.perf_counter()
             cur_tasks = _select_curriculum_tasks(step, args.steps, base_train, fuzzed, curriculum=args.curriculum)
-            batch_tasks = rng.sample(list(cur_tasks), k=min(args.prompts_per_step, len(cur_tasks)))
+            cur_key = tuple(t.task_id for t in cur_tasks)
+            if cur_key != deck_pool_key:
+                deck_pool_key = cur_key
+                task_deck = list(cur_tasks)
+                rng.shuffle(task_deck)
+            batch_tasks: list[KernelTaskSpec] = []
+            want_k = min(args.prompts_per_step, len(cur_tasks))
+            while len(batch_tasks) < want_k:
+                if not task_deck:
+                    task_deck = list(cur_tasks)
+                    rng.shuffle(task_deck)
+                cand = task_deck.pop()
+                if all(t.task_id != cand.task_id for t in batch_tasks):
+                    batch_tasks.append(cand)
 
             all_groups: list[list[MultiTurnEpisode]] = []
             rewards_mat = np.zeros((len(batch_tasks), args.group_size), dtype=np.float64)
@@ -515,10 +530,18 @@ def main() -> None:
 
             pg_acc, kl_acc, clip_acc, n_updates = 0.0, 0.0, 0.0, 0
             if np.any(active_mask):
-                active_items: list[tuple[MultiTurnEpisode, float, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+                active_items: list[tuple[MultiTurnEpisode, float, bool, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
                 for pi in range(len(batch_tasks)):
                     if not active_mask[pi]:
                         continue
+                    # Cap RFT positive NLL anchoring to at most 1 best passing episode per task group to prevent mode collapse
+                    best_pass_gi = -1
+                    best_pass_r = -1.0
+                    for gi in range(args.group_size):
+                        ep_chk = all_groups[pi][gi]
+                        if ep_chk.passed and float(adv_mat[pi, gi]) > 0.0 and ep_chk.osu_episode_reward > best_pass_r:
+                            best_pass_r = ep_chk.osu_episode_reward
+                            best_pass_gi = gi
                     for gi in range(args.group_size):
                         ep = all_groups[pi][gi]
                         if len(ep.full_ids) < 2:
@@ -529,7 +552,7 @@ def main() -> None:
                             continue
                         logp_old = _compute_sequence_token_logps(policy, ids_t, need_grad=False)
                         logp_ref = _compute_sequence_token_logps(ref_model, ids_t, need_grad=False)
-                        active_items.append((ep, float(adv_mat[pi, gi]), ids_t, mask_t, logp_old, logp_ref))
+                        active_items.append((ep, float(adv_mat[pi, gi]), gi == best_pass_gi, ids_t, mask_t, logp_old, logp_ref))
 
                 if active_items:
                     for _pe in range(max(1, args.ppo_epochs)):
@@ -539,7 +562,7 @@ def main() -> None:
                         for pg in opt.param_groups:
                             pg["lr"] = args.lr * lr_scale
                         ep_kl_sum = 0.0
-                        for ep, adv_val, ids_t, mask_t, logp_old, logp_ref in active_items:
+                        for _ep, adv_val, use_rft, ids_t, mask_t, logp_old, logp_ref in active_items:
                             logp_new = _compute_sequence_token_logps(policy, ids_t, need_grad=True)
                             loss, m = dapo_policy_loss_torch(
                                 logp_new,
@@ -550,8 +573,8 @@ def main() -> None:
                                 hp=hp,
                                 max_response_len=args.max_new_tokens * args.max_turns,
                             )
-                            # Optional RFT positive anchor on verified passing kernels
-                            if args.rft_anchor_coef > 0.0 and ep.passed and adv_val > 0.0:
+                            # Optional RFT positive anchor on top-1 verified passing kernel per group
+                            if args.rft_anchor_coef > 0.0 and use_rft:
                                 nll_pos = -(logp_new * mask_t).sum() / mask_t.sum().clamp_min(1.0)
                                 loss = loss + args.rft_anchor_coef * nll_pos
                             (loss / float(len(active_items))).backward()
