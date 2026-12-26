@@ -71,8 +71,36 @@ _KERNEL_REPOS: tuple[RepoSource, ...] = (
     RepoSource(
         name="flaggems",
         url="https://github.com/FlagOpen/FlagGems.git",
-        include_subdirs=("src/flag_gems/ops", "src/flag_gems/fused", "src/flag_gems/runtime"),
+        include_subdirs=("src/flag_gems/ops", "src/flag_gems/fused", "src/flag_gems/runtime/backend/_nvidia"),
         extensions=(".py",),
+        weight_copies=1,
+    ),
+    RepoSource(
+        name="unsloth_kernels",
+        url="https://github.com/unslothai/unsloth.git",
+        include_subdirs=("unsloth/kernels",),
+        extensions=(".py",),
+        require_triton_keyword=True,
+        weight_copies=3,
+    ),
+    RepoSource(
+        name="tritonbench",
+        url="https://github.com/meta-pytorch/tritonbench.git",
+        include_subdirs=("tritonbench/operators", "tritonbench/kernels"),
+        extensions=(".py",),
+        require_triton_keyword=True,
+        weight_copies=2,
+    ),
+    RepoSource(
+        name="sglang_triton",
+        url="https://github.com/sgl-project/sglang.git",
+        include_subdirs=(
+            "python/sglang/srt/layers/attention/triton_ops",
+            "python/sglang/srt/layers/moe/fused_moe_triton",
+            "python/sglang/srt/layers/quantization",
+        ),
+        extensions=(".py",),
+        require_triton_keyword=True,
         weight_copies=2,
     ),
     RepoSource(
