@@ -426,20 +426,23 @@ class _CUDAGraphLoopDecoder:
         self.batch_size = int(batch_size)
         self.max_len = int(max_len)
         sw = int(model.base.config.sliding_window)
-        kv_idx = torch.arange(max_len, device=device, dtype=torch.long)
+        # Keep every constant tensor referenced by the captured CUDA Graph alive on `self`!
+        self._kv_idx = torch.arange(max_len, device=device, dtype=torch.long)
         self.step_buf = torch.zeros((batch_size, 1), device=device, dtype=torch.long)
         self.prev2_buf = torch.zeros((batch_size, 2), device=device, dtype=torch.long)
         self.out_h_buf = torch.empty(
             (batch_size, 1, int(model.base.config.hidden_size)), device=device, dtype=torch.bfloat16
         )
-        neg_inf = torch.tensor(float("-inf"), device=device, dtype=torch.bfloat16)
-        zero_bf16 = torch.tensor(0.0, device=device, dtype=torch.bfloat16)
+        self._neg_inf = torch.tensor(float("-inf"), device=device, dtype=torch.bfloat16)
+        self._zero_bf16 = torch.tensor(0.0, device=device, dtype=torch.bfloat16)
 
         def _run_step() -> None:
             p = self.cache.pos_t[0]
             pos_ids = self.cache.pos_t.view(1, 1)
-            f_mask = torch.where(kv_idx <= p, zero_bf16, neg_inf).view(1, 1, 1, max_len)
-            s_mask = torch.where((kv_idx <= p) & ((p - kv_idx) < sw), zero_bf16, neg_inf).view(1, 1, 1, max_len)
+            f_mask = torch.where(self._kv_idx <= p, self._zero_bf16, self._neg_inf).view(1, 1, 1, max_len)
+            s_mask = torch.where((self._kv_idx <= p) & ((p - self._kv_idx) < sw), self._zero_bf16, self._neg_inf).view(
+                1, 1, 1, max_len
+            )
             am = {"full_attention": f_mask, "sliding_attention": s_mask, "linear_attention": None}
             model._prepare_ctx(self.step_buf, prev_tail_ids=self.prev2_buf)
             try:
@@ -983,8 +986,9 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
                 cdf = torch.cumsum(top_vals, dim=-1)
                 keep = cdf <= top_p
                 keep[:, 0] = True
-                filt = top_vals.masked_fill(~keep, 0.0)
-                filt = filt / filt.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+                filt = torch.nan_to_num(top_vals.masked_fill(~keep, 0.0), nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+                row_sum = filt.sum(dim=-1, keepdim=True)
+                filt = torch.where(row_sum > 0.0, filt / row_sum.clamp_min(1e-12), torch.full_like(filt, 1.0 / k_top))
                 picks = torch.multinomial(filt, 1)
                 sampled_t = top_idx.gather(1, picks).squeeze(1)
 
