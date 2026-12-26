@@ -1517,6 +1517,74 @@ def triton_op(grad):
     )
 
 
+def _inject_triton_compiler_bug(code: str, bug_kind: str) -> tuple[str, str] | None:
+    """Inject a realistic 1-line Triton compiler/runtime bug for authentic multi-turn repair SFT."""
+    import re
+
+    if bug_kind == "missing_grid":
+        m = re.search(r"(\b_[a-zA-Z0-9_]+)\[[^\]]+\]\(", code)
+        if not m:
+            return None
+        buggy = code[: m.start()] + m.group(1) + "(" + code[m.end() :]
+        fix_think = (
+            f"KernelGym reported `Cannot call @triton.jit'd outside of the scope of a kernel` because `{m.group(1)}` "
+            "was invoked as a plain function without a launch grid. Add back the `[grid]` launch syntax."
+        )
+        return buggy, fix_think
+
+    if bug_kind == "static_range_runtime":
+        if "range(0, " not in code:
+            return None
+        buggy = code.replace("range(0, ", "tl.static_range(0, ", 1)
+        fix_think = (
+            "KernelGym reported `tl.static_range end value is not a constexpr` because the loop bound is a runtime "
+            "scalar, not a `tl.constexpr`. Replace `tl.static_range(0, ...)` with standard `range(0, ...)`."
+        )
+        return buggy, fix_think
+
+    if bug_kind == "non_constexpr_block":
+        m = re.search(r"(BLOCK_[A-Z0-9_]+):\s*tl\.constexpr", code)
+        if not m:
+            return None
+        buggy = code[: m.start()] + m.group(1) + code[m.end() :]
+        fix_think = (
+            f"Triton CompilationError: `{m.group(1)}` must be annotated with `: tl.constexpr` so `tl.arange(0, {m.group(1)})` "
+            "has a compile-time power-of-2 shape. Restore `: tl.constexpr`."
+        )
+        return buggy, fix_think
+
+    if bug_kind == "undefined_ptr":
+        m = re.search(r"\b(w_ptr|x_ptr|y_ptr)\b", code)
+        if not m:
+            return None
+        # Only rename a usage inside the kernel body (after the first def line)
+        def_pos = code.find(":\n", code.find("@triton.jit"))
+        if def_pos < 0:
+            return None
+        body = code[def_pos:]
+        if m.group(1) not in body:
+            return None
+        buggy = code[:def_pos] + body.replace(m.group(1), "missing_ptr", 1)
+        fix_think = (
+            f"Triton CompilationError: `NameError('missing_ptr is not defined')` inside the `@triton.jit` body. "
+            f"Replace `missing_ptr` with the declared pointer parameter `{m.group(1)}`."
+        )
+        return buggy, fix_think
+
+    if bug_kind == "bad_tail_mask":
+        m = re.search(r"\b(m|mk)\s*=\s*([a-zA-Z0-9_]+)\s*<\s*([A-Za-z0-9_]+)", code)
+        if not m:
+            return None
+        buggy = code[: m.start()] + f"{m.group(1)} = {m.group(2)} < ({m.group(3)} - 1)" + code[m.end() :]
+        fix_think = (
+            f"KernelGym localized a BOUNDARY/TAIL error because `{m.group(1)} = {m.group(2)} < ({m.group(3)} - 1)` drops "
+            f"the final element on every row. Fix the boundary predicate to `{m.group(2)} < {m.group(3)}`."
+        )
+        return buggy, fix_think
+
+    return None
+
+
 def build_verified_sft_corpus(
     *,
     hw: GPUHardwareProfile,
@@ -1524,6 +1592,7 @@ def build_verified_sft_corpus(
     verify_one_per_family: bool,
     n_examples: int,
     seed: int,
+    include_compiler_repairs: bool = False,
 ) -> list[tuple[str, list[tuple[str, bool]]]]:
     """Build `(family, [(text_segment, train_on_segment), ...])` SFT training trajectories."""
     rng = random.Random(seed)
@@ -1545,6 +1614,7 @@ def build_verified_sft_corpus(
     verified_families: set[str] = set()
     real_feedback_cache: dict[str, str] = {}
     records: list[tuple[str, list[tuple[str, bool]]]] = []
+    bug_kinds = ("missing_grid", "static_range_runtime", "non_constexpr_block", "undefined_ptr", "bad_tail_mask")
 
     for idx in range(n_examples):
         gen = gens[idx % len(gens)]
@@ -1581,6 +1651,27 @@ def build_verified_sft_corpus(
                     [(prompt, False), (buggy_reply, False), (fb, False), (fix_reply, True)],
                 )
             )
+
+        if include_compiler_repairs:
+            bk = bug_kinds[(idx // len(gens) + idx) % len(bug_kinds)]
+            inj = _inject_triton_compiler_bug(ex.good_code.strip(), bk)
+            if inj is None:
+                inj = _inject_triton_compiler_bug(ex.good_code.strip(), "missing_grid")
+            if inj is not None:
+                bcode, fthink = inj
+                breply = f"<think>\n{ex.think}\n</think>\n```python\n{bcode}\n```"
+                cache_k = f"{ex.family}::{bk}"
+                if cache_k not in real_feedback_cache:
+                    bres = verifier.verify_code(ex.task, breply)
+                    real_feedback_cache[cache_k] = format_kernel_feedback(bres, turn_idx=1, max_turns=2)
+                fb = "\n\n" + real_feedback_cache[cache_k] + "\n"
+                freply = f"<think>\n{fthink}\n</think>\n```python\n{ex.good_code.strip()}\n```"
+                records.append(
+                    (
+                        f"{ex.family}_fix_{bk}",
+                        [(prompt, False), (breply, False), (fb, False), (freply, True)],
+                    )
+                )
     return records
 
 
@@ -1597,6 +1688,8 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--midtrain-replay-pt", type=Path, default=None, help="Optional Phase-1 midtrain .pt pack for anti-forgetting replay")
     ap.add_argument("--replay-count", type=int, default=0, help="Number of 1024-token midtrain sequences mixed per epoch")
+    ap.add_argument("--include-compiler-repairs", action="store_true", help="Add live-verified Triton compiler/runtime 2-turn repair trajectories")
+    ap.add_argument("--max-seq-len", type=int, default=4608, help="Max token length for single+multi-turn SFT trajectories")
     ap.add_argument("--upload-repo", type=str, default="")
     ap.add_argument("--upload-subdir", type=str, default="")
     args = ap.parse_args()
@@ -1611,7 +1704,12 @@ def main() -> None:
     print(f"=== Phase-2 Cold-Start Verified SFT ({args.run_name}) ===", flush=True)
     verifier = KernelGymVerifier(timeout_sec=90.0, cache_dir=run_dir / "bench_cache", hardware_profile=hw)
     records = build_verified_sft_corpus(
-        hw=hw, verifier=verifier, verify_one_per_family=True, n_examples=args.n_examples, seed=args.seed
+        hw=hw,
+        verifier=verifier,
+        verify_one_per_family=True,
+        n_examples=args.n_examples,
+        seed=args.seed,
+        include_compiler_repairs=args.include_compiler_repairs,
     )
     print(f"Built {len(records)} 100%-verified single+multi-turn SFT trajectories!", flush=True)
 
@@ -1619,6 +1717,7 @@ def main() -> None:
     eos_id = int(tok.eos_token_id if tok.eos_token_id is not None else 199999)
 
     encoded: list[tuple[list[int], list[int]]] = []
+    n_dropped = 0
     for _fam, segs in records:
         ids: list[int] = []
         mask: list[int] = []
@@ -1628,8 +1727,11 @@ def main() -> None:
             mask.extend([1 if is_asst else 0] * len(piece))
         ids.append(eos_id)
         mask.append(1)
-        if len(ids) <= 3072:
+        if len(ids) <= args.max_seq_len:
             encoded.append((ids, mask))
+        else:
+            n_dropped += 1
+    print(f"Kept {len(encoded)} trajectories (dropped {n_dropped} > {args.max_seq_len} tok).", flush=True)
 
     if args.midtrain_replay_pt is not None and args.replay_count > 0 and args.midtrain_replay_pt.exists():
         pack = torch.load(args.midtrain_replay_pt, map_location="cpu", weights_only=True)

@@ -551,7 +551,7 @@ def compute_osu_kernel_score(
     if not ast_ok:
         return _fail_bd("ast_fail")
     if not ran_ok:
-        return _fail_bd("runtime_error", base_r=0.03)
+        return _fail_bd("runtime_error", base_r=0.07 if triton_fwd_launches >= 1 else 0.03)
     if triton_fwd_launches < 1:
         return _fail_bd("launch_cheat")
     if require_backward and bwd_passed and triton_bwd_launches < 1:
