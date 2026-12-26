@@ -767,11 +767,16 @@ try:
     min_cos = float(payload["min_cos_sim"])
     tier = str(payload.get("tier", ""))
 
-    # 1. Load reference module
-    ref_ns = {}
-    exec(compile(payload["reference_code"], "<reference>", "exec"), ref_ns)
-    reference_op = ref_ns["reference_op"]
-    make_inputs = ref_ns["make_inputs"]
+    # 1. Load reference module from a real .py file (clean tracebacks + Triton/Inductor compatible)
+    import importlib.util
+    ref_file = payload_path.parent / "ref_mod.py"
+    ref_file.write_text(payload["reference_code"], encoding="utf-8")
+    ref_spec = importlib.util.spec_from_file_location("kernel_gym_ref", str(ref_file))
+    ref_mod = importlib.util.module_from_spec(ref_spec)
+    sys.modules["kernel_gym_ref"] = ref_mod
+    ref_spec.loader.exec_module(ref_mod)
+    reference_op = ref_mod.reference_op
+    make_inputs = ref_mod.make_inputs
 
     # 2. Instrument Triton kernel launches + capture CompiledKernel compiler IR/PTX metadata
     launch_counter = [0]
@@ -828,10 +833,14 @@ try:
     except Exception:
         pass
 
-    # 3. Load candidate module
-    cand_ns = {}
-    exec(compile(payload["candidate_code"], "<candidate>", "exec"), cand_ns)
-    triton_op = cand_ns["triton_op"]
+    # 3. Load candidate module from a real .py file (required by `@triton.jit` inspect.getsourcelines!)
+    cand_file = payload_path.parent / "cand_mod.py"
+    cand_file.write_text(payload["candidate_code"], encoding="utf-8")
+    cand_spec = importlib.util.spec_from_file_location("kernel_gym_cand", str(cand_file))
+    cand_mod = importlib.util.module_from_spec(cand_spec)
+    sys.modules["kernel_gym_cand"] = cand_mod
+    cand_spec.loader.exec_module(cand_mod)
+    triton_op = cand_mod.triton_op
 
     def _as_tuple(x):
         return x if isinstance(x, tuple) else (x,)
