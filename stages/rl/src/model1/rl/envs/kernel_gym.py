@@ -511,11 +511,69 @@ def compute_kernel_reward(
 # ---------------------------------------------------------------------------
 
 
+_ONE_SHOT_TRITON_EXAMPLE = '''Example format (tiny fused `silu_mul(a, b) = (a * sigmoid(a)) * b` fwd+bwd in Triton):
+<think>
+Memory-bound elementwise op: fuse `a * sigmoid(a) * b` in FP32 registers in 1 pass, guard tail with `offs < n`, save `(a, b)` for exact Triton backward.
+</think>
+```python
+import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _silu_mul_fwd_k(a_ptr, b_ptr, y_ptr, n, BLOCK: tl.constexpr):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    a = tl.load(a_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    b = tl.load(b_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    y = a * tl.sigmoid(a) * b
+    tl.store(y_ptr + offs, y.to(y_ptr.dtype.element_ty), mask=m)
+
+@triton.jit
+def _silu_mul_bwd_k(a_ptr, b_ptr, dy_ptr, da_ptr, db_ptr, n, BLOCK: tl.constexpr):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    a = tl.load(a_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    b = tl.load(b_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    dy = tl.load(dy_ptr + offs, mask=m, other=0.0).to(tl.float32)
+    s = tl.sigmoid(a)
+    silu = a * s
+    da = dy * b * (s + silu * (1.0 - s))
+    db = dy * silu
+    tl.store(da_ptr + offs, da.to(da_ptr.dtype.element_ty), mask=m)
+    tl.store(db_ptr + offs, db.to(db_ptr.dtype.element_ty), mask=m)
+
+class _SiLUMulFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a, b):
+        ac, bc = a.contiguous(), b.contiguous()
+        y = torch.empty_like(ac)
+        n = ac.numel()
+        _silu_mul_fwd_k[(triton.cdiv(n, 1024),)](ac, bc, y, n, BLOCK=1024, num_warps=4)
+        ctx.save_for_backward(ac, bc)
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        ac, bc = ctx.saved_tensors
+        dyc = dy.contiguous()
+        da, db = torch.empty_like(ac), torch.empty_like(bc)
+        n = ac.numel()
+        _silu_mul_bwd_k[(triton.cdiv(n, 1024),)](ac, bc, dyc, da, db, n, BLOCK=1024, num_warps=4)
+        return da, db
+
+def triton_op(a, b):
+    return _SiLUMulFn.apply(a, b)
+```
+'''
+
+
 def format_kernel_prompt(
     task: KernelTaskSpec,
     hw: GPUHardwareProfile,
     *,
     include_think_tags: bool = True,
+    include_one_shot_example: bool = False,
 ) -> str:
     """Build hardware-aware system + user prompt for one Triton kernel task."""
     bwd_req = (
@@ -538,8 +596,10 @@ def format_kernel_prompt(
         else "Emit one complete Python code block (```python ... ```)."
     )
     hint_line = f"Hardware/Math Hints: {task.hints}\n" if task.hints else ""
+    ex_block = f"\n{_ONE_SHOT_TRITON_EXAMPLE}\nNow solve the target task below:\n" if include_one_shot_example else ""
     return (
         f"{hw.prompt_header()}\n"
+        f"{ex_block}"
         f"Task [{task.task_id}] ({task.tier}): {task.name}\n"
         f"Objective: {task.description}\n"
         f"Benchmark shape: {task.bench_shape} | dtype: {task.dtype}\n"
@@ -551,7 +611,7 @@ def format_kernel_prompt(
         f"{hint_line}"
         f"{think_line}\n\n"
         f"Reference PyTorch specification:\n"
-        f"```python\n{task.reference_code.strip()}\n```\n"
+        f"```python\n{task.reference_code.strip()}\n```\n\nSolution:\n"
     )
 
 

@@ -314,6 +314,7 @@ def evaluate_model_on_split(
     out_json: Path,
     is_inkling2_graft: bool = False,
     check_compile_compat: bool = False,
+    one_shot: bool = True,
 ) -> dict[str, Any]:
     hw = detect_gpu_hardware_profile()
     verifier = KernelGymVerifier(
@@ -328,7 +329,7 @@ def evaluate_model_on_split(
     episodes: list[dict[str, Any]] = []
     t0 = time.perf_counter()
     for idx, task in enumerate(tasks, start=1):
-        prompt = format_kernel_prompt(task, hw)
+        prompt = format_kernel_prompt(task, hw, include_one_shot_example=one_shot)
         transcript = prompt
         turn_results: list[dict[str, Any]] = []
         best_res: KernelVerifyResult | None = None
@@ -383,6 +384,7 @@ def main() -> None:
     ap.add_argument("--cache-dir", type=Path, default=Path("/tmp/osai_kernel_gym_cache"))
     ap.add_argument("--out-json", type=Path, default=Path("/tmp/kernel_gym_eval.json"))
     ap.add_argument("--check-compile-compat", action="store_true", help="Also probe torch.compile(fullgraph=True) composability")
+    ap.add_argument("--no-one-shot", action="store_true", help="Disable 1-shot Triton format example in prompt")
     args = ap.parse_args()
 
     if args.self_test:
@@ -410,6 +412,7 @@ def main() -> None:
         out_json=args.out_json,
         is_inkling2_graft=args.inkling2_graft,
         check_compile_compat=args.check_compile_compat,
+        one_shot=not args.no_one_shot,
     )
 
 

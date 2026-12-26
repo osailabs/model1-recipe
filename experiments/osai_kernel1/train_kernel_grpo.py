@@ -230,7 +230,7 @@ def _run_group_multiturn_rollouts(
 ) -> list[MultiTurnEpisode]:
     """Generate `G` parallel multi-turn episodes for one task with concurrent subprocess verification."""
     model.eval()
-    prompt_text = format_kernel_prompt(task, hw)
+    prompt_text = format_kernel_prompt(task, hw, include_one_shot_example=True)
     prompt_ids = [int(x) for x in tok.encode(prompt_text, add_special_tokens=True)]
 
     seq_ids: list[list[int]] = [list(prompt_ids) for _ in range(group_size)]
