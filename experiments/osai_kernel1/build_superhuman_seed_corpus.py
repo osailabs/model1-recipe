@@ -53,7 +53,7 @@ from experiments.osai_kernel1.run_phase2_sft import (
     _gen_tiled_linear_epi_example,
     _inject_triton_compiler_bug,
 )
-from model1.rl.envs.kernel_gym import (
+from model1.rl.envs import (
     GPUHardwareProfile,
     KernelGymVerifier,
     KernelTaskSpec,
