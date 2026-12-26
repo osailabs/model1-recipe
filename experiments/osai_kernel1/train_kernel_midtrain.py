@@ -87,7 +87,8 @@ def main() -> None:
     ap.add_argument("--max-tokens-m", type=float, default=0.0, help="Optional token cap in millions (0 = full epochs)")
     ap.add_argument("--micro-bs", type=int, default=4)
     ap.add_argument("--grad-accum", type=int, default=8)
-    ap.add_argument("--ckpt-mode", choices=("none", "hybrid", "sac", "full"), default="none")
+    ap.add_argument("--ckpt-mode", choices=("none", "hybrid", "sac", "full"), default="hybrid")
+    ap.add_argument("--ckpt-fraction", type=float, default=0.25)
     ap.add_argument("--fp8-linear", action="store_true")
     ap.add_argument("--fp8-moe", action="store_true")
     ap.add_argument("--fp8-lm-head", action="store_true")
@@ -159,7 +160,7 @@ def main() -> None:
         seq_len=seq_len,
         compile_layers=not args.no_compile,
         ckpt_mode=args.ckpt_mode,
-        ckpt_fraction=0.0,
+        ckpt_fraction=args.ckpt_fraction,
         use_fp8_linear=args.fp8_linear,
         use_fp8_moe=args.fp8_moe,
         use_fp8_lm_head=args.fp8_lm_head,
