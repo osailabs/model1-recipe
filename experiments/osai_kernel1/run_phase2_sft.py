@@ -1178,6 +1178,345 @@ def triton_op(q, k, cos, sin):
     )
 
 
+def _gen_rowwise_fp8_quant_example(rng: random.Random, idx: int) -> VerifiedSFTExample:
+    fp8_max = rng.choice([448.0, 240.0])
+    ref = f"""import torch
+
+def make_inputs(shape, device, dtype, seed):
+    g = torch.Generator(device=device).manual_seed(seed)
+    x = torch.randn((shape["M"], shape["K"]), device=device, dtype=dtype, generator=g) * 3.0
+    return (x,)
+
+def reference_op(x):
+    xf = x.float()
+    s = (xf.abs().amax(dim=-1, keepdim=True) / {fp8_max}).clamp_min(1e-12)
+    q = (xf / s).clamp(-{fp8_max}, {fp8_max}).to(torch.float8_e4m3fn)
+    return q.float() * s, s
+"""
+    good = f"""import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _row_fp8_quant_k(x_ptr, dq_ptr, s_ptr, sx0, sdq0, K, BLOCK_K: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    amax = 0.0
+    for k0 in range(0, K, BLOCK_K):
+        rk = k0 + tl.arange(0, BLOCK_K)
+        m = rk < K
+        xv = tl.load(x_ptr + row * sx0 + rk, mask=m, other=0.0).to(tl.float32)
+        amax = tl.maximum(amax, tl.max(tl.abs(xv), axis=0))
+    scale = tl.maximum(amax / {fp8_max}, 1e-12)
+    inv_s = 1.0 / scale
+    tl.store(s_ptr + row, scale)
+    for k0 in range(0, K, BLOCK_K):
+        rk = k0 + tl.arange(0, BLOCK_K)
+        m = rk < K
+        xv = tl.load(x_ptr + row * sx0 + rk, mask=m, other=0.0).to(tl.float32)
+        q = tl.clamp(xv * inv_s, -{fp8_max}, {fp8_max}).to(tl.float8e4nv)
+        tl.store(dq_ptr + row * sdq0 + rk, q.to(tl.float32) * scale, mask=m)
+
+def triton_op(x):
+    xc = x if x.stride(-1) == 1 else x.contiguous()
+    M, K = xc.shape
+    dq = torch.empty((M, K), device=xc.device, dtype=torch.float32)
+    s = torch.empty((M, 1), device=xc.device, dtype=torch.float32)
+    _row_fp8_quant_k[(M,)](xc, dq, s, xc.stride(0), dq.stride(0), K, BLOCK_K=1024, num_warps=4)
+    return dq, s
+"""
+    task = KernelTaskSpec(
+        task_id=f"sft_row_fp8_{idx:03d}",
+        tier="L1_elementwise",
+        split="train",
+        name=f"Rowwise FP8 E4M3 Quantization (max={fp8_max})",
+        description="Compute per-row absmax scale and FP8 E4M3 quantized+dequantized output in one fused Triton kernel.",
+        reference_code=ref,
+        bench_shape={"M": 4096, "K": 2304},
+        parity_shapes=({"M": 63, "K": 127}, {"M": 128, "K": 1536}),
+        require_backward=False,
+    )
+    return VerifiedSFTExample(
+        family="rowwise_fp8_quant",
+        task=task,
+        think="Two-pass chunked BLOCK_K=1024 loop per row finds row absmax without register pressure, then casts via tl.float8e4nv and writes dequantized FP32 + scale.",
+        good_code=good,
+    )
+
+
+def _gen_ring_rmsnorm_example(rng: random.Random, idx: int) -> VerifiedSFTExample:
+    eps = rng.choice([1e-6, 1e-5])
+    ref = f"""import torch
+
+def make_inputs(shape, device, dtype, seed):
+    g = torch.Generator(device=device).manual_seed(seed)
+    x = torch.randn((shape["M"], shape["C"] * shape["D_ring"]), device=device, dtype=dtype, generator=g)
+    w = torch.ones((shape["C"], shape["D_ring"]), device=device, dtype=dtype) + 0.1 * torch.randn((shape["C"], shape["D_ring"]), device=device, dtype=dtype, generator=g)
+    return (x, w)
+
+def reference_op(x, w):
+    c, dr = w.shape
+    xr = x.float().view(-1, c, dr)
+    inv = torch.rsqrt(xr.square().mean(dim=-1, keepdim=True) + {eps})
+    return (xr * inv * w.float().unsqueeze(0)).reshape_as(x).to(x.dtype)
+"""
+    good = f"""import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _ring_rms_fwd_k(x_ptr, w_ptr, y_ptr, inv_ptr, C, DR: tl.constexpr, BLOCK_D: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    c = pid % C
+    rd = tl.arange(0, BLOCK_D)
+    m = rd < DR
+    x = tl.load(x_ptr + pid * DR + rd, mask=m, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + c * DR + rd, mask=m, other=0.0).to(tl.float32)
+    inv = tl.rsqrt(tl.sum(x * x, axis=0) / DR + {eps})
+    tl.store(inv_ptr + pid, inv)
+    tl.store(y_ptr + pid * DR + rd, (x * inv * w).to(y_ptr.dtype.element_ty), mask=m)
+
+@triton.jit
+def _ring_rms_bwd_k(x_ptr, w_ptr, dy_ptr, inv_ptr, dx_ptr, dwp_ptr, M, C, CHUNKS, DR: tl.constexpr, BLOCK_D: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    c = pid // CHUNKS
+    ch = pid % CHUNKS
+    rd = tl.arange(0, BLOCK_D)
+    m = rd < DR
+    w = tl.load(w_ptr + c * DR + rd, mask=m, other=0.0).to(tl.float32)
+    dw_acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    r_per = (M + CHUNKS - 1) // CHUNKS
+    r0 = ch * r_per
+    r1 = tl.minimum(M, r0 + r_per)
+    for row in range(r0, r1):
+        idx = row * C + c
+        x = tl.load(x_ptr + idx * DR + rd, mask=m, other=0.0).to(tl.float32)
+        dy = tl.load(dy_ptr + idx * DR + rd, mask=m, other=0.0).to(tl.float32)
+        inv = tl.load(inv_ptr + idx)
+        xn = x * inv
+        dw_acc += dy * xn
+        g = dy * w
+        dot = tl.sum(g * xn, axis=0) / DR
+        dx = inv * (g - xn * dot)
+        tl.store(dx_ptr + idx * DR + rd, dx.to(dx_ptr.dtype.element_ty), mask=m)
+    tl.store(dwp_ptr + pid * DR + rd, dw_acc, mask=m)
+
+class _RingRMSFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w):
+        xc = x.contiguous()
+        wc = w.contiguous()
+        C, DR = wc.shape
+        M = xc.numel() // (C * DR)
+        y = torch.empty_like(xc)
+        inv = torch.empty((M * C,), device=xc.device, dtype=torch.float32)
+        _ring_rms_fwd_k[(M * C,)](xc, wc, y, inv, C, DR=DR, BLOCK_D=triton.next_power_of_2(DR), num_warps=4)
+        ctx.save_for_backward(xc, wc, inv)
+        ctx.orig_shape = x.shape
+        return y.view(x.shape)
+
+    @staticmethod
+    def backward(ctx, dy):
+        xc, wc, inv = ctx.saved_tensors
+        dyc = dy.contiguous()
+        C, DR = wc.shape
+        M = xc.numel() // (C * DR)
+        dx = torch.empty_like(xc)
+        chunks = min(32, max(1, M))
+        dwp = torch.empty((C, chunks, DR), device=xc.device, dtype=torch.float32)
+        _ring_rms_bwd_k[(C * chunks,)](xc, wc, dyc, inv, dx, dwp, M, C, chunks, DR=DR, BLOCK_D=triton.next_power_of_2(DR), num_warps=4)
+        return dx.view(ctx.orig_shape), dwp.sum(dim=1).to(wc.dtype)
+
+def triton_op(x, w):
+    return _RingRMSFn.apply(x, w)
+"""
+    task = KernelTaskSpec(
+        task_id=f"sft_ring_rms_{idx:03d}",
+        tier="L1_elementwise",
+        split="train",
+        name=f"Ring-Isolated RMSNorm (eps={eps})",
+        description="Apply per-ring RMSNorm across C independent channels of width D_ring with exact deterministic backward.",
+        reference_code=ref,
+        bench_shape={"M": 4096, "C": 16, "D_ring": 144},
+        parity_shapes=({"M": 63, "C": 7, "D_ring": 51}, {"M": 128, "C": 16, "D_ring": 128}),
+    )
+    return VerifiedSFTExample(
+        family="ring_rmsnorm",
+        task=task,
+        think="Treat `(M, C, D_ring)` as `M * C` rows of length `D_ring`; forward saves `inv`, and backward launches `(C * chunks)` CTAs for deterministic zero-atomic `dw` reduction.",
+        good_code=good,
+    )
+
+
+def _gen_ce_zloss_example(rng: random.Random, idx: int) -> VerifiedSFTExample:
+    z_coef = rng.choice([1e-4, 2e-4])
+    ref = f"""import torch
+
+def make_inputs(shape, device, dtype, seed):
+    g = torch.Generator(device=device).manual_seed(seed)
+    x = torch.randn((shape["N"], shape["V"]), device=device, dtype=dtype, generator=g) * 3.0
+    y = torch.randint(0, shape["V"], (shape["N"],), device=device, dtype=torch.long, generator=g)
+    return (x, y)
+
+def reference_op(x, y):
+    xf = x.float()
+    lse = torch.logsumexp(xf, dim=-1)
+    zy = xf.gather(-1, y.unsqueeze(-1)).squeeze(-1)
+    return (lse - zy + {z_coef} * lse * lse).mean()
+"""
+    good = f"""import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _ce_z_fwd_k(x_ptr, y_ptr, lse_ptr, loss_ptr, sx0, V, BLOCK_V: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    tgt = tl.load(y_ptr + row).to(tl.int64)
+    m_i = -float("inf")
+    s_i = 0.0
+    for v0 in range(0, V, BLOCK_V):
+        rv = v0 + tl.arange(0, BLOCK_V)
+        mk = rv < V
+        xv = tl.load(x_ptr + row * sx0 + rv, mask=mk, other=-float("inf")).to(tl.float32)
+        b_m = tl.max(xv, axis=0)
+        new_m = tl.maximum(m_i, b_m)
+        s_i = s_i * tl.exp(m_i - new_m) + tl.sum(tl.where(mk, tl.exp(xv - new_m), 0.0), axis=0)
+        m_i = new_m
+    lse = m_i + tl.log(s_i)
+    zy = tl.load(x_ptr + row * sx0 + tgt).to(tl.float32)
+    tl.store(lse_ptr + row, lse)
+    tl.store(loss_ptr + row, lse - zy + {z_coef} * lse * lse)
+
+@triton.jit
+def _ce_z_bwd_k(x_ptr, y_ptr, lse_ptr, dx_ptr, dout_ptr, sx0, sdx0, N, V, BLOCK_V: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    vblk = tl.program_id(1).to(tl.int64)
+    rv = vblk * BLOCK_V + tl.arange(0, BLOCK_V)
+    mk = rv < V
+    tgt = tl.load(y_ptr + row).to(tl.int64)
+    lse = tl.load(lse_ptr + row)
+    scale = tl.load(dout_ptr).to(tl.float32) / N
+    xv = tl.load(x_ptr + row * sx0 + rv, mask=mk, other=-float("inf")).to(tl.float32)
+    p = tl.where(mk, tl.exp(xv - lse), 0.0)
+    is_t = (rv == tgt).to(tl.float32)
+    dx = scale * ((1.0 + (2.0 * {z_coef}) * lse) * p - is_t)
+    tl.store(dx_ptr + row * sdx0 + rv, dx.to(dx_ptr.dtype.element_ty), mask=mk)
+
+class _CEZLossFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, y):
+        xc = x if x.stride(-1) == 1 else x.contiguous()
+        yc = y.contiguous()
+        N, V = xc.shape
+        lse = torch.empty((N,), device=xc.device, dtype=torch.float32)
+        losses = torch.empty((N,), device=xc.device, dtype=torch.float32)
+        _ce_z_fwd_k[(N,)](xc, yc, lse, losses, xc.stride(0), V, BLOCK_V=2048, num_warps=8)
+        ctx.save_for_backward(xc, yc, lse)
+        return losses.mean()
+
+    @staticmethod
+    def backward(ctx, dout):
+        xc, yc, lse = ctx.saved_tensors
+        N, V = xc.shape
+        dx = torch.empty_like(xc)
+        dout_t = dout.contiguous()
+        _ce_z_bwd_k[(N, triton.cdiv(V, 2048))](xc, yc, lse, dx, dout_t, xc.stride(0), dx.stride(0), N, V, BLOCK_V=2048, num_warps=8)
+        return dx, None
+
+def triton_op(x, y):
+    return _CEZLossFn.apply(x, y)
+"""
+    task = KernelTaskSpec(
+        task_id=f"sft_ce_zloss_{idx:03d}",
+        tier="L2_fused_reduction",
+        split="train",
+        name=f"Fused Cross-Entropy + Z-Loss (z={z_coef})",
+        description="Online chunked logsumexp cross-entropy plus quadratic z-loss regularization with exact 2D-tiled backward.",
+        reference_code=ref,
+        bench_shape={"N": 1024, "V": 32768},
+        parity_shapes=({"N": 37, "V": 509}, {"N": 64, "V": 4096}),
+    )
+    return VerifiedSFTExample(
+        family="ce_zloss",
+        task=task,
+        think="Stream across vocabulary V in BLOCK_V=2048 tiles via online max+sumexp so full [N, V] softmax never materializes; 2D-tiled backward computes exact (1 + 2*z*lse)*p - 1_{v==y}.",
+        good_code=good,
+    )
+
+
+def _gen_factored_adam_g2_example(rng: random.Random, idx: int) -> VerifiedSFTExample:
+    ref = """import torch
+
+def make_inputs(shape, device, dtype, seed):
+    g = torch.Generator(device=device).manual_seed(seed)
+    grad = torch.randn((shape["B"], shape["M"], shape["N"]), device=device, dtype=dtype, generator=g) * 0.1
+    return (grad,)
+
+def reference_op(grad):
+    g2 = grad.float().square()
+    return g2.mean(dim=-1), g2.mean(dim=-2)
+"""
+    good = """import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _row_g2_k(g_ptr, out_ptr, sb, sm, M, N, BLOCK_N: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    b = pid // M
+    r = pid % M
+    acc = 0.0
+    base = b * sb + r * sm
+    for n0 in range(0, N, BLOCK_N):
+        rn = n0 + tl.arange(0, BLOCK_N)
+        mk = rn < N
+        v = tl.load(g_ptr + base + rn, mask=mk, other=0.0).to(tl.float32)
+        acc += tl.sum(v * v, axis=0)
+    tl.store(out_ptr + pid, acc / N)
+
+@triton.jit
+def _col_g2_k(g_ptr, out_ptr, sb, sm, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    b = tl.program_id(0).to(tl.int64)
+    nb = tl.program_id(1).to(tl.int64)
+    rn = nb * BLOCK_N + tl.arange(0, BLOCK_N)
+    mn = rn < N
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    base = b * sb
+    for m0 in range(0, M, BLOCK_M):
+        rm = m0 + tl.arange(0, BLOCK_M)
+        mm = rm < M
+        ptrs = g_ptr + base + rm[:, None].to(tl.int64) * sm + rn[None, :]
+        v = tl.load(ptrs, mask=mm[:, None] & mn[None, :], other=0.0).to(tl.float32)
+        acc += tl.sum(v * v, axis=0)
+    tl.store(out_ptr + b * N + rn, acc / M, mask=mn)
+
+def triton_op(grad):
+    gc = grad if grad.stride(-1) == 1 else grad.contiguous()
+    B, M, N = gc.shape
+    rm = torch.empty((B, M), device=gc.device, dtype=torch.float32)
+    cm = torch.empty((B, N), device=gc.device, dtype=torch.float32)
+    _row_g2_k[(B * M,)](gc, rm, gc.stride(0), gc.stride(1), M, N, BLOCK_N=1024, num_warps=4)
+    _col_g2_k[(B, triton.cdiv(N, 64))](gc, cm, gc.stride(0), gc.stride(1), M, N, BLOCK_M=64, BLOCK_N=64, num_warps=4)
+    return rm, cm
+"""
+    task = KernelTaskSpec(
+        task_id=f"sft_fact_g2_{idx:03d}",
+        tier="L2_fused_reduction",
+        split="train",
+        name="Batched Factored Adam Row & Column Second Moments",
+        description="Compute exact FP32 row-wise and column-wise mean squared gradients across a 3D batched tensor.",
+        reference_code=ref,
+        bench_shape={"B": 32, "M": 768, "N": 2304},
+        parity_shapes=({"B": 5, "M": 63, "N": 127}, {"B": 8, "M": 128, "N": 256}),
+        require_backward=False,
+    )
+    return VerifiedSFTExample(
+        family="factored_adam_g2",
+        task=task,
+        think="Use a coalesced BLOCK_N=1024 row reduction and a 2D (64x64) coalesced column-tile reduction so both reductions hit full HBM3 bandwidth with zero atomics.",
+        good_code=good,
+    )
+
+
 def build_verified_sft_corpus(
     *,
     hw: GPUHardwareProfile,
@@ -1198,6 +1537,10 @@ def build_verified_sft_corpus(
         _gen_cautious_wd_example,
         _gen_tiled_linear_epi_example,
         _gen_rope_example,
+        _gen_rowwise_fp8_quant_example,
+        _gen_ring_rmsnorm_example,
+        _gen_ce_zloss_example,
+        _gen_factored_adam_g2_example,
     ]
     verified_families: set[str] = set()
     real_feedback_cache: dict[str, str] = {}
@@ -1252,6 +1595,8 @@ def main() -> None:
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--lr", type=float, default=4.0e-5)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--midtrain-replay-pt", type=Path, default=None, help="Optional Phase-1 midtrain .pt pack for anti-forgetting replay")
+    ap.add_argument("--replay-count", type=int, default=0, help="Number of 1024-token midtrain sequences mixed per epoch")
     ap.add_argument("--upload-repo", type=str, default="")
     ap.add_argument("--upload-subdir", type=str, default="")
     args = ap.parse_args()
@@ -1285,6 +1630,16 @@ def main() -> None:
         mask.append(1)
         if len(ids) <= 3072:
             encoded.append((ids, mask))
+
+    if args.midtrain_replay_pt is not None and args.replay_count > 0 and args.midtrain_replay_pt.exists():
+        pack = torch.load(args.midtrain_replay_pt, map_location="cpu", weights_only=True)
+        n_rows = int(pack.shape[0])
+        take = min(int(args.replay_count), n_rows)
+        idxs = rng.sample(range(n_rows), k=take)
+        for ri in idxs:
+            row = [int(x) for x in pack[ri].tolist()]
+            encoded.append((row, [1] * len(row)))
+        print(f"Mixed {take} Phase-1 Midtrain replay sequences -> total {len(encoded)} training sequences.", flush=True)
 
     model = OSAIInkling2GraftedForCausalLM.load_grafted_checkpoint(
         args.ckpt_dir, device=device, experts_implementation="grouped_mm"

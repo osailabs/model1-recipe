@@ -235,6 +235,7 @@ def _run_group_multiturn_rollouts(
     device: str,
     pool: ThreadPoolExecutor,
     harvest_dir: Path | None = None,
+    turn2_top_k: int = 0,
 ) -> list[MultiTurnEpisode]:
     """Generate `G` parallel multi-turn episodes for one task with concurrent subprocess verification."""
     model.eval()
@@ -257,6 +258,8 @@ def _run_group_multiturn_rollouts(
 
     for turn in range(1, max_turns + 1):
         live_idxs = [g for g in range(group_size) if active[g]]
+        if turn >= 2 and turn2_top_k > 0 and len(live_idxs) > turn2_top_k:
+            live_idxs = sorted(live_idxs, key=lambda g: best_rewards[g], reverse=True)[:turn2_top_k]
         if not live_idxs:
             break
 
@@ -384,6 +387,7 @@ def main() -> None:
     ap.add_argument("--prompts-per-step", type=int, default=2)
     ap.add_argument("--group-size", type=int, default=4)
     ap.add_argument("--max-turns", type=int, default=3)
+    ap.add_argument("--turn2-top-k", type=int, default=0, help="Limit Turn-2+ sequential refinement to top-K episodes (0 = all)")
     ap.add_argument("--max-new-tokens", type=int, default=1280)
     ap.add_argument("--temperature", type=float, default=0.8)
     ap.add_argument("--top-p", type=float, default=0.95)
@@ -484,6 +488,7 @@ def main() -> None:
                     device=device,
                     pool=pool,
                     harvest_dir=harvest_dir,
+                    turn2_top_k=args.turn2_top_k,
                 )
                 all_groups.append(eps)
                 for gi, ep in enumerate(eps):
