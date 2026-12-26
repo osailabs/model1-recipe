@@ -365,9 +365,20 @@ def _select_curriculum_tasks(
     total_steps: int,
     base_train: tuple[KernelTaskSpec, ...],
     fuzzed: tuple[KernelTaskSpec, ...],
+    curriculum: str = "standard",
 ) -> tuple[KernelTaskSpec, ...]:
-    """Progressive curriculum: L1 early -> L1+L2 mid -> full L1+L2+L3."""
+    """Progressive curriculum: standard (`L1 -> L1+L2 -> all`) or competence (`fwd-only/L1 -> L1+L2 -> all`)."""
     frac = float(step) / float(max(1, total_steps))
+    if curriculum == "competence":
+        # Phase A: focus on curated bwd=False + tight L1 train tasks to break into full PASS & trigger RFT anchoring!
+        if frac < 0.40:
+            fast_curated = tuple(
+                t for t in base_train if (not t.require_backward) or t.tier == "L1_elementwise"
+            )
+            return fast_curated or base_train
+        if frac < 0.70:
+            return tuple(t for t in (base_train + fuzzed) if t.tier in ("L1_elementwise", "L2_fused_reduction")) or base_train
+        return base_train + fuzzed
     pool = base_train + fuzzed
     if frac < 0.25:
         return tuple(t for t in pool if t.tier == "L1_elementwise") or pool
@@ -394,6 +405,7 @@ def main() -> None:
     ap.add_argument("--ppo-epochs", type=int, default=2)
     ap.add_argument("--rft-anchor-coef", type=float, default=0.10, help="Small NLL anchor on verified passing winners")
     ap.add_argument("--fuzzer-count", type=int, default=120)
+    ap.add_argument("--curriculum", choices=("standard", "competence"), default="standard")
     ap.add_argument("--verify-workers", type=int, default=2)
     ap.add_argument("--timeout-sec", type=float, default=45.0)
     ap.add_argument("--optimizer", choices=("factored_adamw", "adamw"), default="factored_adamw")
@@ -470,7 +482,7 @@ def main() -> None:
                 print(f"  [GRPO] Reached graceful wallclock cap ({args.max_wall_minutes:.1f}m) at step {step - 1}; saving.", flush=True)
                 break
             t0 = time.perf_counter()
-            cur_tasks = _select_curriculum_tasks(step, args.steps, base_train, fuzzed)
+            cur_tasks = _select_curriculum_tasks(step, args.steps, base_train, fuzzed, curriculum=args.curriculum)
             batch_tasks = rng.sample(list(cur_tasks), k=min(args.prompts_per_step, len(cur_tasks)))
 
             all_groups: list[list[MultiTurnEpisode]] = []
