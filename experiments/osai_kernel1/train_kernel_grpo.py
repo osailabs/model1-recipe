@@ -106,7 +106,7 @@ def _compute_sequence_token_logps(
     with ctx:
         if hasattr(model, "forward_hidden") and hasattr(model, "base"):
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                h_full = model.forward_hidden(input_ids)
+                h_full = model.forward_hidden(input_ids, keep_ctx=need_grad)
             h_s = h_full[:, :-1, :]
             ctx_ids = input_ids[:, :-1]
             tgt = input_ids[:, 1:]
@@ -521,6 +521,8 @@ def main() -> None:
                                 nll_pos = -(logp_new * mask_t).sum() / mask_t.sum().clamp_min(1.0)
                                 loss = loss + args.rft_anchor_coef * nll_pos
                             (loss / float(len(active_items))).backward()
+                            if hasattr(policy, "_ctx"):
+                                policy._ctx.clear()
                             pg_acc += m["pg_loss"]
                             kl_acc += m["kl_loss"]
                             clip_acc += m["clip_frac"]

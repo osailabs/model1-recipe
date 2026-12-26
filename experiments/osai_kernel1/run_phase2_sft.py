@@ -1311,6 +1311,8 @@ def main() -> None:
             logp = _compute_sequence_token_logps(model, ids_t, need_grad=True)
             loss = -(logp * mask_t).sum() / mask_t.sum().clamp_min(1.0)
             (loss / float(args.grad_accum)).backward()
+            if hasattr(model, "_ctx"):
+                model._ctx.clear()
             loss_acc += float(loss.item())
             n_mb += 1
             if n_mb >= args.grad_accum:
