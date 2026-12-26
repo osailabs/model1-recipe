@@ -138,6 +138,12 @@ def test_kernel_reward_monotonicity_and_multi_signal_stages() -> None:
     )
     assert r_cheat == 0.0 and not p_cheat and st_cheat == "ast_fail"
 
+    r_run_err, p_run_err, st_run_err = compute_kernel_reward(
+        ast_ok=True, ran_ok=False, fwd_passed=False, bwd_passed=False,
+        require_backward=True, triton_fwd_launches=0, triton_bwd_launches=0,
+    )
+    assert r_run_err == 0.03 and not p_run_err and st_run_err == "runtime_error"
+
     r_dead, p_dead, st_dead = compute_kernel_reward(
         ast_ok=True, ran_ok=True, fwd_passed=True, bwd_passed=True,
         require_backward=True, triton_fwd_launches=0, triton_bwd_launches=0,
