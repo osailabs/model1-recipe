@@ -151,6 +151,18 @@ def _generate_turn_tokens(
     top_p: float,
     device: str,
 ) -> list[int]:
+    if hasattr(model, "generate_cached_batch"):
+        eos = int(tok.eos_token_id if tok.eos_token_id is not None else 199999)
+        return list(
+            model.generate_cached_batch(
+                prefix_ids,
+                batch_size=1,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                eos_token_id=eos,
+            )[0]
+        )
     if hasattr(model, "forward_hidden") and hasattr(model, "base"):
         eos = int(tok.eos_token_id if tok.eos_token_id is not None else 199999)
         ids = torch.tensor([prefix_ids], device=device, dtype=torch.long)
@@ -237,20 +249,36 @@ def _run_group_multiturn_rollouts(
             break
 
         replies_text: dict[int, str] = {}
-        for g in live_idxs:
-            new_ids = _generate_turn_tokens(
-                model,
-                tok,
-                seq_ids[g],
+        if turn == 1 and hasattr(model, "generate_cached_batch"):
+            eos = int(tok.eos_token_id if tok.eos_token_id is not None else 199999)
+            batch_gens = model.generate_cached_batch(
+                prompt_ids,
+                batch_size=len(live_idxs),
                 max_new_tokens=max_new_tokens,
                 temperature=temperature,
                 top_p=top_p,
-                device=device,
+                eos_token_id=eos,
             )
-            seq_ids[g].extend(new_ids)
-            seq_masks[g].extend([1] * len(new_ids))
-            turns_used[g] = turn
-            replies_text[g] = str(tok.decode(new_ids, skip_special_tokens=True))
+            for g, new_ids in zip(live_idxs, batch_gens, strict=True):
+                seq_ids[g].extend(new_ids)
+                seq_masks[g].extend([1] * len(new_ids))
+                turns_used[g] = turn
+                replies_text[g] = str(tok.decode(new_ids, skip_special_tokens=True))
+        else:
+            for g in live_idxs:
+                new_ids = _generate_turn_tokens(
+                    model,
+                    tok,
+                    seq_ids[g],
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    device=device,
+                )
+                seq_ids[g].extend(new_ids)
+                seq_masks[g].extend([1] * len(new_ids))
+                turns_used[g] = turn
+                replies_text[g] = str(tok.decode(new_ids, skip_special_tokens=True))
 
         futs = {g: pool.submit(verifier.verify_code, task, replies_text[g]) for g in live_idxs}
         for g, fut in futs.items():

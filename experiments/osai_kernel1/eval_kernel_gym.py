@@ -260,6 +260,18 @@ def _generate_reply(
 ) -> str:
     import torch
 
+    if hasattr(model, "generate_cached_batch"):
+        eos = int(tok.eos_token_id if tok.eos_token_id is not None else 199999)
+        prefix_ids = [int(x) for x in tok.encode(prompt, add_special_tokens=True)]
+        gen_ids = model.generate_cached_batch(
+            prefix_ids,
+            batch_size=1,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=0.95,
+            eos_token_id=eos,
+        )[0]
+        return str(tok.decode(gen_ids, skip_special_tokens=True))
     if hasattr(model, "generate_greedy") and temperature <= 0.0:
         return str(model.generate_greedy(tok, prompt, max_new_tokens=max_new_tokens))
     if hasattr(model, "forward_hidden") and hasattr(model, "base"):

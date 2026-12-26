@@ -678,22 +678,29 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
 
             layer.register_forward_hook(_make_layer_hook(l_idx))
 
-    def _prepare_ctx(self, input_ids: torch.Tensor) -> None:
+    def _prepare_ctx(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        prev_tail_ids: torch.Tensor | None = None,
+    ) -> None:
         n_layers = int(self.base.config.num_hidden_layers)
+        t_step = int(input_ids.shape[1])
         self._ctx = {
             "cur_pass": [0] * n_layers,
         }
+        hash_ids = torch.cat([prev_tail_ids, input_ids], dim=1) if prev_tail_ids is not None else input_ids
         if self.graft_cfg.enable_engrams:
-            h_bi, h_tri, h_skip = _compute_engram_hashes(input_ids, self.graft_cfg.engram_buckets)
-            self._ctx["h_bi"] = h_bi
-            self._ctx["h_tri"] = h_tri
-            self._ctx["h_skip"] = h_skip
+            h_bi, h_tri, h_skip = _compute_engram_hashes(hash_ids, self.graft_cfg.engram_buckets)
+            self._ctx["h_bi"] = h_bi[:, -t_step:]
+            self._ctx["h_tri"] = h_tri[:, -t_step:]
+            self._ctx["h_skip"] = h_skip[:, -t_step:]
         if self.graft_cfg.enable_ple:
             self._ctx["ple_ids"] = input_ids.to(torch.int64) & (self.graft_cfg.ple_buckets - 1)
         if self.ep_bank is not None:
-            self._ctx["e_bank"] = self.ep_bank(input_ids)
+            self._ctx["e_bank"] = self.ep_bank(hash_ids)[:, -t_step:, :]
         if self.ekv_bank is not None:
-            self._ctx["e_kv_bank"] = self.ekv_bank(input_ids)
+            self._ctx["e_kv_bank"] = self.ekv_bank(hash_ids)[:, -t_step:, :]
             self._ctx["ekv_layer_cache"] = {}
             self._ctx["p1_kv_ctx"] = {}
 
@@ -705,6 +712,122 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
             if not keep_ctx:
                 self._ctx.clear()
         return out
+
+    @torch.no_grad()
+    def forward_hidden_cached(
+        self,
+        step_ids: torch.Tensor,
+        *,
+        prev_tail_ids: torch.Tensor | None = None,
+        cache: Any = None,
+    ) -> tuple[torch.Tensor, Any]:
+        """Exact incremental KV-cached forward returning `(last_hidden_state, updated_cache)`."""
+        self._prepare_ctx(step_ids, prev_tail_ids=prev_tail_ids)
+        try:
+            out = self.base.model(input_ids=step_ids, cache=cache, use_cache=True)
+            return out.last_hidden_state, getattr(out, "cache", getattr(out, "past_key_values", None))
+        finally:
+            self._ctx.clear()
+
+    @torch.no_grad()
+    def generate_cached_batch(
+        self,
+        prefix_ids: list[int],
+        *,
+        batch_size: int = 1,
+        max_new_tokens: int = 1024,
+        temperature: float = 0.0,
+        top_p: float = 0.95,
+        eos_token_id: int = 199999,
+    ) -> list[list[int]]:
+        """Fast O(T) KV-cached batched generation with exact Copy-Pointer + Engram parity."""
+        self.eval()
+        device = next(self.parameters()).device
+        b = max(1, int(batch_size))
+        ids = torch.tensor([prefix_ids], device=device, dtype=torch.long).expand(b, -1).contiguous()
+        cp = self.copy_pointer
+        d_model = int(self.base.config.hidden_size)
+
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            h, cache = self.forward_hidden_cached(ids, prev_tail_ids=None, cache=None)
+
+        # Initialize incremental Copy-Pointer K cache (exact O(T) parity with compute_scores!)
+        ptr_k_cache: torch.Tensor | None = None
+        ptr_last_k_raw: torch.Tensor | None = None
+        if cp is not None:
+            h_n = F.rms_norm(h.float(), (d_model,)).to(dtype=h.dtype)
+            k_raw = F.rms_norm(cp.k_proj(h_n).float(), (cp.d_ptr,))
+            k_lag = F.pad(k_raw[:, :-1, : cp.half], (0, 0, 1, 0))
+            ptr_k_cache = torch.cat([k_lag, k_raw[:, :, cp.half :]], dim=-1)
+            ptr_last_k_raw = k_raw[:, -1:, : cp.half]
+
+        all_ids = ids.clone()
+        generated: list[list[int]] = [[] for _ in range(b)]
+        finished = [False] * b
+        h_last = h[:, -1:, :]
+
+        for _ in range(max_new_tokens):
+            v_logits = self.base.logit_softcap(self.base.lm_head(h_last).float()).squeeze(1)  # [B, V]
+            if cp is not None and ptr_k_cache is not None:
+                t_cur = int(all_ids.shape[1])
+                h_n_last = F.rms_norm(h_last.float(), (d_model,)).to(dtype=h_last.dtype)
+                q_t = F.rms_norm(cp.q_proj(h_n_last).float(), (cp.d_ptr,))  # [B, 1, d_ptr]
+                p_scores = torch.matmul(q_t, ptr_k_cache.transpose(1, 2)).squeeze(1) * (cp.qk_scale * cp.scale)
+                p_scores = p_scores + cp.copy_offset(h_n_last).float().squeeze(1)
+                dist = (t_cur - 1) - torch.arange(t_cur, device=device)
+                c_slope = F.softplus(cp.log_slope_raw).clamp(max=4.0)
+                log_prior = -c_slope * torch.log((dist - 1).abs().float() + 1.0)
+                log_prior = log_prior - torch.logsumexp(log_prior, dim=-1, keepdim=True)
+                p_scores = p_scores + log_prior.unsqueeze(0)
+                logz_v = torch.logsumexp(v_logits, dim=-1, keepdim=True)
+                both = torch.cat([v_logits, p_scores + logz_v], dim=-1)
+                if temperature > 0.0:
+                    both = both / temperature
+                probs_both = torch.softmax(both, dim=-1)
+                probs = probs_both[:, : v_logits.shape[-1]].clone()
+                probs.scatter_add_(1, all_ids, probs_both[:, v_logits.shape[-1] :])
+            else:
+                logits_t = v_logits / temperature if temperature > 0.0 else v_logits
+                probs = torch.softmax(logits_t, dim=-1)
+
+            next_toks: list[int] = []
+            for bi in range(b):
+                if finished[bi]:
+                    next_toks.append(eos_token_id)
+                    continue
+                if temperature <= 0.0:
+                    nxt = int(probs[bi].argmax(dim=-1).item())
+                else:
+                    sorted_p, sorted_idx = torch.sort(probs[bi], descending=True)
+                    cdf = torch.cumsum(sorted_p, dim=-1)
+                    keep = cdf <= top_p
+                    keep[0] = True
+                    filt_p = sorted_p[keep]
+                    filt_p = filt_p / filt_p.sum().clamp_min(1e-12)
+                    choice = int(torch.multinomial(filt_p, 1).item())
+                    nxt = int(sorted_idx[keep][choice].item())
+                if nxt == eos_token_id:
+                    finished[bi] = True
+                else:
+                    generated[bi].append(nxt)
+                next_toks.append(nxt)
+
+            if all(finished):
+                break
+
+            step_t = torch.tensor(next_toks, device=device, dtype=torch.long).unsqueeze(1)  # [B, 1]
+            prev2 = all_ids[:, -2:] if all_ids.shape[1] >= 2 else F.pad(all_ids, (2 - all_ids.shape[1], 0), value=0)
+            all_ids = torch.cat([all_ids, step_t], dim=1)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                h_last, cache = self.forward_hidden_cached(step_t, prev_tail_ids=prev2, cache=cache)
+            if cp is not None and ptr_k_cache is not None and ptr_last_k_raw is not None:
+                h_n_step = F.rms_norm(h_last.float(), (d_model,)).to(dtype=h_last.dtype)
+                k_raw_t = F.rms_norm(cp.k_proj(h_n_step).float(), (cp.d_ptr,))
+                k_t = torch.cat([ptr_last_k_raw, k_raw_t[:, :, cp.half :]], dim=-1)
+                ptr_k_cache = torch.cat([ptr_k_cache, k_t], dim=1)
+                ptr_last_k_raw = k_raw_t[:, :, : cp.half]
+
+        return generated
 
     def compute_exact_loss_and_metrics(
         self,
