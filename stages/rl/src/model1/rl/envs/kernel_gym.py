@@ -1070,46 +1070,53 @@ try:
                 continue
 
             cand_loss = sum((co.float() * go.float()).sum() for co, go in zip(cand_outs, g_outs) if go is not None)
-            c1 = launch_counter[0]
-            cand_loss.backward()
-            torch.cuda.synchronize()
-            if regime != "stress":
-                min_bwd_launches = min(min_bwd_launches, launch_counter[0] - c1)
-
-            for ii, (ri, ci) in enumerate(zip(ref_inps, cand_inps)):
-                if isinstance(ri, torch.Tensor) and ri.requires_grad:
-                    if ri.grad is None:
-                        continue
-                    if ci.grad is None:
-                        case_bwd_ok = False
-                        parity_msgs.append(f"bwd input[{ii}] missing .grad (None)")
+            if not isinstance(cand_loss, torch.Tensor) or not cand_loss.requires_grad:
+                case_bwd_ok = False
+                parity_msgs.append(f"bwd ({regime}): candidate output has requires_grad=False (missing autograd.Function backward)")
+                for ii, ri in enumerate(ref_inps):
+                    if isinstance(ri, torch.Tensor) and ri.requires_grad and ri.grad is not None:
                         bwd_input_tracker[ii] = {"input_idx": ii, "ok": False, "max_abs": float("inf"), "cos": 0.0}
-                        continue
-                    g_max = float(ri.grad.detach().float().abs().max().item()) if ri.grad.numel() > 0 else 1.0
-                    s_atol = max(1.0, g_max / 10.0) if regime == "stress" else 1.0
-                    ok, info = _compare_tensors(ri.grad, ci.grad, scale_atol=s_atol)
-                    total_nan_inf += int(info["nan_inf"])
-                    if regime != "stress":
-                        worst_bwd_err = max(worst_bwd_err, float(info["max_abs"]))
-                        worst_bwd_rel_l2 = max(worst_bwd_rel_l2, float(info["rel_l2"]))
-                        worst_bwd_cos = min(worst_bwd_cos, float(info["cos"]))
-                        prev = bwd_input_tracker.get(ii)
-                        if prev is None:
-                            bwd_input_tracker[ii] = {
-                                "input_idx": ii, "ok": ok, "max_abs": float(info["max_abs"]), "cos": float(info["cos"])
-                            }
-                        else:
-                            prev["ok"] = bool(prev["ok"] and ok)
-                            prev["max_abs"] = max(prev["max_abs"], float(info["max_abs"]))
-                            prev["cos"] = min(prev["cos"], float(info["cos"]))
-                    if not ok:
-                        case_bwd_ok = False
-                        slot = f"bwd[in_{ii}] ({regime}, scale={stress_scale})"
-                        parity_msgs.append(f"{slot} shape={shape_cfg}: {info['msg']}")
-                        sc = (1e6 if info["nan_inf"] > 0 else float(info["rel_l2"]))
-                        if sc > worst_detail_score:
-                            worst_detail_score = sc
-                            worst_detail = {"slot": slot, **info}
+            else:
+                c1 = launch_counter[0]
+                cand_loss.backward()
+                torch.cuda.synchronize()
+                if regime != "stress":
+                    min_bwd_launches = min(min_bwd_launches, launch_counter[0] - c1)
+
+                for ii, (ri, ci) in enumerate(zip(ref_inps, cand_inps)):
+                    if isinstance(ri, torch.Tensor) and ri.requires_grad:
+                        if ri.grad is None:
+                            continue
+                        if ci.grad is None:
+                            case_bwd_ok = False
+                            parity_msgs.append(f"bwd input[{ii}] missing .grad (None)")
+                            bwd_input_tracker[ii] = {"input_idx": ii, "ok": False, "max_abs": float("inf"), "cos": 0.0}
+                            continue
+                        g_max = float(ri.grad.detach().float().abs().max().item()) if ri.grad.numel() > 0 else 1.0
+                        s_atol = max(1.0, g_max / 10.0) if regime == "stress" else 1.0
+                        ok, info = _compare_tensors(ri.grad, ci.grad, scale_atol=s_atol)
+                        total_nan_inf += int(info["nan_inf"])
+                        if regime != "stress":
+                            worst_bwd_err = max(worst_bwd_err, float(info["max_abs"]))
+                            worst_bwd_rel_l2 = max(worst_bwd_rel_l2, float(info["rel_l2"]))
+                            worst_bwd_cos = min(worst_bwd_cos, float(info["cos"]))
+                            prev = bwd_input_tracker.get(ii)
+                            if prev is None:
+                                bwd_input_tracker[ii] = {
+                                    "input_idx": ii, "ok": ok, "max_abs": float(info["max_abs"]), "cos": float(info["cos"])
+                                }
+                            else:
+                                prev["ok"] = bool(prev["ok"] and ok)
+                                prev["max_abs"] = max(prev["max_abs"], float(info["max_abs"]))
+                                prev["cos"] = min(prev["cos"], float(info["cos"]))
+                        if not ok:
+                            case_bwd_ok = False
+                            slot = f"bwd[in_{ii}] ({regime}, scale={stress_scale})"
+                            parity_msgs.append(f"{slot} shape={shape_cfg}: {info['msg']}")
+                            sc = (1e6 if info["nan_inf"] > 0 else float(info["rel_l2"]))
+                            if sc > worst_detail_score:
+                                worst_detail_score = sc
+                                worst_detail = {"slot": slot, **info}
 
         case_ok = case_fwd_ok and (case_bwd_ok if req_bwd else True)
         if regime == "pow2":
