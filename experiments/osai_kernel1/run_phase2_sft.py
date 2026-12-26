@@ -1633,6 +1633,9 @@ def main() -> None:
 
     if args.midtrain_replay_pt is not None and args.replay_count > 0 and args.midtrain_replay_pt.exists():
         pack = torch.load(args.midtrain_replay_pt, map_location="cpu", weights_only=True)
+        if isinstance(pack, dict):
+            tensor_vals = [v for v in pack.values() if isinstance(v, torch.Tensor) and v.ndim == 2]
+            pack = tensor_vals[0] if tensor_vals else next(v for v in pack.values() if isinstance(v, torch.Tensor))
         n_rows = int(pack.shape[0])
         take = min(int(args.replay_count), n_rows)
         idxs = rng.sample(range(n_rows), k=take)
