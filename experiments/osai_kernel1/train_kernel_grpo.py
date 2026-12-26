@@ -161,6 +161,8 @@ def _generate_turn_tokens(
                 temperature=temperature,
                 top_p=top_p,
                 eos_token_id=eos,
+                tok=tok,
+                stop_after_code_block=True,
             )[0]
         )
     if hasattr(model, "forward_hidden") and hasattr(model, "base"):
@@ -258,6 +260,8 @@ def _run_group_multiturn_rollouts(
                 temperature=temperature,
                 top_p=top_p,
                 eos_token_id=eos,
+                tok=tok,
+                stop_after_code_block=True,
             )
             for g, new_ids in zip(live_idxs, batch_gens, strict=True):
                 seq_ids[g].extend(new_ids)

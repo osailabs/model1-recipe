@@ -739,8 +739,14 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
         temperature: float = 0.0,
         top_p: float = 0.95,
         eos_token_id: int = 199999,
+        tok: Any | None = None,
+        stop_after_code_block: bool = False,
     ) -> list[list[int]]:
-        """Fast O(T) KV-cached batched generation with exact Copy-Pointer + Engram parity."""
+        """Fast O(T) KV-cached batched generation with exact Copy-Pointer + Engram parity.
+
+        When `stop_after_code_block=True` and `tok` is provided, each batch item stops as
+        soon as it has emitted a closed ```python ... ``` block containing `def triton_op`.
+        """
         self.eval()
         device = next(self.parameters()).device
         b = max(1, int(batch_size))
@@ -810,6 +816,10 @@ class OSAIInkling2GraftedForCausalLM(nn.Module):
                     finished[bi] = True
                 else:
                     generated[bi].append(nxt)
+                    if stop_after_code_block and tok is not None and len(generated[bi]) >= 40 and (len(generated[bi]) % 8 == 0):
+                        cur_txt = str(tok.decode(generated[bi], skip_special_tokens=True))
+                        if "def triton_op" in cur_txt and cur_txt.count("```") >= 2:
+                            finished[bi] = True
                 next_toks.append(nxt)
 
             if all(finished):

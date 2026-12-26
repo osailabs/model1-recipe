@@ -270,6 +270,8 @@ def _generate_reply(
             temperature=temperature,
             top_p=0.95,
             eos_token_id=eos,
+            tok=tok,
+            stop_after_code_block=True,
         )[0]
         return str(tok.decode(gen_ids, skip_special_tokens=True))
     if hasattr(model, "generate_greedy") and temperature <= 0.0:
