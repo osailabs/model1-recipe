@@ -745,6 +745,9 @@ def main() -> None:
     ap.add_argument("--ckpt-mode", choices=("none", "hybrid", "sac", "full"), default="hybrid")
     ap.add_argument("--ckpt-fraction", type=float, default=0.12)
     ap.add_argument("--fp8-linear", action="store_true")
+    ap.add_argument("--fp8-moe", action="store_true")
+    ap.add_argument("--fast-rpb-attn", action="store_true")
+    ap.add_argument("--no-fp8-weight-cache", action="store_true")
     ap.add_argument("--engram-ple", action="store_true")
     ap.add_argument("--engram-ple-d-head", type=int, default=64)
     ap.add_argument("--engram-ple-d-ple", type=int, default=64)
@@ -781,6 +784,10 @@ def main() -> None:
     torch.backends.cudnn.allow_tf32 = True
     torch.set_float32_matmul_precision("high")
     torch._dynamo.config.cache_size_limit = 128
+    if hasattr(torch._dynamo.config, "recompile_limit"):
+        torch._dynamo.config.recompile_limit = 128
+    if hasattr(torch._dynamo.config, "accumulated_cache_size_limit"):
+        torch._dynamo.config.accumulated_cache_size_limit = 512
 
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -853,6 +860,9 @@ def main() -> None:
         ckpt_mode=args.ckpt_mode,
         ckpt_fraction=args.ckpt_fraction,
         use_fp8_linear=args.fp8_linear,
+        use_fp8_moe=args.fp8_moe,
+        use_fast_rpb_attn=args.fast_rpb_attn,
+        cache_fp8_weights=not args.no_fp8_weight_cache,
         router_bias_gamma=1e-3,
     )
 
@@ -906,7 +916,8 @@ def main() -> None:
         f"(base={n_base / 1e9:.3f}B + graft={n_graft / 1e6:.2f}M) | {flops_per_tok / 1e9:.2f} GFLOPs/tok (R={full_passes}) ===\n"
         f"  steps={total_steps} | tok/step={toks_per_step:,} (B={args.micro_bs} x ga={args.grad_accum} x T={args.seq_len}) | "
         f"target={total_steps * toks_per_step / 1e6:.2f}M tok | ckpt={args.ckpt_mode}({args.ckpt_fraction}) | "
-        f"fp8_linear={args.fp8_linear} | engram_kv={model.graft_cfg.enable_engram_kv}"
+        f"fp8_linear={args.fp8_linear} fp8_moe={args.fp8_moe} fast_rpb={args.fast_rpb_attn} "
+        f"fp8_cache={not args.no_fp8_weight_cache} | engram_kv={model.graft_cfg.enable_engram_kv}"
         f"(p2_share={model.graft_cfg.engram_kv_share_pass2}, r={model.graft_cfg.engram_kv_stage_rank}, "
         f"kv={kv_stats['kv_bytes_per_tok'] / 1024:.1f}KB/tok [{-kv_stats['kv_savings_pct']:+.1f}%]) | "
         f"data={args.data_mode} | loop={args.loop_schedule}"
@@ -996,6 +1007,7 @@ def main() -> None:
             torch.cuda.synchronize()
             t_opt0 = time.perf_counter()
             opt.step()
+            engine.refresh_fp8_weight_cache()
             torch.cuda.synchronize()
             opt_ms = (time.perf_counter() - t_opt0) * 1000.0
             bal = engine.update_router_biases()
@@ -1098,6 +1110,7 @@ def main() -> None:
     swa_selected = False
     if swa is not None and swa.n_snapshots >= 2:
         swa.swap_in(model)
+        engine.refresh_fp8_weight_cache()
         ev_swa = eval_4domain_fast(
             engine,
             val_by_dom,
@@ -1118,8 +1131,40 @@ def main() -> None:
             swa_selected = True
         else:
             swa.restore(model)
+            engine.refresh_fp8_weight_cache()
 
     final_ev = post_eval_swa if (swa_selected and post_eval_swa is not None) else post_eval_raw
+
+    # When training in FP8, also verify final Wave-2 holdout in exact pure BF16 for apples-to-apples frontier parity!
+    post_eval_exact_bf16: dict[str, Any] | None = None
+    if args.fp8_linear or args.fp8_moe:
+        bf16_eval_eng = FastGraftedInkling2Engine(
+            model,
+            seq_len=args.seq_len,
+            compile_layers=False,
+            ckpt_mode="none",
+            ckpt_fraction=0.0,
+            use_fp8_linear=False,
+            use_fp8_moe=False,
+            use_fast_rpb_attn=True,
+            cache_fp8_weights=False,
+        )
+        post_eval_exact_bf16 = eval_4domain_fast(
+            bf16_eval_eng,
+            val_by_dom,
+            bpt_by_dom,
+            device=device,
+            bs=min(8, args.micro_bs),
+            max_seqs_per_domain=args.val_seqs_per_domain,
+        )
+        print(
+            f"  [EVAL FINAL EXACT-BF16] mean_nll={post_eval_exact_bf16['mean_nll']:.4f} "
+            f"(Δ_fp8={post_eval_exact_bf16['mean_nll'] - final_ev['mean_nll']:+.4f}) | "
+            f"mean_bpb={post_eval_exact_bf16['mean_bpb']:.4f} (PPL {post_eval_exact_bf16['mean_ppl']:.2f}) | "
+            f"by_dom={ {k: {'nll': v['nll'], 'bpb': v['bpb']} for k, v in post_eval_exact_bf16['by_domain'].items()} }",
+            flush=True,
+        )
+        del bf16_eval_eng
 
     diag = model.graft_diagnostics()
     wall_total_s = time.perf_counter() - t_run_start
@@ -1196,6 +1241,9 @@ def main() -> None:
         "ckpt_mode": args.ckpt_mode,
         "ckpt_fraction": args.ckpt_fraction,
         "fp8_linear": args.fp8_linear,
+        "fp8_moe": args.fp8_moe,
+        "fast_rpb_attn": args.fast_rpb_attn,
+        "fp8_weight_cache": not args.no_fp8_weight_cache,
         "engram_ple": bool(model.graft_cfg.enable_engram_ple),
         "engram_kv": bool(model.graft_cfg.enable_engram_kv),
         "engram_kv_share_pass2": bool(model.graft_cfg.engram_kv_share_pass2),
@@ -1221,6 +1269,7 @@ def main() -> None:
         "pre_eval": pre_ev,
         "post_eval_raw": post_eval_raw,
         "post_eval_swa": post_eval_swa,
+        "post_eval_exact_bf16": post_eval_exact_bf16,
         "post_eval": final_ev,
         "delta_nll": round(final_ev["mean_nll"] - pre_ev["mean_nll"], 4),
         "delta_bpb": round(final_ev["mean_bpb"] - pre_ev["mean_bpb"], 4),

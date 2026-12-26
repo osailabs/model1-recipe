@@ -454,3 +454,60 @@ def test_engram_kv_tala_zero_shock_grad_flow_and_savings() -> None:
     assert 29.0 < kv["full_attn_kv_savings_pct"] < 31.5
 
 
+def test_fused_normuon_triton_matches_fp32_ref() -> None:
+    """Verify fused zero-alloc Triton NorMuon row-EMA + RMS-match + CautiousWD matches FP32 reference."""
+    torch = pytest.importorskip("torch")
+    import torch.nn as nn
+
+    from experiments.inkling2_graft.fast_inkling2 import (
+        HAS_TRITON,
+        FusedPolarExpressNorMuonSR,
+    )
+
+    if not (HAS_TRITON and torch.cuda.is_available()):
+        pytest.skip("CUDA + Triton required for fused NorMuon parity test")
+
+    dev = torch.device("cuda")
+    torch.manual_seed(99)
+
+    class ToyMuonNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(128, 256, bias=False, device=dev, dtype=torch.bfloat16)
+            self.gate_up_proj = nn.Parameter(torch.randn(4, 256, 128, device=dev, dtype=torch.bfloat16) * 0.05)
+
+    m_gpu = ToyMuonNet()
+    m_cpu = ToyMuonNet().to("cpu")
+    m_cpu.load_state_dict({k: v.cpu() for k, v in m_gpu.state_dict().items()})
+    opt_gpu = FusedPolarExpressNorMuonSR(m_gpu, lr_base=1e-2, lr_graft=1e-2, weight_decay=0.05, cautious_wd=True)
+    opt_cpu = FusedPolarExpressNorMuonSR(m_cpu, lr_base=1e-2, lr_graft=1e-2, weight_decay=0.05, cautious_wd=True)
+
+    cold_w0 = m_gpu.gate_up_proj[2].detach().clone()
+    for _ in range(3):
+        g_proj = torch.randn_like(m_gpu.proj.weight) * 0.1
+        g_moe = torch.randn_like(m_gpu.gate_up_proj) * 0.1
+        g_moe[2].zero_()
+        m_gpu.proj.weight.grad = g_proj
+        m_gpu.gate_up_proj.grad = g_moe
+        m_cpu.proj.weight.grad = g_proj.cpu()
+        m_cpu.gate_up_proj.grad = g_moe.cpu()
+        opt_gpu.step()
+        opt_cpu.step()
+
+    # Cold expert stayed bit-exact untouched!
+    assert torch.equal(m_gpu.gate_up_proj[2], cold_w0)
+    cos_proj = float(
+        torch.nn.functional.cosine_similarity(
+            m_gpu.proj.weight.float().cpu().flatten(), m_cpu.proj.weight.float().flatten(), dim=0
+        ).item()
+    )
+    cos_moe = float(
+        torch.nn.functional.cosine_similarity(
+            m_gpu.gate_up_proj.float().cpu().flatten(), m_cpu.gate_up_proj.float().flatten(), dim=0
+        ).item()
+    )
+    assert cos_proj > 0.999, f"NorMuon GPU vs CPU proj cos={cos_proj:.6f}"
+    assert cos_moe > 0.999, f"NorMuon GPU vs CPU moe cos={cos_moe:.6f}"
+
+
+

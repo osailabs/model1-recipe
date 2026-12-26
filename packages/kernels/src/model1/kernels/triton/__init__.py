@@ -30,19 +30,33 @@ from model1.kernels.triton.engram import (
     engram_dot_gate_triton,
     engram_hash_triton,
 )
+from model1.kernels.triton.flash_rpb_sink import (
+    flash_rpb_sink_torch_ref,
+    flash_rpb_sink_triton,
+)
 from model1.kernels.triton.fp8_linear import (
+    fp8_linear_pair_triton,
+    fp8_linear_qkvg_triton,
     fp8_linear_torch_ref,
     fp8_linear_triton,
+    quantize_weight_fp8_cat_pair,
+    quantize_weight_fp8_pair,
 )
 from model1.kernels.triton.grouped_gemm import (
+    grouped_gemm_gather_triton,
     grouped_gemm_torch_ref,
     grouped_gemm_triton,
+    quantize_moe_weight_fp8_pair,
 )
 from model1.kernels.triton.moe import (
     moe_scatter_scale_add_torch_ref,
     moe_scatter_scale_add_triton,
     moe_topk_unpermute_torch_ref,
     moe_topk_unpermute_triton,
+)
+from model1.kernels.triton.multi_query_bar import (
+    multi_query_block_attn_res_torch_ref,
+    multi_query_block_attn_res_triton,
 )
 from model1.kernels.triton.muon import (
     polar_express_schedule,
@@ -62,6 +76,10 @@ from model1.kernels.triton.rope import (
     interleaved_rope_torch_ref,
     rope_qk_interleaved_torch_ref,
     rope_qk_interleaved_triton,
+)
+from model1.kernels.triton.short_conv import (
+    short_conv_4tap_torch_ref,
+    short_conv_4tap_triton,
 )
 from model1.kernels.triton.sigreg import (
     sigreg_char_fn_torch_ref,
@@ -98,9 +116,14 @@ __all__ = [
     "engram_dot_gate_torch_ref",
     "engram_dot_gate_triton",
     "engram_hash_triton",
+    "flash_rpb_sink_torch_ref",
+    "flash_rpb_sink_triton",
+    "fp8_linear_pair_triton",
+    "fp8_linear_qkvg_triton",
     "fp8_linear_torch_ref",
     "fp8_linear_triton",
     "get_num_sms",
+    "grouped_gemm_gather_triton",
     "grouped_gemm_torch_ref",
     "grouped_gemm_triton",
     "interleaved_rope_torch_ref",
@@ -108,11 +131,16 @@ __all__ = [
     "moe_scatter_scale_add_triton",
     "moe_topk_unpermute_torch_ref",
     "moe_topk_unpermute_triton",
+    "multi_query_block_attn_res_torch_ref",
+    "multi_query_block_attn_res_triton",
     "pin4_ring_rmsnorm_torch_ref",
     "pin4_ring_rmsnorm_triton",
     "polar_express_schedule",
     "polar_express_torch_ref",
     "polar_express_triton",
+    "quantize_moe_weight_fp8_pair",
+    "quantize_weight_fp8_cat_pair",
+    "quantize_weight_fp8_pair",
     "quat_prefix_scan_torch_ref",
     "quat_prefix_scan_triton",
     "quat_swiglu_packed_torch_ref",
@@ -123,6 +151,8 @@ __all__ = [
     "rmsnorm_silu_mul_triton",
     "rope_qk_interleaved_torch_ref",
     "rope_qk_interleaved_triton",
+    "short_conv_4tap_torch_ref",
+    "short_conv_4tap_triton",
     "sigreg_char_fn_torch_ref",
     "sigreg_char_fn_triton",
     "spin4_rotate_heads_torch_ref",

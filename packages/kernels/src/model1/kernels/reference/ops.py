@@ -749,3 +749,126 @@ def convnext1d_gated_norm_ref(
     sg = 1.0 / (1.0 + np.exp(-u_gate))
     y = (u_gate * sg) * h_norm
     return y.astype(orig_dtype), h_conv.astype(orig_dtype)
+
+
+@register_kernel(
+    "flash_rpb_sink",
+    backend=Backend.CPU,
+    framework=Framework.NUMPY,
+    priority=-100,
+    dtypes=("fp64", "fp32", "bf16"),
+    description="Reference float64 Causal GQA Attention + Rank-R Relative Position Bias + Sink Gate",
+)
+def flash_rpb_sink_ref(
+    q: np.ndarray,
+    k: np.ndarray,
+    v: np.ndarray,
+    rs: np.ndarray,
+    rpb_proj: np.ndarray,
+    sinks: np.ndarray,
+    *,
+    sm_scale: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pure NumPy reference for Causal GQA Attention + Rank-R Relative Position Bias + Sink Gate.
+
+    Args:
+        q: `[B, H, T, D]` query states.
+        k: `[B, G, T, D]` key states (`H % G == 0`).
+        v: `[B, G, T, D]` value states.
+        rs: `[B, H, T, R]` per-head RPB query features.
+        rpb_proj: `[R, max_rel]` relative-distance basis matrix (`T <= max_rel`).
+        sinks: `[B, H, T]` attention sink logits (`out = attn_out * sigmoid(lse - sinks)`).
+        sm_scale: softmax scale (defaults to `D ** -0.5`).
+    """
+    orig_dtype = q.dtype
+    qf = np.asarray(q, dtype=np.float64)
+    kf = np.asarray(k, dtype=np.float64)
+    vf = np.asarray(v, dtype=np.float64)
+    rsf = np.asarray(rs, dtype=np.float64)
+    pf = np.asarray(rpb_proj, dtype=np.float64)
+    sf = np.asarray(sinks, dtype=np.float64)
+
+    _bsz, n_heads, seq_len, head_dim = qf.shape
+    n_kv = kf.shape[1]
+    gqa = n_heads // n_kv
+    scale = (head_dim**-0.5) if sm_scale is None else float(sm_scale)
+
+    k_rep = np.repeat(kf, gqa, axis=1)
+    v_rep = np.repeat(vf, gqa, axis=1)
+    rel = np.einsum("bhtr,rd->bhtd", rsf, pf)
+    max_d = rel.shape[-1] - 1
+
+    pos = np.arange(seq_len)
+    dist = np.clip(pos[:, None] - pos[None, :], 0, max_d)
+    causal = pos[:, None] >= pos[None, :]
+
+    scores = np.matmul(qf, np.swapaxes(k_rep, -2, -1)) * scale
+    scores = scores + rel[:, :, pos[:, None], dist]
+    scores = np.where(causal[None, None, :, :], scores, -1e30)
+
+    m_max = np.max(scores, axis=-1, keepdims=True)
+    exp_s = np.where(causal[None, None, :, :], np.exp(scores - m_max), 0.0)
+    sum_e = np.sum(exp_s, axis=-1, keepdims=True)
+    lse = (m_max + np.log(np.maximum(sum_e, 1e-30))).squeeze(-1)
+    probs = exp_s / np.maximum(sum_e, 1e-30)
+    out_raw = np.matmul(probs, v_rep)
+    gate = 1.0 / (1.0 + np.exp(-np.clip(lse - sf, -60.0, 60.0)))
+    out = out_raw * gate[..., None]
+    return out.astype(orig_dtype), lse.astype(np.float32)
+
+
+@register_kernel(
+    "short_conv_4tap",
+    backend=Backend.CPU,
+    framework=Framework.NUMPY,
+    priority=-100,
+    dtypes=("fp64", "fp32", "bf16"),
+    description="Reference float64 4-tap causal depthwise ShortConv + residual / sqrt(5)",
+)
+def short_conv_4tap_ref(x: np.ndarray, weight: np.ndarray) -> np.ndarray:
+    """Pure NumPy float64 reference for 4-tap causal depthwise conv + residual / sqrt(5)."""
+    orig_dtype = x.dtype
+    xf = np.asarray(x, dtype=np.float64)
+    wf = np.asarray(weight, dtype=np.float64)  # [C, 1, 4]
+    bsz, seq_len, c_dim = xf.shape
+    xp = np.zeros((bsz, seq_len + 3, c_dim), dtype=np.float64)
+    xp[:, 3:, :] = xf
+    y = (
+        xp[:, 3:, :] * wf[:, 0, 3]
+        + xp[:, 2:-1, :] * wf[:, 0, 2]
+        + xp[:, 1:-2, :] * wf[:, 0, 1]
+        + xp[:, :-3, :] * wf[:, 0, 0]
+        + xf
+    ) * (5.0**-0.5)
+    return y.astype(orig_dtype)
+
+
+@register_kernel(
+    "multi_query_block_attn_res",
+    backend=Backend.CPU,
+    framework=Framework.NUMPY,
+    priority=-100,
+    dtypes=("fp64", "fp32", "bf16"),
+    description="Reference float64 Multi-Query Block/Message Attention Residual over pre-normalized blocks + partial",
+)
+def multi_query_block_attn_res_ref(
+    normed_blocks: np.ndarray,
+    partial: np.ndarray,
+    query: np.ndarray,
+    *,
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """Pure NumPy float64 reference for multi-query Block/Message Attention Residual."""
+    orig_dtype = normed_blocks.dtype
+    nb = np.asarray(normed_blocks, dtype=np.float64)
+    ph = np.asarray(partial, dtype=np.float64)
+    q = np.asarray(query, dtype=np.float64).reshape(-1, nb.shape[-1])
+    d_dim = nb.shape[-1]
+    p_norm = ph / np.sqrt(np.mean(ph * ph, axis=-1, keepdims=True) + float(eps))
+    k = np.concatenate([nb, p_norm[..., None, :]], axis=-2)
+    scores = np.einsum("...sd,qd->...qs", k, q) * (d_dim**-0.5)
+    m = np.max(scores, axis=-1, keepdims=True)
+    ex = np.exp(scores - m)
+    w = ex / np.sum(ex, axis=-1, keepdims=True)
+    out = np.einsum("...qs,...sd->...qd", w, k)
+    return out.astype(orig_dtype)

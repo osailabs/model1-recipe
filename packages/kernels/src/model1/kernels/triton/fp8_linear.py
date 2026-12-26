@@ -188,7 +188,7 @@ if HAS_TRITON:
         m_dim, k_dim = x_c.shape
         q = torch.empty((m_dim, k_dim), device=x_c.device, dtype=torch.float8_e4m3fn)
         scale = torch.empty((m_dim, 1), device=x_c.device, dtype=torch.float32)
-        if k_dim <= 2048:
+        if k_dim <= 4096:
             block_k = max(64, triton.next_power_of_2(k_dim))
             block_m = 16 if block_k <= 256 else (8 if block_k <= 1024 else 4)
             num_warps = 4 if block_k <= 1024 else 8
@@ -336,12 +336,12 @@ if HAS_TRITON:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         _ = grad_out
         dx = (
-            torch.empty_like(x)
+            torch.empty(x.shape, device=x.device, dtype=x.dtype)
             if need_dx
             else torch.empty((0,), device=x.device, dtype=x.dtype)
         )
         dw = (
-            torch.empty_like(weight)
+            torch.empty(weight.shape, device=weight.device, dtype=weight.dtype)
             if need_dw
             else torch.empty((0,), device=weight.device, dtype=weight.dtype)
         )
@@ -363,9 +363,566 @@ if HAS_TRITON:
         _fp8_linear_autograd_bwd, setup_context=_fp8_linear_setup_ctx
     )
 
+    @torch.library.custom_op("model1::fp8_linear_cached_fwd", mutates_args=())
+    def _fp8_linear_cached_fwd_op(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        wq: torch.Tensor,
+        sw: torch.Tensor,
+        wt_q: torch.Tensor,
+        s_wt: torch.Tensor,
+    ) -> torch.Tensor:
+        _ = (weight, wt_q, s_wt)
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, orig_shape[-1])
+        xq, sx = _quantize_rowwise_fp8(x_2d)
+        out = torch._scaled_mm(
+            xq,
+            wq.t(),
+            scale_a=sx,
+            scale_b=sw.t(),
+            out_dtype=x.dtype,
+            use_fast_accum=True,
+        )
+        return out.view(*orig_shape[:-1], wq.shape[0])
 
-def fp8_linear_triton(x: Any, weight: Any, bias: Any = None) -> Any:
-    """Blackwell `sm_120` rowwise FP8 Linear (`torch._scaled_mm`) with exact BF16/FP32 fallback."""
+    @_fp8_linear_cached_fwd_op.register_fake
+    def _fp8_linear_cached_fwd_fake(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        wq: torch.Tensor,
+        sw: torch.Tensor,
+        wt_q: torch.Tensor,
+        s_wt: torch.Tensor,
+    ) -> torch.Tensor:
+        _ = (weight, sw, wt_q, s_wt)
+        return torch.empty((*x.shape[:-1], wq.shape[0]), device=x.device, dtype=x.dtype)
+
+    @torch.library.custom_op("model1::fp8_linear_cached_bwd", mutates_args=())
+    def _fp8_linear_cached_bwd_op(
+        grad_out: torch.Tensor,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        wt_q: torch.Tensor,
+        s_wt: torch.Tensor,
+        need_dx: bool,
+        need_dw: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        orig_shape = x.shape
+        k_dim = orig_shape[-1]
+        n_dim = weight.shape[0]
+        x_2d = x.reshape(-1, k_dim)
+        dy_2d = grad_out.to(x.dtype).reshape(-1, n_dim)
+
+        if need_dx:
+            dy_q, s_dy = _quantize_rowwise_fp8(dy_2d)
+            dx_2d = torch._scaled_mm(
+                dy_q,
+                wt_q.t(),
+                scale_a=s_dy,
+                scale_b=s_wt.t(),
+                out_dtype=x.dtype,
+                use_fast_accum=False,
+            )
+            dx = dx_2d.view(orig_shape)
+        else:
+            dx = torch.empty((0,), device=x.device, dtype=x.dtype)
+
+        if need_dw:
+            dyt_q, s_dyt = _quantize_transpose_rowwise_fp8(dy_2d)
+            xt_q, s_xt = _quantize_transpose_rowwise_fp8(x_2d)
+            dw = torch._scaled_mm(
+                dyt_q,
+                xt_q.t(),
+                scale_a=s_dyt,
+                scale_b=s_xt.t(),
+                out_dtype=weight.dtype if weight.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16,
+                use_fast_accum=False,
+            ).to(weight.dtype)
+        else:
+            dw = torch.empty((0,), device=weight.device, dtype=weight.dtype)
+
+        return dx, dw
+
+    @_fp8_linear_cached_bwd_op.register_fake
+    def _fp8_linear_cached_bwd_fake(
+        grad_out: torch.Tensor,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        wt_q: torch.Tensor,
+        s_wt: torch.Tensor,
+        need_dx: bool,
+        need_dw: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        _ = (grad_out, wt_q, s_wt)
+        dx = torch.empty(x.shape, device=x.device, dtype=x.dtype) if need_dx else torch.empty((0,), device=x.device, dtype=x.dtype)
+        dw = torch.empty(weight.shape, device=weight.device, dtype=weight.dtype) if need_dw else torch.empty((0,), device=weight.device, dtype=weight.dtype)
+        return dx, dw
+
+    def _fp8_linear_cached_setup_ctx(ctx: Any, inputs: Any, output: Any) -> None:
+        x, weight, _wq, _sw, wt_q, s_wt = inputs
+        _ = output
+        ctx.save_for_backward(x, weight, wt_q, s_wt)
+
+    def _fp8_linear_cached_autograd_bwd(ctx: Any, grad_out: Any) -> tuple[Any, Any, None, None, None, None]:
+        x, weight, wt_q, s_wt = ctx.saved_tensors
+        need_dx = bool(ctx.needs_input_grad[0])
+        need_dw = bool(ctx.needs_input_grad[1])
+        dx, dw = _fp8_linear_cached_bwd_op(grad_out, x, weight, wt_q, s_wt, need_dx, need_dw)
+        return (dx if need_dx else None), (dw if need_dw else None), None, None, None, None
+
+    _fp8_linear_cached_fwd_op.register_autograd(
+        _fp8_linear_cached_autograd_bwd, setup_context=_fp8_linear_cached_setup_ctx
+    )
+
+    @torch.library.custom_op("model1::fp8_linear_qkvg_cached_fwd", mutates_args=())
+    def _fp8_linear_qkvg_cached_fwd_op(
+        x: torch.Tensor,
+        w_q: torch.Tensor,
+        w_k: torch.Tensor,
+        w_v: torch.Tensor,
+        w_og: torch.Tensor,
+        wq_cat: torch.Tensor,
+        sw_cat: torch.Tensor,
+        wt_cat: torch.Tensor,
+        s_wt_cat: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Fused 4-output (Q, K, V, O_gate) FP8 Linear: 1 rowwise quant + 1 giant [M,K]@[K,8192] GEMM."""
+        _ = (wt_cat, s_wt_cat)
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, orig_shape[-1])
+        xq, sx = _quantize_rowwise_fp8(x_2d)
+        y_cat = torch._scaled_mm(
+            xq,
+            wq_cat.t(),
+            scale_a=sx,
+            scale_b=sw_cat.t(),
+            out_dtype=x.dtype,
+            use_fast_accum=True,
+        )
+        nq, nk, nv, nog = int(w_q.shape[0]), int(w_k.shape[0]), int(w_v.shape[0]), int(w_og.shape[0])
+        yq, yk, yv, yog = y_cat.split((nq, nk, nv, nog), dim=-1)
+        lead = orig_shape[:-1]
+        return (
+            yq.contiguous().view(*lead, nq),
+            yk.contiguous().view(*lead, nk),
+            yv.contiguous().view(*lead, nv),
+            yog.contiguous().view(*lead, nog),
+        )
+
+    @_fp8_linear_qkvg_cached_fwd_op.register_fake
+    def _fp8_linear_qkvg_cached_fwd_fake(
+        x: torch.Tensor,
+        w_q: torch.Tensor,
+        w_k: torch.Tensor,
+        w_v: torch.Tensor,
+        w_og: torch.Tensor,
+        wq_cat: torch.Tensor,
+        sw_cat: torch.Tensor,
+        wt_cat: torch.Tensor,
+        s_wt_cat: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        _ = (wq_cat, sw_cat, wt_cat, s_wt_cat)
+        lead = x.shape[:-1]
+        return (
+            torch.empty((*lead, w_q.shape[0]), device=x.device, dtype=x.dtype),
+            torch.empty((*lead, w_k.shape[0]), device=x.device, dtype=x.dtype),
+            torch.empty((*lead, w_v.shape[0]), device=x.device, dtype=x.dtype),
+            torch.empty((*lead, w_og.shape[0]), device=x.device, dtype=x.dtype),
+        )
+
+    @torch.library.custom_op("model1::fp8_linear_qkvg_cached_bwd", mutates_args=())
+    def _fp8_linear_qkvg_cached_bwd_op(
+        dq_out: torch.Tensor,
+        dk_out: torch.Tensor,
+        dv_out: torch.Tensor,
+        dog_out: torch.Tensor,
+        x: torch.Tensor,
+        w_q: torch.Tensor,
+        w_k: torch.Tensor,
+        w_v: torch.Tensor,
+        w_og: torch.Tensor,
+        wt_cat: torch.Tensor,
+        s_wt_cat: torch.Tensor,
+        need_dx: bool,
+        need_dw: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        orig_shape = x.shape
+        k_dim = orig_shape[-1]
+        nq, nk, nv, nog = int(w_q.shape[0]), int(w_k.shape[0]), int(w_v.shape[0]), int(w_og.shape[0])
+        x_2d = x.reshape(-1, k_dim)
+        dy_cat = torch.cat(
+            (
+                dq_out.to(x.dtype).reshape(-1, nq),
+                dk_out.to(x.dtype).reshape(-1, nk),
+                dv_out.to(x.dtype).reshape(-1, nv),
+                dog_out.to(x.dtype).reshape(-1, nog),
+            ),
+            dim=-1,
+        )
+
+        if need_dx:
+            dy_q, s_dy = _quantize_rowwise_fp8(dy_cat)
+            dx_2d = torch._scaled_mm(
+                dy_q,
+                wt_cat.t(),
+                scale_a=s_dy,
+                scale_b=s_wt_cat.t(),
+                out_dtype=x.dtype,
+                use_fast_accum=False,
+            )
+            dx = dx_2d.view(orig_shape)
+        else:
+            dx = torch.empty((0,), device=x.device, dtype=x.dtype)
+
+        if need_dw:
+            dyt_q, s_dyt = _quantize_transpose_rowwise_fp8(dy_cat)
+            xt_q, s_xt = _quantize_transpose_rowwise_fp8(x_2d)
+            out_dt = w_q.dtype if w_q.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+            dw_cat = torch._scaled_mm(
+                dyt_q,
+                xt_q.t(),
+                scale_a=s_dyt,
+                scale_b=s_xt.t(),
+                out_dtype=out_dt,
+                use_fast_accum=False,
+            ).to(w_q.dtype)
+            dwq, dwk, dwv, dwog = dw_cat.split((nq, nk, nv, nog), dim=0)
+            dwq, dwk, dwv, dwog = dwq.clone(), dwk.clone(), dwv.clone(), dwog.clone()
+        else:
+            dwq = torch.empty((0,), device=w_q.device, dtype=w_q.dtype)
+            dwk = torch.empty((0,), device=w_k.device, dtype=w_k.dtype)
+            dwv = torch.empty((0,), device=w_v.device, dtype=w_v.dtype)
+            dwog = torch.empty((0,), device=w_og.device, dtype=w_og.dtype)
+        return dx, dwq, dwk, dwv, dwog
+
+    @_fp8_linear_qkvg_cached_bwd_op.register_fake
+    def _fp8_linear_qkvg_cached_bwd_fake(
+        dq_out: torch.Tensor,
+        dk_out: torch.Tensor,
+        dv_out: torch.Tensor,
+        dog_out: torch.Tensor,
+        x: torch.Tensor,
+        w_q: torch.Tensor,
+        w_k: torch.Tensor,
+        w_v: torch.Tensor,
+        w_og: torch.Tensor,
+        wt_cat: torch.Tensor,
+        s_wt_cat: torch.Tensor,
+        need_dx: bool,
+        need_dw: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        _ = (dq_out, dk_out, dv_out, dog_out, wt_cat, s_wt_cat)
+        dx = torch.empty(x.shape, device=x.device, dtype=x.dtype) if need_dx else torch.empty((0,), device=x.device, dtype=x.dtype)
+        if need_dw:
+            return (
+                dx,
+                torch.empty(w_q.shape, device=w_q.device, dtype=w_q.dtype),
+                torch.empty(w_k.shape, device=w_k.device, dtype=w_k.dtype),
+                torch.empty(w_v.shape, device=w_v.device, dtype=w_v.dtype),
+                torch.empty(w_og.shape, device=w_og.device, dtype=w_og.dtype),
+            )
+        return (
+            dx,
+            torch.empty((0,), device=w_q.device, dtype=w_q.dtype),
+            torch.empty((0,), device=w_k.device, dtype=w_k.dtype),
+            torch.empty((0,), device=w_v.device, dtype=w_v.dtype),
+            torch.empty((0,), device=w_og.device, dtype=w_og.dtype),
+        )
+
+    def _fp8_linear_qkvg_cached_setup_ctx(ctx: Any, inputs: Any, output: Any) -> None:
+        x, w_q, w_k, w_v, w_og, _wq_cat, _sw_cat, wt_cat, s_wt_cat = inputs
+        _ = output
+        ctx.save_for_backward(x, w_q, w_k, w_v, w_og, wt_cat, s_wt_cat)
+
+    def _fp8_linear_qkvg_cached_autograd_bwd(
+        ctx: Any, dq_out: Any, dk_out: Any, dv_out: Any, dog_out: Any
+    ) -> tuple[Any, Any, Any, Any, Any, None, None, None, None]:
+        x, w_q, w_k, w_v, w_og, wt_cat, s_wt_cat = ctx.saved_tensors
+        need_dx = bool(ctx.needs_input_grad[0])
+        need_dw = any(bool(ctx.needs_input_grad[i]) for i in (1, 2, 3, 4))
+        lead = x.shape[:-1]
+        if dq_out is None:
+            dq_out = torch.zeros((*lead, w_q.shape[0]), device=x.device, dtype=x.dtype)
+        if dk_out is None:
+            dk_out = torch.zeros((*lead, w_k.shape[0]), device=x.device, dtype=x.dtype)
+        if dv_out is None:
+            dv_out = torch.zeros((*lead, w_v.shape[0]), device=x.device, dtype=x.dtype)
+        if dog_out is None:
+            dog_out = torch.zeros((*lead, w_og.shape[0]), device=x.device, dtype=x.dtype)
+        dx, dwq, dwk, dwv, dwog = _fp8_linear_qkvg_cached_bwd_op(
+            dq_out, dk_out, dv_out, dog_out, x, w_q, w_k, w_v, w_og, wt_cat, s_wt_cat, need_dx, need_dw
+        )
+        return (
+            (dx if need_dx else None),
+            (dwq if ctx.needs_input_grad[1] else None),
+            (dwk if ctx.needs_input_grad[2] else None),
+            (dwv if ctx.needs_input_grad[3] else None),
+            (dwog if ctx.needs_input_grad[4] else None),
+            None,
+            None,
+            None,
+            None,
+        )
+
+    _fp8_linear_qkvg_cached_fwd_op.register_autograd(
+        _fp8_linear_qkvg_cached_autograd_bwd, setup_context=_fp8_linear_qkvg_cached_setup_ctx
+    )
+
+    @torch.library.custom_op("model1::fp8_linear_pair_cached_fwd", mutates_args=())
+    def _fp8_linear_pair_cached_fwd_op(
+        x: torch.Tensor,
+        w0: torch.Tensor,
+        w1: torch.Tensor,
+        wq_cat: torch.Tensor,
+        sw_cat: torch.Tensor,
+        wt_cat: torch.Tensor,
+        s_wt_cat: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fused 2-output (e.g. Q + O_gate) FP8 Linear: 1 rowwise quant + 1 [M,K]@[K,6144] GEMM."""
+        _ = (wt_cat, s_wt_cat)
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, orig_shape[-1])
+        xq, sx = _quantize_rowwise_fp8(x_2d)
+        y_cat = torch._scaled_mm(
+            xq,
+            wq_cat.t(),
+            scale_a=sx,
+            scale_b=sw_cat.t(),
+            out_dtype=x.dtype,
+            use_fast_accum=True,
+        )
+        n0, n1 = int(w0.shape[0]), int(w1.shape[0])
+        y0, y1 = y_cat.split((n0, n1), dim=-1)
+        lead = orig_shape[:-1]
+        return y0.contiguous().view(*lead, n0), y1.contiguous().view(*lead, n1)
+
+    @_fp8_linear_pair_cached_fwd_op.register_fake
+    def _fp8_linear_pair_cached_fwd_fake(
+        x: torch.Tensor,
+        w0: torch.Tensor,
+        w1: torch.Tensor,
+        wq_cat: torch.Tensor,
+        sw_cat: torch.Tensor,
+        wt_cat: torch.Tensor,
+        s_wt_cat: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        _ = (wq_cat, sw_cat, wt_cat, s_wt_cat)
+        lead = x.shape[:-1]
+        return (
+            torch.empty((*lead, w0.shape[0]), device=x.device, dtype=x.dtype),
+            torch.empty((*lead, w1.shape[0]), device=x.device, dtype=x.dtype),
+        )
+
+    @torch.library.custom_op("model1::fp8_linear_pair_cached_bwd", mutates_args=())
+    def _fp8_linear_pair_cached_bwd_op(
+        dy0: torch.Tensor,
+        dy1: torch.Tensor,
+        x: torch.Tensor,
+        w0: torch.Tensor,
+        w1: torch.Tensor,
+        wt_cat: torch.Tensor,
+        s_wt_cat: torch.Tensor,
+        need_dx: bool,
+        need_dw: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        orig_shape = x.shape
+        k_dim = orig_shape[-1]
+        n0, n1 = int(w0.shape[0]), int(w1.shape[0])
+        x_2d = x.reshape(-1, k_dim)
+        dy_cat = torch.cat((dy0.to(x.dtype).reshape(-1, n0), dy1.to(x.dtype).reshape(-1, n1)), dim=-1)
+
+        if need_dx:
+            dy_q, s_dy = _quantize_rowwise_fp8(dy_cat)
+            dx = torch._scaled_mm(
+                dy_q,
+                wt_cat.t(),
+                scale_a=s_dy,
+                scale_b=s_wt_cat.t(),
+                out_dtype=x.dtype,
+                use_fast_accum=False,
+            ).view(orig_shape)
+        else:
+            dx = torch.empty((0,), device=x.device, dtype=x.dtype)
+
+        if need_dw:
+            dyt_q, s_dyt = _quantize_transpose_rowwise_fp8(dy_cat)
+            xt_q, s_xt = _quantize_transpose_rowwise_fp8(x_2d)
+            out_dt = w0.dtype if w0.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+            dw_cat = torch._scaled_mm(
+                dyt_q,
+                xt_q.t(),
+                scale_a=s_dyt,
+                scale_b=s_xt.t(),
+                out_dtype=out_dt,
+                use_fast_accum=False,
+            ).to(w0.dtype)
+            dw0, dw1 = dw_cat.split((n0, n1), dim=0)
+            dw0, dw1 = dw0.clone(), dw1.clone()
+        else:
+            dw0 = torch.empty((0,), device=w0.device, dtype=w0.dtype)
+            dw1 = torch.empty((0,), device=w1.device, dtype=w1.dtype)
+        return dx, dw0, dw1
+
+    @_fp8_linear_pair_cached_bwd_op.register_fake
+    def _fp8_linear_pair_cached_bwd_fake(
+        dy0: torch.Tensor,
+        dy1: torch.Tensor,
+        x: torch.Tensor,
+        w0: torch.Tensor,
+        w1: torch.Tensor,
+        wt_cat: torch.Tensor,
+        s_wt_cat: torch.Tensor,
+        need_dx: bool,
+        need_dw: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        _ = (dy0, dy1, wt_cat, s_wt_cat)
+        dx = torch.empty(x.shape, device=x.device, dtype=x.dtype) if need_dx else torch.empty((0,), device=x.device, dtype=x.dtype)
+        if need_dw:
+            return (
+                dx,
+                torch.empty(w0.shape, device=w0.device, dtype=w0.dtype),
+                torch.empty(w1.shape, device=w1.device, dtype=w1.dtype),
+            )
+        return (
+            dx,
+            torch.empty((0,), device=w0.device, dtype=w0.dtype),
+            torch.empty((0,), device=w1.device, dtype=w1.dtype),
+        )
+
+    def _fp8_linear_pair_cached_setup_ctx(ctx: Any, inputs: Any, output: Any) -> None:
+        x, w0, w1, _wq_cat, _sw_cat, wt_cat, s_wt_cat = inputs
+        _ = output
+        ctx.save_for_backward(x, w0, w1, wt_cat, s_wt_cat)
+
+    def _fp8_linear_pair_cached_autograd_bwd(
+        ctx: Any, dy0: Any, dy1: Any
+    ) -> tuple[Any, Any, Any, None, None, None, None]:
+        x, w0, w1, wt_cat, s_wt_cat = ctx.saved_tensors
+        need_dx = bool(ctx.needs_input_grad[0])
+        need_dw = bool(ctx.needs_input_grad[1]) or bool(ctx.needs_input_grad[2])
+        lead = x.shape[:-1]
+        if dy0 is None:
+            dy0 = torch.zeros((*lead, w0.shape[0]), device=x.device, dtype=x.dtype)
+        if dy1 is None:
+            dy1 = torch.zeros((*lead, w1.shape[0]), device=x.device, dtype=x.dtype)
+        dx, dw0, dw1 = _fp8_linear_pair_cached_bwd_op(dy0, dy1, x, w0, w1, wt_cat, s_wt_cat, need_dx, need_dw)
+        return (
+            (dx if need_dx else None),
+            (dw0 if ctx.needs_input_grad[1] else None),
+            (dw1 if ctx.needs_input_grad[2] else None),
+            None,
+            None,
+            None,
+            None,
+        )
+
+    _fp8_linear_pair_cached_fwd_op.register_autograd(
+        _fp8_linear_pair_cached_autograd_bwd, setup_context=_fp8_linear_pair_cached_setup_ctx
+    )
+
+
+def quantize_weight_fp8_pair(weight: Any) -> tuple[Any, Any, Any, Any]:
+    """Pre-quantize a 2D weight `[N, K]` into `(wq, sw, wt_q, s_wt)` once per optimizer step."""
+    if not (HAS_TORCH and HAS_TRITON and weight.is_cuda):
+        raise RuntimeError("quantize_weight_fp8_pair requires CUDA + Triton")
+    with torch.no_grad():
+        w_c = weight.detach().to(torch.bfloat16) if weight.dtype != torch.bfloat16 else weight.detach()
+        wq, sw = _quantize_rowwise_fp8(w_c)
+        wt_q, s_wt = _quantize_transpose_rowwise_fp8(w_c)
+    return wq, sw, wt_q, s_wt
+
+
+def quantize_weight_fp8_cat_pair(weights: tuple[Any, ...]) -> tuple[Any, Any, Any, Any]:
+    """Pre-quantize concatenated 2D weights `cat([w_i], dim=0)` into one combined FP8 pair."""
+    if not (HAS_TORCH and HAS_TRITON and weights[0].is_cuda):
+        raise RuntimeError("quantize_weight_fp8_cat_pair requires CUDA + Triton")
+    with torch.no_grad():
+        w_cat = torch.cat(
+            [w.detach().to(torch.bfloat16) if w.dtype != torch.bfloat16 else w.detach() for w in weights],
+            dim=0,
+        )
+        wq, sw = _quantize_rowwise_fp8(w_cat)
+        wt_q, s_wt = _quantize_transpose_rowwise_fp8(w_cat)
+    return wq, sw, wt_q, s_wt
+
+
+def fp8_linear_pair_triton(
+    x: Any,
+    w0: Any,
+    w1: Any,
+    *,
+    cached_w: tuple[Any, Any, Any, Any] | None = None,
+) -> tuple[Any, Any]:
+    """Fused 2-output (Q + O_gate) Blackwell FP8 Linear with exact PyTorch fallback."""
+    if not HAS_TORCH:
+        raise ImportError("PyTorch is required for fp8_linear_pair_triton")
+    k_dim = x.shape[-1]
+    m_dim = int(x.numel()) // max(1, k_dim)
+    if (
+        HAS_TRITON
+        and x.is_cuda
+        and w0.is_cuda
+        and hasattr(torch, "float8_e4m3fn")
+        and hasattr(torch, "_scaled_mm")
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and m_dim >= 64
+        and m_dim % 16 == 0
+        and k_dim >= 64
+        and k_dim % 16 == 0
+        and w0.shape[0] % 16 == 0
+        and w1.shape[0] % 16 == 0
+    ):
+        cw = cached_w if cached_w is not None else quantize_weight_fp8_cat_pair((w0, w1))
+        return _fp8_linear_pair_cached_fwd_op(x, w0, w1, cw[0], cw[1], cw[2], cw[3])
+    return F.linear(x, w0.to(x.dtype)), F.linear(x, w1.to(x.dtype))
+
+
+def fp8_linear_qkvg_triton(
+    x: Any,
+    w_q: Any,
+    w_k: Any,
+    w_v: Any,
+    w_og: Any,
+    *,
+    cached_w: tuple[Any, Any, Any, Any] | None = None,
+) -> tuple[Any, Any, Any, Any]:
+    """Fused 4-output (Q, K, V, O_gate) Blackwell FP8 Linear with exact PyTorch fallback."""
+    if not HAS_TORCH:
+        raise ImportError("PyTorch is required for fp8_linear_qkvg_triton")
+    k_dim = x.shape[-1]
+    m_dim = int(x.numel()) // max(1, k_dim)
+    if (
+        HAS_TRITON
+        and x.is_cuda
+        and w_q.is_cuda
+        and hasattr(torch, "float8_e4m3fn")
+        and hasattr(torch, "_scaled_mm")
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and m_dim >= 64
+        and m_dim % 16 == 0
+        and k_dim >= 64
+        and k_dim % 16 == 0
+        and all(w.shape[0] % 16 == 0 for w in (w_q, w_k, w_v, w_og))
+    ):
+        cw = cached_w if cached_w is not None else quantize_weight_fp8_cat_pair((w_q, w_k, w_v, w_og))
+        return _fp8_linear_qkvg_cached_fwd_op(x, w_q, w_k, w_v, w_og, cw[0], cw[1], cw[2], cw[3])
+    return (
+        F.linear(x, w_q.to(x.dtype)),
+        F.linear(x, w_k.to(x.dtype)),
+        F.linear(x, w_v.to(x.dtype)),
+        F.linear(x, w_og.to(x.dtype)),
+    )
+
+
+def fp8_linear_triton(
+    x: Any,
+    weight: Any,
+    bias: Any = None,
+    *,
+    cached_w: tuple[Any, Any, Any, Any] | None = None,
+) -> Any:
+    """Blackwell `sm_120` rowwise FP8 Linear (`torch._scaled_mm`) with optional step-cached FP8 weights."""
     if not HAS_TORCH:
         raise ImportError("PyTorch is required for fp8_linear_triton")
     k_dim = x.shape[-1]
@@ -385,7 +942,11 @@ def fp8_linear_triton(x: Any, weight: Any, bias: Any = None) -> Any:
         and n_dim >= 64
         and n_dim % 16 == 0
     ):
-        out = _fp8_linear_fwd_op(x, weight)
+        if cached_w is not None:
+            wq, sw, wt_q, s_wt = cached_w
+            out = _fp8_linear_cached_fwd_op(x, weight, wq, sw, wt_q, s_wt)
+        else:
+            out = _fp8_linear_fwd_op(x, weight)
         if bias is not None:
             out = out + bias.to(out.dtype)
         return out

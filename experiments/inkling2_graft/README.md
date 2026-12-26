@@ -153,6 +153,41 @@ Single-axis attention/KV-cache experiment stacked directly on `EXP-0057`'s **exa
   3. **Action:** Keep `EXP-0057` (`1.2461 NLL / 0.4574 BPB`) as active CPT frontier. Never graft ungated high-LR static n-gram projectors into K/V during short CPT; reserve cross-pass KV sharing (with context-gated or unigram TALA base) for **from-scratch pretraining** or **serving KV-distillation**.
 - **ReiShI Archive & Private Checkpoint:** `EXP-0066` (`8ff13e0c-7718-46d8-8d05-8db4b2dd700b`), run `exp66-inkling2-3.80b-engram-kv-tala-10m` (`refuted`, `M_FLOP = 0.760×`, `M_wallclock = 0.760×` vs `EXP-0057`); checkpoint published privately at `OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.80b-engram-kv-tala-10m @ e4ab0ecf4586`.
 
+---
+
+## `EXP-0067`: **`1.379×` Blackwell `sm_120` Triton MFU Kernel Suite** (`18.97% → 26.2%` MFU, `7,100 tok/s`, `-12.7 GB` VRAM at `ckpt=none`, `-1.1 mnat` Exact-BF16 Wave-2 Parity)
+
+Pure systems & custom Blackwell `sm_120` Triton kernel stack built directly on incumbent `EXP-0057` (identical `3.769B` architecture, identical cached multi-slug `goldilocks_iclm` 10M-token pack, identical `FusedPolarExpressNorMuonSR + CautiousWD`, identical `1.856×10¹⁷` stage FLOPs, `0` data confound): six verified kernel & memory pillars eliminate **all** activation checkpointing (`ckpt=none`, **`74.81 GB`** vs `87.49 GB` at `ckpt=0.12`), cut 1-microbatch CUDA time from **`726.9 → 491.8 ms` (`1.48×`)**, cut `NorMuon` optimizer time from **`477.9 → 339.1 ms` (`1.41×`, incl. `36.5 ms` FP8 weight cache refresh)**, and push steady throughput from **`5,147 → 7,100 tok/s`** (**`7,121 tok/s` median step = `26.24%` MFU**, **`24.87m` vs `33.90m` wallclock = `1.363×` end-to-end**, **`3.80×–3.85×` vs `1,843 tok/s` eager control**) with **zero quality loss**.
+
+### Six Blackwell `sm_120` Kernel & Memory Pillars (`24/24` GPU Parity/Opcheck Tests Passing)
+
+| Pillar / Kernel | Module (`reference/` parity verified) | T0 Blackwell Benchmark | End-to-End Impact (`B=4, T=1024`) |
+| :--- | :--- | :---: | :--- |
+| **1. Zero-Atomic 1-Pass `Flash-RPB-Sink` + Lower-Tri RPB** | [`flash_rpb_sink.py`](../../packages/kernels/src/model1/kernels/triton/flash_rpb_sink.py) | **`2.314×`** (`3.375 → 1.458 ms`, `53.0 TFLOPS`, `50.68 dB` SQNR, `1.000000` bwd cosine across all 6 grads) | **`3.02×`** across 48 eff. layers (`140.2 → 46.4 ms/mb`), never materializes `[B,H,T,T]` |
+| **2. Zero-Concat Fused `MultiQuery-BAR`** | [`multi_query_bar.py`](../../packages/kernels/src/model1/kernels/triton/multi_query_bar.py) | **`2.229×`** (`1.411 → 0.633 ms`, `93 µs` fwd, `S=1..15`, `Q=1..8`, exact RMSNorm bwd) | Eliminates all `wmma 16×16` / `gemv` + **`-7.08 GB`** 4D `torch.cat` saved activations |
+| **3. Zero-Padding `ShortConv-4Tap` + BF16 `MessageGate`** | [`short_conv.py`](../../packages/kernels/src/model1/kernels/triton/short_conv.py), [`fast_inkling2.py`](fast_inkling2.py) | **`1.859×`** (`145 → 78 µs` fwd+bwd, zero `F.pad`, zero FP32 saved buffers) | Eliminates **`-5.25 GB`** padded `ShortConv` + **`-10.5 GB`** `MessageGate` VRAM |
+| **4. Step-Cached Rowwise FP8 + Fused `QKV+Og` / `Q+Og`** | [`fp8_linear.py`](../../packages/kernels/src/model1/kernels/triton/fp8_linear.py) | **`1.355×`** (`622 → 459 µs`, **`378.9 TFLOPS`**, `28.51 dB` SQNR; `K≤4096` 1-pass quant) | `24×` amortized weight cache on looped core; dense linears **`251.4 → ~115 ms/mb`** |
+| **5. Fused Top-K Gather Hybrid FP8/BF16 MoE** | [`grouped_gemm.py`](../../packages/kernels/src/model1/kernels/triton/grouped_gemm.py) | **`1.119×`** (`1.824 → 1.630 ms`, `213.4 TFLOPS`; `28.53 dB` FP8 fwd/dX + **`201.6 dB` exact BF16 gather-direct `dW`**) | `8×` fewer activation quants, **`-6.35 GB`** VRAM (never saves `x_g`), MoE **`128.6 → 84.9 ms/mb`** (`1.51×`) |
+| **6. Zero-Alloc Triton `PolarExpress` + Fused `NorMuon-SR`** | [`muon.py`](../../packages/kernels/src/model1/kernels/triton/muon.py), [`fast_inkling2.py`](fast_inkling2.py) | Zero FP32 slice allocations + fused row-EMA/SR apply (`symm_xxt` `BLOCK=64`) | Optimizer **`477.9 → 339.1 ms/step`** (`-138.8 ms`, **`1.41×`** faster incl. FP8 cache refresh) |
+
+### Full `10M`-Token Wave-2 Validation & Exact-BF16 External Parity Audit (`exp67-inkling2-3.76b-blackwell-mfu-10m`)
+
+| Metric / Eval Suite | `EXP-0057` *(Pure-BF16 Incumbent)* | **`EXP-0067` *(Blackwell `sm_120` MFU Suite)*** | Δ (`EXP-0067 − EXP-0057`) |
+| :--- | :---: | :---: | :---: |
+| **Median Step Time / Throughput** | `6,347.1 ms` (`5,147.0 tok/s` stdy) | **`4,601.8 ms` (`7,121 tok/s` med / `7,100` loop stdy)** | **`1.379×` faster** (`7,011` w/ final eval; **`3.80×`** vs control) |
+| **MFU (`504 TFLOPS` BF16 peak)** | `18.97%` | **`26.24%` med / `26.2%` loop stdy** *(`25.84%` w/ eval)* | **`+7.23 pp` (`+38.1%` relative MFU lift)** |
+| **End-to-End Wallclock (`9.994M` tok)** | `33.90 min` | **`24.87 min`** | **`-9.03 min` (`-26.6%`, `M_wallclock = 1.363×`)** |
+| **Peak VRAM / Checkpointing** | `87.49 GB` (`ckpt=0.12`) | **`74.81 GB` (`ckpt=none` — zero recompute!)** | **`-12.68 GB` VRAM** (`23.1 GB` free headroom) |
+| **Optimizer Step (`NorMuon + CWD`)** | `477.9 ms` | **`339.1 ms`** *(incl. `36.5 ms` FP8 cache refresh)* | **`-138.8 ms/step` (`1.41×`)** |
+| **Wave-2 `Tier-S` Holdout (Step 305, Exact BF16)** | `1.2461` (`0.4574 BPB`, `PPL 3.48`) | **`1.2450` (`0.4570 BPB`, `PPL 3.47`)** *(FP8: `1.2457`)* | **`-1.1 mnat` (`-0.4 mBPB` — beats all 4 domains!)** |
+| &nbsp;&nbsp;↳ `code` / `math` / `science` / `web` *(BF16)* | `0.4145 / 0.7975 / 2.5720 / 1.2003` | **`0.4144 / 0.7954 / 2.5707 / 1.1993`** | **`-0.1 / -2.1 / -1.3 / -1.0 mnat`** |
+| **100% External `MBPP` (Python code)** | `1.1257` (`0.5650 BPB`) | **`1.1249` (`0.5645 BPB`)** | **`-0.8 mnat` (new best record!)** |
+| **100% External `GSM8K` / `SciQ` / `WT-103`** | `1.5322 / 2.3163 / 3.0916` | `1.5347 / 2.3168 / 3.0920` | `+2.5 / +0.5 / +0.4 mnat` *(noise floor)* |
+| **Unseen `Tier-A` `code` / `math` / `sci` / `web`** | `2.8871 / 1.1423 / 2.4974 / 3.0798` | `2.8888 / 1.1418 / 2.4987 / 3.0785` | `+1.7 / -0.5 / +1.3 / -1.3 mnat` *(mean `+0.3 mnat`)* |
+
+- **Scientific Verdict (`confirmed` — New Active Blackwell Training Engine Frontier):** Exact iso-FLOP loss parity (`M_FLOP = 1.000×`; **`-1.1 mnat`** better on Wave-2 exact-BF16 across all 4 domains, **`+0.48 mnat`** dead-heat mean across 8 external/Tier-A benchmarks, **`-0.7 mnat`** FP8-vs-BF16 eval gap, `0` NaNs, `32.0/32` experts active) paired with **`1.363×` wallclock / `1.379×` steady step speedup (`18.97% → 26.2%` MFU)** and **`-12.68 GB` VRAM at `ckpt=none`**.
+- **ReiShI Archive & Private Checkpoint:** `EXP-0067` (`67228c28-aae1-4d29-a038-1eb472c953cf`), run `exp67-inkling2-3.76b-blackwell-mfu-10m` (`confirmed`, `M_FLOP = 1.000×`, `M_wallclock = 1.363×` vs `EXP-0057`, Integrity Auditor **`100.0 / verified`**, `40/40` consistent evals, `5` T0 kernel benchmarks, `4` precision health rows); checkpoint published privately at `OSAILABS/model1-seed-ckpt/checkpoints/inkling2-3.76b-blackwell-mfu-10m @ bf7530f6ea91`.
+
 
 
 

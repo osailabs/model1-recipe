@@ -236,6 +236,83 @@ if HAS_TRITON:
                 mask=j_mask[:, None] & i_mask[None, :],
             )
 
+    @triton.jit
+    def _polar_slice_sumsq_kernel(
+        x_ptr,
+        part_ptr,
+        mn_elems,
+        n_splits,
+        BLOCK: tl.constexpr,
+    ):
+        """Zero-FP32-alloc per-slice partial sum-of-squares for batched `[B, M, N]` BF16 tensors."""
+        pid_b = tl.program_id(0)
+        pid_s = tl.program_id(1)
+        chunk = tl.cdiv(mn_elems, n_splits)
+        start = pid_s * chunk
+        end = tl.minimum(start + chunk, mn_elems)
+        base = pid_b.to(tl.int64) * mn_elems
+        acc = tl.zeros([BLOCK], dtype=tl.float32)
+        idx = start
+        while idx < end:
+            offs = idx + tl.arange(0, BLOCK)
+            mask = offs < end
+            v = tl.load(x_ptr + base + offs.to(tl.int64), mask=mask, other=0.0).to(tl.float32)
+            acc += v * v
+            idx += BLOCK
+        tl.store(part_ptr + pid_b.to(tl.int64) * n_splits + pid_s, tl.sum(acc, axis=0))
+
+    @triton.jit
+    def _polar_scale_kernel(
+        x_ptr,
+        inv_norm_ptr,
+        out_ptr,
+        mn_elems,
+        BLOCK: tl.constexpr,
+    ):
+        """Fused BF16 per-slice normalization (`out[b] = (x[b] * inv_norm[b]).bf16`)."""
+        pid_b = tl.program_id(0)
+        pid_i = tl.program_id(1)
+        offs = pid_i * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < mn_elems
+        base = pid_b.to(tl.int64) * mn_elems
+        inv_n = tl.load(inv_norm_ptr + pid_b)
+        v = tl.load(x_ptr + base + offs.to(tl.int64), mask=mask, other=0.0).to(tl.float32)
+        tl.store(out_ptr + base + offs.to(tl.int64), (v * inv_n).to(out_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _polar_scale_transpose_kernel(
+        x_ptr,
+        inv_norm_ptr,
+        out_ptr,
+        M,
+        N,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        """Fused BF16 per-slice normalization + 2D tiled transpose (`[B, M, N] -> [B, N, M]`)."""
+        pid_b = tl.program_id(0)
+        pid_m = tl.program_id(1)
+        pid_n = tl.program_id(2)
+        rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        m_mask = rm < M
+        n_mask = rn < N
+        rm64 = rm.to(tl.int64)
+        rn64 = rn.to(tl.int64)
+        inv_n = tl.load(inv_norm_ptr + pid_b)
+        base_in = pid_b.to(tl.int64) * (M * N)
+        v = tl.load(
+            x_ptr + base_in + rm64[:, None] * N + rn64[None, :],
+            mask=m_mask[:, None] & n_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        v_s = (v * inv_n).to(out_ptr.dtype.element_ty)
+        tl.store(
+            out_ptr + base_in + rn64[:, None] * M + rm64[None, :],
+            tl.trans(v_s),
+            mask=n_mask[:, None] & m_mask[None, :],
+        )
+
 
 def symm_xxt_triton(x: Any) -> Any:
     """Blackwell upper-triangular symmetric batched Gram `X @ X^T` (~2x fewer FLOPs)."""
@@ -252,7 +329,7 @@ def symm_xxt_triton(x: Any) -> Any:
         x_c = x.contiguous()
         b_sz, m_dim, k_dim = x_c.shape
         out = torch.empty((b_sz, m_dim, m_dim), device=x_c.device, dtype=x_c.dtype)
-        block = 64 if m_dim <= 512 else 128
+        block = 64
         block_k = 64
         n_tiles = triton.cdiv(m_dim, block)
         n_upper = n_tiles * (n_tiles + 1) // 2
@@ -270,7 +347,7 @@ def symm_xxt_triton(x: Any) -> Any:
             n_tiles,
             BLOCK=block,
             BLOCK_K=block_k,
-            num_warps=8 if block >= 128 else 4,
+            num_warps=4,
             num_stages=3,
         )
         return out
@@ -292,7 +369,7 @@ def symm_poly_gram_triton(a: Any, beta: float, alpha: float) -> Any:
         a_c = a.contiguous()
         b_sz, m_dim, _ = a_c.shape
         out = torch.empty_like(a_c)
-        block = 64 if m_dim <= 512 else 128
+        block = 64
         block_k = 64
         n_tiles = triton.cdiv(m_dim, block)
         n_upper = n_tiles * (n_tiles + 1) // 2
@@ -311,7 +388,7 @@ def symm_poly_gram_triton(a: Any, beta: float, alpha: float) -> Any:
             float(alpha),
             BLOCK=block,
             BLOCK_K=block_k,
-            num_warps=8 if block >= 128 else 4,
+            num_warps=4,
             num_stages=3,
         )
         return out
@@ -323,25 +400,48 @@ def polar_express_triton(
     *,
     n_steps: int = 5,
     safety_factor: float = 1.01,
+    return_norms: bool = False,
 ) -> Any:
     """Blackwell Symmetric-Gram Polar Express orthogonalization on batched `[B, M, N]` updates."""
     if not HAS_TORCH:
         raise ImportError("PyTorch is required for polar_express_triton")
     if not (HAS_TRITON and grad_batch.is_cuda and grad_batch.ndim == 3):
-        return polar_express_torch_ref(grad_batch, n_steps=n_steps, safety_factor=safety_factor)
-    transpose = grad_batch.shape[1] > grad_batch.shape[2]
-    x = grad_batch.bfloat16()
+        out_ref = polar_express_torch_ref(grad_batch, n_steps=n_steps, safety_factor=safety_factor)
+        if return_norms:
+            norms = grad_batch.float().pow(2).sum(dim=(1, 2), keepdim=True).sqrt()
+            return out_ref, norms
+        return out_ref
+    x_in = grad_batch.bfloat16().contiguous()
+    b_sz, m_dim, n_dim = int(x_in.shape[0]), int(x_in.shape[1]), int(x_in.shape[2])
+    mn = m_dim * n_dim
+    transpose = m_dim > n_dim
+
+    # Zero-FP32-alloc per-slice Frobenius norm + fused scale (& optional transpose)!
+    n_splits = max(1, min(64, triton.cdiv(mn, 16384)))
+    part = torch.empty((b_sz, n_splits), device=x_in.device, dtype=torch.float32)
+    _polar_slice_sumsq_kernel[(b_sz, n_splits)](x_in, part, mn, n_splits, BLOCK=1024, num_warps=4)
+    raw_norms = part.sum(dim=1).sqrt()  # [B] FP32
+    inv_norms = (1.0 / (raw_norms.clamp_min(1e-7) * float(safety_factor))).contiguous()
+
     if transpose:
-        x = x.transpose(1, 2).contiguous()
-    norms = x.float().pow(2).sum(dim=(1, 2), keepdim=True).sqrt().clamp_min(1e-7)
-    x = (x.float() / (norms * float(safety_factor))).bfloat16()
+        x = torch.empty((b_sz, n_dim, m_dim), device=x_in.device, dtype=torch.bfloat16)
+        _polar_scale_transpose_kernel[(b_sz, triton.cdiv(m_dim, 64), triton.cdiv(n_dim, 64))](
+            x_in, inv_norms, x, m_dim, n_dim, BLOCK_M=64, BLOCK_N=64, num_warps=4
+        )
+    else:
+        x = torch.empty_like(x_in)
+        _polar_scale_kernel[(b_sz, triton.cdiv(mn, 1024))](x_in, inv_norms, x, mn, BLOCK=1024, num_warps=4)
+
     for a_c, b_c, c_c in polar_express_schedule(n_steps, safety_factor=safety_factor):
         a = symm_xxt_triton(x)
         b = symm_poly_gram_triton(a, b_c, c_c)
         x = torch.baddbmm(x, b, x, beta=a_c, alpha=1.0)
     if transpose:
         x = x.transpose(1, 2).contiguous()
-    return x.to(grad_batch.dtype)
+    out = x if x.dtype == grad_batch.dtype else x.to(grad_batch.dtype)
+    if return_norms:
+        return out, raw_norms.view(b_sz, 1, 1)
+    return out
 
 
 if HAS_TRITON:

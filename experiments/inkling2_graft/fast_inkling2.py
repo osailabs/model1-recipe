@@ -238,6 +238,87 @@ if HAS_TRITON:
         w_i32 = (w_new.to(tl.int32, bitcast=True) + rw_u16) & (-65536)
         tl.store(p_ptr + offs, w_i32.to(tl.float32, bitcast=True).to(tl.bfloat16), mask=mask)
 
+    @triton.jit
+    def _normuon_row_ema_sumsq_kernel(
+        o_ptr,
+        vr_ptr,
+        rnsq_ptr,
+        M_s,
+        N_s,
+        b2,
+        one_m_b2,
+        inv_bc2,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        """Zero-allocation NorMuon per-row EMA update + normalized row-mean-square (`[B_s, M_s]`)."""
+        pid_b = tl.program_id(0)
+        pid_m = tl.program_id(1)
+        rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        m_mask = rm < M_s
+        base_o = pid_b.to(tl.int64) * (M_s * N_s) + rm.to(tl.int64)[:, None] * N_s
+
+        acc = tl.zeros([BLOCK_M], dtype=tl.float32)
+        for n0 in range(0, N_s, BLOCK_N):
+            rn = n0 + tl.arange(0, BLOCK_N)
+            n_mask = rn < N_s
+            o = tl.load(
+                o_ptr + base_o + rn.to(tl.int64)[None, :],
+                mask=m_mask[:, None] & n_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            acc += tl.sum(o * o, axis=1)
+
+        row_sq = acc * (1.0 / N_s)
+        vr_off = pid_b.to(tl.int64) * M_s + rm.to(tl.int64)
+        vr_old = tl.load(vr_ptr + vr_off, mask=m_mask, other=0.0)
+        vr_new = vr_old * b2 + row_sq * one_m_b2
+        tl.store(vr_ptr + vr_off, vr_new, mask=m_mask)
+        v_hat = tl.maximum(vr_new * inv_bc2, 1e-12)
+        tl.store(rnsq_ptr + vr_off, row_sq / v_hat, mask=m_mask)
+
+    @triton.jit
+    def _normuon_fused_apply_sr_kernel(
+        p_ptr,
+        o_ptr,
+        vr_ptr,
+        sscale_ptr,
+        M_s,
+        N_s,
+        n_elem,
+        lr,
+        wd,
+        inv_bc2,
+        seed_w,
+        CAUTIOUS_WD: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        """Single-pass fused NorMuon row-scale + RMS match + CautiousWD + Philox SR BF16 store."""
+        pid = tl.program_id(0)
+        offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elem
+
+        mn = M_s * N_s
+        b_idx = offs // mn
+        rem = offs - b_idx * mn
+        r_idx = rem // N_s
+
+        p_f = tl.load(p_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        o_f = tl.load(o_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        vr = tl.load(vr_ptr + b_idx * M_s + r_idx, mask=mask, other=1.0)
+        sc = tl.load(sscale_ptr + b_idx, mask=mask, other=0.0)
+
+        u_f = o_f * tl.rsqrt(tl.maximum(vr * inv_bc2, 1e-12)) * sc
+        if CAUTIOUS_WD:
+            wd_term = tl.where(u_f * p_f > 0.0, wd * p_f, 0.0)
+            w_new = p_f - lr * (u_f + wd_term)
+        else:
+            w_new = p_f * (1.0 - lr * wd) - lr * u_f
+
+        rw_u16 = tl.randint(seed_w, offs.to(tl.uint32)).to(tl.int32) & 0xFFFF
+        w_i32 = (w_new.to(tl.int32, bitcast=True) + rw_u16) & (-65536)
+        tl.store(p_ptr + offs, w_i32.to(tl.float32, bitcast=True).to(tl.bfloat16), mask=mask)
+
 
 def _copy_fp32_to_bf16_sr_ref_(dst_bf16: torch.Tensor, src_fp32: torch.Tensor) -> None:
     x_i32 = src_fp32.view(torch.int32)
@@ -675,31 +756,60 @@ class FusedPolarExpressNorMuonSR:
             ) -> None:
                 st_i = self.muon_state[id(p_tensor)]
                 vr = st_i["v_row"]  # [B_s, M_s] FP32
-                of = orth_3d.float()  # [B_s, M_s, N_s]
-                row_sq = of.square().mean(dim=-1)
-                vr.mul_(b2).add_(row_sq, alpha=one_m_b2)
-                v_hat = (vr * inv_bc2).clamp_min(1e-12)
-                o_nor = of * torch.rsqrt(v_hat).unsqueeze(-1)
-                slice_rms = o_nor.square().mean(dim=(-2, -1), keepdim=True).sqrt().clamp_min(1e-8)
-                active = (raw_norms > 1e-9).to(torch.float32)
-                upd = (o_nor * ((self.rms_target / slice_rms) * active)).reshape_as(p_tensor).contiguous()
-
                 seed_w = ((self._seed + self.step_num * 1000003 + idx_i * 9176) ^ 0x5A5A5A5A) & 0x7FFFFFFF
-                if use_triton and p_tensor.is_cuda and p_tensor.is_contiguous():
+
+                if (
+                    use_triton
+                    and p_tensor.is_cuda
+                    and p_tensor.is_contiguous()
+                    and orth_3d.dtype == torch.bfloat16
+                ):
+                    o_c = orth_3d.contiguous()
+                    b_s, m_s, n_s = int(o_c.shape[0]), int(o_c.shape[1]), int(o_c.shape[2])
+                    rnsq = torch.empty((b_s, m_s), device=p_tensor.device, dtype=torch.float32)
+                    _normuon_row_ema_sumsq_kernel[(b_s, triton.cdiv(m_s, 16))](
+                        o_c,
+                        vr,
+                        rnsq,
+                        m_s,
+                        n_s,
+                        b2,
+                        one_m_b2,
+                        inv_bc2,
+                        BLOCK_M=16,
+                        BLOCK_N=128,
+                        num_warps=4,
+                    )
+                    slice_rms = rnsq.mean(dim=-1).sqrt().clamp_min(1e-8)
+                    active = (raw_norms.reshape(-1) > 1e-9).to(torch.float32)
+                    sscale = ((self.rms_target / slice_rms) * active).contiguous()
                     n_el = int(p_tensor.numel())
                     block = 1024
-                    _cautious_wd_sr_apply_kernel[(triton.cdiv(n_el, block),)](
+                    _normuon_fused_apply_sr_kernel[(triton.cdiv(n_el, block),)](
                         p_tensor.data,
-                        upd,
+                        o_c,
+                        vr,
+                        sscale,
+                        m_s,
+                        n_s,
                         n_el,
                         lr_val,
                         wd_val,
+                        inv_bc2,
                         seed_w,
                         CAUTIOUS_WD=self.cautious_wd,
                         BLOCK=block,
                         num_warps=4,
                     )
                 else:
+                    of = orth_3d.float()  # [B_s, M_s, N_s]
+                    row_sq = of.square().mean(dim=-1)
+                    vr.mul_(b2).add_(row_sq, alpha=one_m_b2)
+                    v_hat = (vr * inv_bc2).clamp_min(1e-12)
+                    o_nor = of * torch.rsqrt(v_hat).unsqueeze(-1)
+                    slice_rms = o_nor.square().mean(dim=(-2, -1), keepdim=True).sqrt().clamp_min(1e-8)
+                    active = (raw_norms > 1e-9).to(torch.float32)
+                    upd = (o_nor * ((self.rms_target / slice_rms) * active)).reshape_as(p_tensor).contiguous()
                     w_f = p_tensor.float()
                     if wd_val > 0.0:
                         if self.cautious_wd:
@@ -715,13 +825,14 @@ class FusedPolarExpressNorMuonSR:
                 buf = _make_nesterov_buf(p, idx_i)
                 e_cnt, m_raw, n_raw = int(p.shape[0]), int(p.shape[1]), int(p.shape[2])
                 buf_3d = buf.view(e_cnt * 2, m_raw // 2, n_raw) if split_gu else buf
-                raw_norms = buf_3d.float().pow(2).sum(dim=(1, 2), keepdim=True).sqrt()
-                orth = polar_express_triton(buf_3d, n_steps=self.ns_steps, safety_factor=1.01)
+                orth, raw_norms = polar_express_triton(
+                    buf_3d, n_steps=self.ns_steps, safety_factor=1.01, return_norms=True
+                )
                 _apply_normuon_update(p, orth, raw_norms, idx_i, lr, wd)
 
-            # 2. Process 2D dense hidden matrices in small shape-matched batches (chunk=4 keeps scratch <60 MB!)
+            # 2. Process 2D dense hidden matrices in shape-matched batches
             for (m_raw, n_raw, split_gu), items in dense_buckets.items():
-                chunk_sz = 4 if max(m_raw, n_raw) >= 1536 else 16
+                chunk_sz = 8 if max(m_raw, n_raw) >= 1536 else 24
                 for c0 in range(0, len(items), chunk_sz):
                     sub = items[c0 : c0 + chunk_sz]
                     bufs = []
@@ -729,8 +840,9 @@ class FusedPolarExpressNorMuonSR:
                         b_i = _make_nesterov_buf(p, idx_i)
                         bufs.append(b_i.view(2, m_raw // 2, n_raw) if split_gu else b_i.unsqueeze(0))
                     stacked = torch.cat(bufs, dim=0)  # [K_sub, M_s, N_s]
-                    raw_norms = stacked.float().pow(2).sum(dim=(1, 2), keepdim=True).sqrt()
-                    orth_all = polar_express_triton(stacked, n_steps=self.ns_steps, safety_factor=1.01)
+                    orth_all, raw_norms = polar_express_triton(
+                        stacked, n_steps=self.ns_steps, safety_factor=1.01, return_norms=True
+                    )
                     step_b = 2 if split_gu else 1
                     for j, (idx_i, p) in enumerate(sub):
                         s0 = j * step_b
@@ -822,16 +934,10 @@ def _fast_block_attn_res(
     partial: torch.Tensor,
     query: torch.Tensor,
 ) -> tuple[torch.Tensor, ...]:
-    """Exact BlockAttentionResidual reusing pre-normalized `block_states` (`[B, T, S, D]` in `normed_blocks.dtype`)."""
-    kd = normed_blocks.dtype
-    p_norm = _unweighted_rmsnorm(partial, out_dtype=kd).unsqueeze(-2)  # [B, T, 1, D]
-    k = torch.cat([normed_blocks, p_norm], dim=-2)  # [B, T, S+1, D]
-    d = k.shape[-1]
-    q = query.to(dtype=kd).view(-1, d)  # [Q, D]
-    scores = torch.einsum("btsd,qd->btqs", k, q).float() * (d**-0.5)
-    w = F.softmax(scores, dim=-1).to(dtype=kd)
-    out = torch.einsum("btqs,btsd->btqd", w, k)
-    return out.unbind(-2)
+    """Zero-cat Blackwell Triton BlockAttentionResidual (saves ~7.1 GB VRAM & ~4.5x faster than Inductor!)."""
+    from model1.kernels.triton import multi_query_block_attn_res_triton
+
+    return multi_query_block_attn_res_triton(normed_blocks, partial, query).unbind(-2)
 
 
 def _fast_message_attn_res(
@@ -839,30 +945,17 @@ def _fast_message_attn_res(
     prev_hidden: torch.Tensor,
     query_row: torch.Tensor,
 ) -> torch.Tensor:
-    """Exact MessageAttentionResidual reusing pre-normalized `previous_block_states`."""
-    kd = normed_prev_blocks.dtype
-    p_norm = _unweighted_rmsnorm(prev_hidden, out_dtype=kd).unsqueeze(-2)
-    k = torch.cat([normed_prev_blocks, p_norm], dim=-2)
-    d = k.shape[-1]
-    q = query_row.to(dtype=kd)  # [4, D]
-    scores = torch.einsum("btsd,qd->btqs", k, q).float() * (d**-0.5)
-    w = F.softmax(scores, dim=-1).to(dtype=kd)
-    return torch.einsum("btqs,btsd->btqd", w, k)
+    """Zero-cat Blackwell Triton MessageAttentionResidual (kills wmma 16x16 & gemv2N fallbacks!)."""
+    from model1.kernels.triton import multi_query_block_attn_res_triton
+
+    return multi_query_block_attn_res_triton(normed_prev_blocks, prev_hidden, query_row)
 
 
 def _fast_short_conv_4tap(hidden_states: torch.Tensor, conv_weight: torch.Tensor) -> torch.Tensor:
-    """Exact 4-tap causal depthwise conv + residual / sqrt(5) directly in `[B, T, C]` (zero transpose)."""
-    input_dtype = hidden_states.dtype
-    hs = hidden_states.float()
-    w = conv_weight.float()  # [C, 1, 4]
-    xp = F.pad(hs, (0, 0, 3, 0))
-    y = (
-        xp[:, 3:, :] * w[:, 0, 3]
-        + xp[:, 2:-1, :] * w[:, 0, 2]
-        + xp[:, 1:-2, :] * w[:, 0, 1]
-        + xp[:, :-3, :] * w[:, 0, 0]
-    )
-    return ((y + hs) * (5.0**-0.5)).to(dtype=input_dtype)
+    """Zero-padding Blackwell Triton 4-tap causal depthwise conv + residual / sqrt(5) (saves 5.25 GB VRAM!)."""
+    from model1.kernels.triton import short_conv_4tap_triton
+
+    return short_conv_4tap_triton(hidden_states, conv_weight)
 
 
 def _fast_dyn_short_conv_4tap(
@@ -892,31 +985,38 @@ def _fast_dyn_short_conv_4tap(
 
 def _fast_message_gate(
     gate_mod: nn.Module,
-    h_f32: torch.Tensor,
-    h_norm_f32: torch.Tensor,
-    msg_f32: torch.Tensor,
+    h: torch.Tensor,
+    h_norm: torch.Tensor,
+    msg: torch.Tensor,
 ) -> torch.Tensor:
-    """Exact Inkling2LoopMessageGate reusing pre-normalized `h_norm_f32`."""
-    m_norm = _unweighted_rmsnorm_f32(msg_f32)
-    cat_in = torch.cat([h_norm_f32, m_norm], dim=-1).to(gate_mod.down_proj.weight.dtype)
-    gh = gate_mod.down_proj(cat_in).float()
+    """Zero-cat BF16 Inkling2LoopMessageGate (avoids [B*T, 2D] concat & FP32 copies -> saves ~10.5 GB VRAM!)."""
+    w_down = gate_mod.down_proj.weight
+    w_dt = w_down.dtype
+    d_model = h_norm.shape[-1]
+    m_norm = _unweighted_rmsnorm(msg, out_dtype=w_dt)
+    gh = (F.linear(h_norm.to(w_dt), w_down[:, :d_model]) + F.linear(m_norm, w_down[:, d_model:])).float()
     fg = torch.tanh(gate_mod.forget_gate_proj(gh))
     mg = torch.tanh(gate_mod.message_gate_proj(gh))
-    return (1.0 - fg) * h_f32 + mg * msg_f32
+    return ((1.0 - fg) * h.float() + mg * msg.float()).to(h.dtype)
 
 
-def _fast_linear(x: torch.Tensor, lin: nn.Linear, use_fp8: bool) -> torch.Tensor:
+def _fast_linear(
+    x: torch.Tensor,
+    lin: nn.Linear,
+    use_fp8: bool,
+    cached_w: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor:
     if (
         use_fp8
         and x.is_cuda
         and x.dtype == torch.bfloat16
         and lin.weight.dtype == torch.bfloat16
-        and lin.in_features >= 2048
-        and lin.out_features >= 2048
+        and min(lin.in_features, lin.out_features) >= 384
+        and max(lin.in_features, lin.out_features) >= 2048
     ):
         from model1.kernels.triton import fp8_linear_triton
 
-        return fp8_linear_triton(x, lin.weight, bias=lin.bias)
+        return fp8_linear_triton(x, lin.weight, bias=lin.bias, cached_w=cached_w)
     return F.linear(x, lin.weight, lin.bias)
 
 
@@ -930,6 +1030,8 @@ def _fast_self_attn(
     *,
     is_full: bool,
     use_fp8: bool,
+    use_fast_rpb_attn: bool = False,
+    fp8_w: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
     ekv_k: torch.Tensor | None = None,
     ekv_v: torch.Tensor | None = None,
     ekv_scale_k: torch.Tensor | None = None,
@@ -938,14 +1040,44 @@ def _fast_self_attn(
     reused_v_ctx: torch.Tensor | None = None,
     ekv_p2_stage: nn.Module | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Exact Inkling2Loop{Sliding,Full}Attention + optional Engram-TALA KV cache sharing."""
+    """Exact Inkling2Loop{Sliding,Full}Attention + optional Engram-TALA & Zero-Atomic Flash-RPB-Sink."""
     bsz, seq_len, _ = q_in.shape
     head_dim = int(attn.head_dim)
     num_heads = int(attn.num_heads)
     n_kv = int(attn.num_key_value_heads)
+    fw = fp8_w or {}
 
-    # Q projection + norm
-    q = _fast_linear(q_in, attn.q_proj.linear, use_fp8).view(bsz, seq_len, num_heads, head_dim)
+    # Q, K, V, O_gate projections: fuse 4-way QKV+Og (sliding non-msg) or 2-way Q+Og (all other layers!)
+    same_qkv = (k_in is q_in) and (v_in is q_in) and (reused_k_ctx is None) and (reused_v_ctx is None)
+    o_gate_raw: torch.Tensor | None = None
+    if use_fp8 and same_qkv and ("qkvg" in fw):
+        from model1.kernels.triton import fp8_linear_qkvg_triton
+
+        q_lin, k_lin, v_lin, o_gate_raw = fp8_linear_qkvg_triton(
+            q_in,
+            attn.q_proj.linear.weight,
+            attn.k_proj.linear.weight,
+            attn.v_proj.linear.weight,
+            attn.o_proj.gate_proj.weight,
+            cached_w=fw["qkvg"],
+        )
+    elif use_fp8 and ("qog" in fw):
+        from model1.kernels.triton import fp8_linear_pair_triton
+
+        q_lin, o_gate_raw = fp8_linear_pair_triton(
+            q_in,
+            attn.q_proj.linear.weight,
+            attn.o_proj.gate_proj.weight,
+            cached_w=fw["qog"],
+        )
+        k_lin = None
+        v_lin = None
+    else:
+        q_lin = _fast_linear(q_in, attn.q_proj.linear, use_fp8, fw.get("q"))
+        k_lin = None
+        v_lin = None
+
+    q = q_lin.view(bsz, seq_len, num_heads, head_dim)
     q = attn.q_proj.norm(q, position_ids).transpose(1, 2)
 
     # K projection + 4-tap sconv (or Pass-1 reuse!) + optional Engram-KV + Stage residual + L2Clip
@@ -953,7 +1085,7 @@ def _fast_self_attn(
         k_ctx = reused_k_ctx
     else:
         assert k_in is not None
-        k_ctx = _fast_linear(k_in, attn.k_proj.linear, use_fp8)
+        k_ctx = k_lin if k_lin is not None else _fast_linear(k_in, attn.k_proj.linear, use_fp8, fw.get("k"))
         if is_full:
             k_ctx = _fast_dyn_short_conv_4tap(
                 k_ctx, k_in, attn.k_proj.sconv.static_weight, attn.k_proj.sconv.weight_proj, n_kv
@@ -975,7 +1107,7 @@ def _fast_self_attn(
         v_ctx = reused_v_ctx
     else:
         assert v_in is not None
-        v_ctx = _fast_linear(v_in, attn.v_proj.linear, use_fp8)
+        v_ctx = v_lin if v_lin is not None else _fast_linear(v_in, attn.v_proj.linear, use_fp8, fw.get("v"))
         if is_full:
             v_ctx = _fast_dyn_short_conv_4tap(
                 v_ctx, v_in, attn.v_proj.sconv.static_weight, attn.v_proj.sconv.weight_proj, n_kv
@@ -992,36 +1124,43 @@ def _fast_self_attn(
         v_h = v_h + ekv_p2_stage.forward_v(q_in).view(bsz, seq_len, n_kv, head_dim)
     v = attn.v_proj.norm(v_h).transpose(1, 2)
 
-    # Relative position bias logits [B, H, T, rel_extent] directly indexed in FlexAttention score_mod!
-    # Transpose tiny [B, T, H, 16] BEFORE matmul (avoids transposing 201 MB [B, T, H, 1024] after!).
+    # Relative position bias features [B, H, T, 16] + Attention + Sink gate
     rpb = attn.relative_position_bias
     rs = rpb.linear(q_in).view(bsz, seq_len, num_heads, -1)
-    rs = rpb.norm(rs, position_ids)
-    rel_logits = rs.transpose(1, 2) @ rpb.proj
-    max_d = int(rel_logits.shape[-1]) - 1
-
-    def smod(score: torch.Tensor, b: Any, h: Any, q_idx: Any, kv_idx: Any) -> torch.Tensor:
-        dist = (q_idx - kv_idx).clamp(0, max_d)
-        return score + rel_logits[b, h, q_idx, dist]
-
-    out, lse = flex_attention(
-        q,
-        k,
-        v,
-        score_mod=smod,
-        block_mask=block_mask,
-        scale=float(attn.scaling),
-        enable_gqa=True,
-        return_lse=True,
-    )
+    rs = rpb.norm(rs, position_ids).transpose(1, 2)
     sinks = attn.sink_proj(q_in).transpose(1, 2)  # [B, H, T]
-    gate = torch.sigmoid(lse.float() - sinks.float()).unsqueeze(-1)
-    out = (out.float() * gate).to(q.dtype).transpose(1, 2).reshape(bsz, seq_len, -1)
 
-    # Gated output projection
-    o_gate = torch.sigmoid(_fast_linear(q_in, attn.o_proj.gate_proj, use_fp8).float())
+    if use_fast_rpb_attn:
+        from model1.kernels.triton import flash_rpb_sink_triton
+
+        out_h, _lse = flash_rpb_sink_triton(q, k, v, rs, rpb.proj, sinks, sm_scale=float(attn.scaling))
+        out = out_h.transpose(1, 2).reshape(bsz, seq_len, -1)
+    else:
+        rel_logits = rs @ rpb.proj
+        max_d = int(rel_logits.shape[-1]) - 1
+
+        def smod(score: torch.Tensor, b: Any, h: Any, q_idx: Any, kv_idx: Any) -> torch.Tensor:
+            dist = (q_idx - kv_idx).clamp(0, max_d)
+            return score + rel_logits[b, h, q_idx, dist]
+
+        out_h, lse = flex_attention(
+            q,
+            k,
+            v,
+            score_mod=smod,
+            block_mask=block_mask,
+            scale=float(attn.scaling),
+            enable_gqa=True,
+            return_lse=True,
+        )
+        gate = torch.sigmoid(lse.float() - sinks.float()).unsqueeze(-1)
+        out = (out_h.float() * gate).to(q.dtype).transpose(1, 2).reshape(bsz, seq_len, -1)
+
+    # Gated output projection (reusing fused o_gate_raw when computed alongside Q!)
+    og_pre = o_gate_raw if o_gate_raw is not None else _fast_linear(q_in, attn.o_proj.gate_proj, use_fp8, fw.get("og"))
+    o_gate = torch.sigmoid(og_pre.float())
     out = (out.float() * o_gate).to(out.dtype)
-    return _fast_linear(out, attn.o_proj.linear, use_fp8), k_ctx, v_ctx
+    return _fast_linear(out, attn.o_proj.linear, use_fp8, fw.get("o")), k_ctx, v_ctx
 
 
 def _fast_moe_with_hub(
@@ -1031,10 +1170,13 @@ def _fast_moe_with_hub(
     shared_hub: nn.Module | None,
     *,
     use_fp8: bool,
+    use_fp8_moe: bool = False,
+    fp8_w: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact Inkling2LoopSparseMoeBlock + LoopMoEPassBias + SharedSwiGLUHub returning `(out, selected_experts)`."""
     bsz, seq_len, hidden_dim = hidden_states.shape
     hs_flat = hidden_states.reshape(-1, hidden_dim)
+    fw = fp8_w or {}
 
     # Router in FP32 with optional pass_bias
     gate = mlp.gate
@@ -1046,8 +1188,12 @@ def _fast_moe_with_hub(
     weights = scores.gather(1, indices)
     weights = (weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)) * gate.routed_scaling_factor
 
-    # Zero-host-sync Blackwell Triton Grouped GEMM + Zero-Atomic Fused Top-K Unpermute!
-    from model1.kernels.triton import grouped_gemm_triton, moe_topk_unpermute_triton
+    # Zero-host-sync Blackwell Triton Grouped GEMM (Fused Top-K Gather + sm_120 FP8!) + Zero-Atomic Top-K Unpermute!
+    from model1.kernels.triton import (
+        grouped_gemm_gather_triton,
+        grouped_gemm_triton,
+        moe_topk_unpermute_triton,
+    )
 
     experts = mlp.experts
     num_tokens = hs_flat.size(0)
@@ -1055,16 +1201,22 @@ def _fast_moe_with_hub(
     expert_ids = indices.reshape(-1)
 
     expert_ids_g, perm = torch.sort(expert_ids)
-    x_g = hs_flat[perm // num_top_k]
+    gather_idx = perm // num_top_k
+    inv_perm = torch.empty_like(perm)
+    inv_perm[perm] = torch.arange(perm.size(0), device=perm.device)
+    inv_perm_2d = inv_perm.view(num_tokens, num_top_k)
 
     tokens_per_expert = torch.histc(expert_ids_g.int(), bins=experts.num_experts, min=0, max=experts.num_experts - 1)
     offsets = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
 
-    proj_out = grouped_gemm_triton(
-        x_g.to(experts.gate_up_proj.dtype),
+    proj_out = grouped_gemm_gather_triton(
+        hs_flat.to(experts.gate_up_proj.dtype),
+        gather_idx,
+        inv_perm_2d,
         experts.gate_up_proj.transpose(-2, -1),
         offsets,
-        use_fp8=False,
+        use_fp8=use_fp8_moe,
+        cached_w=fw.get("moe_gu"),
     )
     gate_part, up_part = proj_out.chunk(2, dim=-1)
     act_out = experts.act_fn(gate_part, up_part)
@@ -1072,23 +1224,22 @@ def _fast_moe_with_hub(
         act_out.to(experts.down_proj.dtype),
         experts.down_proj.transpose(-2, -1),
         offsets,
-        use_fp8=False,
+        use_fp8=use_fp8_moe,
+        cached_w=fw.get("moe_down"),
     )
 
-    inv_perm = torch.empty_like(perm)
-    inv_perm[perm] = torch.arange(perm.size(0), device=perm.device)
     routed = moe_topk_unpermute_triton(
         down_out,
         weights.float(),
         perm,
-        inv_perm.view(num_tokens, num_top_k),
+        inv_perm_2d,
     ).to(hidden_states.dtype)
     routed = routed.view(bsz, seq_len, hidden_dim)
 
     if shared_hub is not None:
-        gu = _fast_linear(hidden_states, shared_hub.gate_up, use_fp8)
+        gu = _fast_linear(hidden_states, shared_hub.gate_up, use_fp8, fw.get("hub_gu"))
         hg, hu = gu.chunk(2, dim=-1)
-        hub_out = _fast_linear(F.silu(hg) * hu, shared_hub.down, use_fp8)
+        hub_out = _fast_linear(F.silu(hg) * hu, shared_hub.down, use_fp8, fw.get("hub_down"))
         routed = routed + hub_out
 
     return routed, tokens_per_expert
@@ -1108,6 +1259,9 @@ class _CompiledLayerBlock(nn.Module):
         engram_ple: nn.Module | None = None,
         ekv_p2_stage: nn.Module | None = None,
         use_fp8: bool = False,
+        use_fp8_moe: bool = False,
+        use_fast_rpb_attn: bool = False,
+        fp8_w: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
     ) -> None:
         super().__init__()
         self.layer = layer
@@ -1118,6 +1272,9 @@ class _CompiledLayerBlock(nn.Module):
         self.engram_ple = engram_ple
         self.ekv_p2_stage = ekv_p2_stage
         self.use_fp8 = use_fp8
+        self.use_fp8_moe = use_fp8_moe
+        self.use_fast_rpb_attn = use_fast_rpb_attn
+        self.fp8_w = fp8_w or {}
 
     def forward(
         self,
@@ -1170,26 +1327,22 @@ class _CompiledLayerBlock(nn.Module):
             messages = _fast_message_attn_res(normed_prev_blocks, prev_hidden, msg_query_row)
             q_msg, k_msg, v_msg, mlp_msg = messages.unbind(-2)
             if self.is_full:
-                q_f = q_h.float()
-                q_h = _fast_message_gate(layer.q_message_gate, q_f, _unweighted_rmsnorm_f32(q_f), q_msg)
+                q_h = _fast_message_gate(layer.q_message_gate, q_h, _unweighted_rmsnorm(q_h, out_dtype=dtype), q_msg)
                 q_in = layer.q_input_layernorm(q_h).to(dtype)
                 if reused_k_ctx is None:
-                    k_f = k_h.float()
-                    v_f = v_h.float()
-                    k_h = _fast_message_gate(layer.k_message_gate, k_f, _unweighted_rmsnorm_f32(k_f), k_msg)
-                    v_h = _fast_message_gate(layer.v_message_gate, v_f, _unweighted_rmsnorm_f32(v_f), v_msg)
+                    k_h = _fast_message_gate(layer.k_message_gate, k_h, _unweighted_rmsnorm(k_h, out_dtype=dtype), k_msg)
+                    v_h = _fast_message_gate(layer.v_message_gate, v_h, _unweighted_rmsnorm(v_h, out_dtype=dtype), v_msg)
                     k_in = layer.k_input_layernorm(k_h).to(dtype)
                     v_in = layer.v_input_layernorm(v_h).to(dtype)
                 else:
                     k_in = None
                     v_in = None
             else:
-                a_f = attn_in.float()
-                a_n = _unweighted_rmsnorm_f32(a_f)
-                q_in = layer.input_layernorm(_fast_message_gate(layer.q_message_gate, a_f, a_n, q_msg)).to(dtype)
+                a_n = _unweighted_rmsnorm(attn_in, out_dtype=dtype)
+                q_in = layer.input_layernorm(_fast_message_gate(layer.q_message_gate, attn_in, a_n, q_msg)).to(dtype)
                 if reused_k_ctx is None:
-                    k_in = layer.input_layernorm(_fast_message_gate(layer.k_message_gate, a_f, a_n, k_msg)).to(dtype)
-                    v_in = layer.input_layernorm(_fast_message_gate(layer.v_message_gate, a_f, a_n, v_msg)).to(dtype)
+                    k_in = layer.input_layernorm(_fast_message_gate(layer.k_message_gate, attn_in, a_n, k_msg)).to(dtype)
+                    v_in = layer.input_layernorm(_fast_message_gate(layer.v_message_gate, attn_in, a_n, v_msg)).to(dtype)
                 else:
                     k_in = None
                     v_in = None
@@ -1211,6 +1364,8 @@ class _CompiledLayerBlock(nn.Module):
             block_mask,
             is_full=self.is_full,
             use_fp8=self.use_fp8,
+            use_fast_rpb_attn=self.use_fast_rpb_attn,
+            fp8_w=self.fp8_w,
             ekv_k=ekv_k,
             ekv_v=ekv_v,
             ekv_scale_k=ekv_scale_k,
@@ -1221,22 +1376,21 @@ class _CompiledLayerBlock(nn.Module):
         )
         attn_out = _fast_short_conv_4tap(attn_out, layer.post_attention_convolution.conv1d.weight)
 
-        # 4. Residual update & block boundary handling
-        residual = h_cur = attn_out.float()
+        # 4. Residual update & block boundary handling (keep residual in BF16 -> avoids 184 FP32 copies!)
         if layer.is_block_boundary:
+            residual = attn_out
             nb_for_mlp = torch.cat(
                 [normed_block_states, _unweighted_rmsnorm(block_residual, out_dtype=normed_block_states.dtype).unsqueeze(-2)],
                 dim=-2,
             )
         else:
-            residual = h_cur = block_residual.float() + h_cur
+            residual = (block_residual.float() + attn_out.float()).to(dtype)
             nb_for_mlp = normed_block_states
 
         # 5. Pre-MLP BlockAttentionResidual + optional MLP MessageGate
-        mlp_h = _fast_block_attn_res(nb_for_mlp, h_cur, layer.mlp_input.query)[0]
+        mlp_h = _fast_block_attn_res(nb_for_mlp, residual, layer.mlp_input.query)[0]
         if mlp_msg is not None:
-            mh_f = mlp_h.float()
-            mlp_h = _fast_message_gate(layer.mlp_message_gate, mh_f, _unweighted_rmsnorm_f32(mh_f), mlp_msg)
+            mlp_h = _fast_message_gate(layer.mlp_message_gate, mlp_h, _unweighted_rmsnorm(mlp_h, out_dtype=dtype), mlp_msg)
 
         # 6. Sparse MoE + SharedSwiGLUHub + post_mlp_convolution
         mlp_in = layer.post_attention_layernorm(mlp_h).to(dtype)
@@ -1246,9 +1400,11 @@ class _CompiledLayerBlock(nn.Module):
             pass_bias,
             self.shared_hub,
             use_fp8=self.use_fp8,
+            use_fp8_moe=self.use_fp8_moe,
+            fp8_w=self.fp8_w,
         )
         mlp_out = _fast_short_conv_4tap(mlp_out, layer.post_mlp_convolution.conv1d.weight)
-        out = (residual + mlp_out.float()).to(dtype)
+        out = (residual.float() + mlp_out.float()).to(dtype)
 
         # 7. Post-layer OSAI Grafts: Engram + PLE + Engram-PLE + X0 (exact same order as hook!)
         if self.engram is not None and h_bi is not None and h_tri is not None and h_skip is not None:
@@ -1298,6 +1454,9 @@ class FastGraftedInkling2Engine:
         ckpt_mode: str = "hybrid",
         ckpt_fraction: float = 0.35,
         use_fp8_linear: bool = False,
+        use_fp8_moe: bool = False,
+        use_fast_rpb_attn: bool = False,
+        cache_fp8_weights: bool = True,
         router_bias_gamma: float = 1e-3,
     ) -> None:
         self.model = model
@@ -1308,6 +1467,9 @@ class FastGraftedInkling2Engine:
         self.ckpt_mode = str(ckpt_mode)
         self.ckpt_fraction = float(ckpt_fraction)
         self.use_fp8_linear = bool(use_fp8_linear)
+        self.use_fp8_moe = bool(use_fp8_moe)
+        self.use_fast_rpb_attn = bool(use_fast_rpb_attn)
+        self.cache_fp8_weights = bool(cache_fp8_weights)
         self.router_bias_gamma = float(router_bias_gamma)
 
         self.device = next(model.parameters()).device
@@ -1317,6 +1479,67 @@ class FastGraftedInkling2Engine:
         self.core_e = int(self.cfg.loop_layer_index_end)
         self.n_passes = int(self.cfg.loop_num_passes)
         self.total_eff_layers = self.n_layers + (self.n_passes - 1) * (self.core_e - self.core_s)
+
+        # Static step-cached FP8 weight buffers (updated in-place once per opt.step() -> 24x core amortization, 0 recompiles!)
+        self._fp8_cache_specs: list[
+            tuple[str, Any, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]
+        ] = []
+        self._layer_fp8_w: list[dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]] = []
+        if self.cache_fp8_weights and (self.use_fp8_linear or self.use_fp8_moe) and self.device.type == "cuda":
+            from model1.kernels.triton import (
+                quantize_moe_weight_fp8_pair,
+                quantize_weight_fp8_cat_pair,
+                quantize_weight_fp8_pair,
+            )
+
+            for li in range(self.n_layers):
+                layer = self.base.model.layers[li]
+                is_full_l = self.cfg.layer_types[li] != "hybrid_sliding"
+                is_core_l = self.core_s <= li < self.core_e
+                hub = model.shared_hubs[li] if self.gcfg.enable_shared_hub else None
+                fw: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+                if self.use_fp8_linear:
+                    attn_m = layer.self_attn
+                    if (not is_full_l) and (not is_core_l) and (not getattr(self.gcfg, "enable_engram_kv", False)):
+                        # Preamble/Coda sliding layers: fuse 4-way (Q, K, V, O_gate) into 1 [8192, 2304] GEMM!
+                        w_tup = (
+                            attn_m.q_proj.linear.weight,
+                            attn_m.k_proj.linear.weight,
+                            attn_m.v_proj.linear.weight,
+                            attn_m.o_proj.gate_proj.weight,
+                        )
+                        bufs = quantize_weight_fp8_cat_pair(w_tup)
+                        fw["qkvg"] = bufs
+                        self._fp8_cache_specs.append(("cat", w_tup, bufs))
+                    else:
+                        # Core & Full layers: fuse 2-way (Q, O_gate) [6144, 2304] + separate K, V!
+                        w_qog = (attn_m.q_proj.linear.weight, attn_m.o_proj.gate_proj.weight)
+                        bufs_qog = quantize_weight_fp8_cat_pair(w_qog)
+                        fw["qog"] = bufs_qog
+                        self._fp8_cache_specs.append(("cat", w_qog, bufs_qog))
+                        for key, lin in (("k", attn_m.k_proj.linear), ("v", attn_m.v_proj.linear)):
+                            bufs = quantize_weight_fp8_pair(lin.weight)
+                            fw[key] = bufs
+                            self._fp8_cache_specs.append(("lin", lin.weight, bufs))
+                    bufs_o = quantize_weight_fp8_pair(attn_m.o_proj.linear.weight)
+                    fw["o"] = bufs_o
+                    self._fp8_cache_specs.append(("lin", attn_m.o_proj.linear.weight, bufs_o))
+                    if hub is not None:
+                        for key, lin in (("hub_gu", hub.gate_up), ("hub_down", hub.down)):
+                            bufs = quantize_weight_fp8_pair(lin.weight)
+                            fw[key] = bufs
+                            self._fp8_cache_specs.append(("lin", lin.weight, bufs))
+                if self.use_fp8_moe:
+                    for key, w_p in (
+                        ("moe_gu", layer.mlp.experts.gate_up_proj),
+                        ("moe_down", layer.mlp.experts.down_proj),
+                    ):
+                        bufs = quantize_moe_weight_fp8_pair(w_p)
+                        fw[key] = bufs
+                        self._fp8_cache_specs.append(("moe", w_p, bufs))
+                self._layer_fp8_w.append(fw)
+        else:
+            self._layer_fp8_w = [{} for _ in range(self.n_layers)]
 
         # Build stateless layer wrappers (referencing exact existing modules/parameters!)
         self._blocks: list[Any] = []
@@ -1342,6 +1565,9 @@ class FastGraftedInkling2Engine:
                 engram_ple=ep_l,
                 ekv_p2_stage=p2_st,
                 use_fp8=self.use_fp8_linear,
+                use_fp8_moe=self.use_fp8_moe,
+                use_fast_rpb_attn=self.use_fast_rpb_attn,
+                fp8_w=self._layer_fp8_w[li],
             )
             self._blocks.append(torch.compile(blk) if compile_layers else blk)
         self._ep_bank_fn = (
@@ -1410,6 +1636,29 @@ class FastGraftedInkling2Engine:
         if t_len not in self._pos_cache:
             self._pos_cache[t_len] = torch.arange(t_len, device=self.device, dtype=torch.long).unsqueeze(0)
         return self._pos_cache[t_len]
+
+    @torch.no_grad()
+    def refresh_fp8_weight_cache(self) -> None:
+        """Refresh static FP8 weight buffers in-place ONCE after `opt.step()` (24x core amortization, 0 recompiles)."""
+        if not self._fp8_cache_specs:
+            return
+        from model1.kernels.triton import (
+            quantize_moe_weight_fp8_pair,
+            quantize_weight_fp8_cat_pair,
+            quantize_weight_fp8_pair,
+        )
+
+        for kind, w_spec, (b0, b1, b2, b3) in self._fp8_cache_specs:
+            if kind == "moe":
+                n0, n1, n2, n3 = quantize_moe_weight_fp8_pair(w_spec)
+            elif kind == "cat":
+                n0, n1, n2, n3 = quantize_weight_fp8_cat_pair(w_spec)
+            else:
+                n0, n1, n2, n3 = quantize_weight_fp8_pair(w_spec)
+            b0.copy_(n0)
+            b1.copy_(n1)
+            b2.copy_(n2)
+            b3.copy_(n3)
 
     def _call_layer(
         self,
