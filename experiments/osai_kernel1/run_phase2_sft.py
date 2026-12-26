@@ -1134,13 +1134,28 @@ def _launch_rope(x, c, s, sign):
 class _RoPEQKFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, cos, sin):
-        ctx.save_for_backward(cos, sin)
+        ctx.save_for_backward(q, k, cos, sin)
         return _launch_rope(q, cos, sin, 1.0), _launch_rope(k, cos, sin, 1.0)
 
     @staticmethod
     def backward(ctx, dq, dk):
-        cos, sin = ctx.saved_tensors
-        return _launch_rope(dq, cos, sin, -1.0), _launch_rope(dk, cos, sin, -1.0), None, None
+        q, k, cos, sin = ctx.saved_tensors
+        dq_out = _launch_rope(dq, cos, sin, -1.0)
+        dk_out = _launch_rope(dk, cos, sin, -1.0)
+        dcos = None
+        dsin = None
+        if ctx.needs_input_grad[2] or ctx.needs_input_grad[3]:
+            qf, dqf = q.float(), dq.float()
+            kf, dkf = k.float(), dk.float()
+            dcos = (
+                (dqf[..., 0::2] * qf[..., 0::2] + dqf[..., 1::2] * qf[..., 1::2]).sum(dim=(0, 2))
+                + (dkf[..., 0::2] * kf[..., 0::2] + dkf[..., 1::2] * kf[..., 1::2]).sum(dim=(0, 2))
+            ).to(cos.dtype)
+            dsin = (
+                (dqf[..., 1::2] * qf[..., 0::2] - dqf[..., 0::2] * qf[..., 1::2]).sum(dim=(0, 2))
+                + (dkf[..., 1::2] * kf[..., 0::2] - dkf[..., 0::2] * kf[..., 1::2]).sum(dim=(0, 2))
+            ).to(sin.dtype)
+        return dq_out, dk_out, dcos, dsin
 
 def triton_op(q, k, cos, sin):
     return _RoPEQKFn.apply(q, k, cos, sin)
