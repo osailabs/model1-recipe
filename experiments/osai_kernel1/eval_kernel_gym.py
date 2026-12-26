@@ -358,10 +358,13 @@ def evaluate_model_on_split(
             fb = format_kernel_feedback(res, turn_idx=turn, max_turns=max_turns)
             transcript = f"{transcript}\n{reply}\n\n{fb}\n"
             print(
-                f"  [{idx:2d}/{len(tasks)} {task.task_id:28s} T{turn}] stage={res.stage_reached:13s} "
-                f"r={res.reward:.3f} spd_c={res.speedup_vs_compile:.2f}x",
+                f"  [{idx:2d}/{len(tasks)} {task.task_id:28s} T{turn}] Grade={res.osu_grade:2s} "
+                f"acc={res.osu_accuracy * 100:5.1f}% stage={res.stage_reached:13s} "
+                f"r={res.reward:.3f} pp={res.osu_raw_pp:5.2f} spd_c={res.speedup_vs_compile:.2f}x",
                 flush=True,
             )
+            if res.passed and res.osu_grade == "SS":
+                break
 
         assert best_res is not None
         episodes.append({"task_id": task.task_id, "tier": task.tier, "best": best_res.to_dict(), "turns": turn_results})

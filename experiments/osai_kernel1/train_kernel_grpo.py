@@ -319,7 +319,9 @@ def _run_group_multiturn_rollouts(
                     encoding="utf-8",
                 )
 
-            if turn < max_turns:
+            if res.passed and res.osu_grade == "SS":
+                active[g] = False
+            elif turn < max_turns:
                 fb_text = "\n\n" + format_kernel_feedback(res, turn_idx=turn, max_turns=max_turns) + "\n"
                 fb_ids = [int(x) for x in tok.encode(fb_text, add_special_tokens=False)]
                 seq_ids[g].extend(fb_ids)
@@ -395,6 +397,9 @@ def main() -> None:
     ap.add_argument("--kl-coef", type=float, default=0.02)
     ap.add_argument("--min-reward-span", type=float, default=0.05)
     ap.add_argument("--save-every", type=int, default=40)
+    ap.add_argument("--max-wall-minutes", type=float, default=0.0, help="Graceful wallclock cap in minutes (0 = unlimited)")
+    ap.add_argument("--upload-repo", type=str, default="")
+    ap.add_argument("--upload-subdir", type=str, default="")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
@@ -449,9 +454,15 @@ def main() -> None:
     base_train = list_kernel_tasks(split="train")
     fuzzed = generate_fuzzed_kernel_tasks(args.fuzzer_count, seed=args.seed)
     log_f = (run_dir / "grpo_metrics.jsonl").open("w", encoding="utf-8")
+    t_run_start = time.perf_counter()
+    steps_done = 0
+    hist_records: list[dict[str, Any]] = []
 
     with ThreadPoolExecutor(max_workers=max(1, args.verify_workers)) as pool:
         for step in range(1, args.steps + 1):
+            if args.max_wall_minutes > 0.0 and ((time.perf_counter() - t_run_start) / 60.0) >= args.max_wall_minutes:
+                print(f"  [GRPO] Reached graceful wallclock cap ({args.max_wall_minutes:.1f}m) at step {step - 1}; saving.", flush=True)
+                break
             t0 = time.perf_counter()
             cur_tasks = _select_curriculum_tasks(step, args.steps, base_train, fuzzed)
             batch_tasks = rng.sample(list(cur_tasks), k=min(args.prompts_per_step, len(cur_tasks)))
@@ -529,6 +540,7 @@ def main() -> None:
                             n_updates += 1
                         torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
                         opt.step()
+                    torch.cuda.empty_cache()
 
             flat_eps = [ep for grp in all_groups for ep in grp]
             pass_rate = sum(1 for e in flat_eps if e.passed) / max(1, len(flat_eps))
@@ -537,8 +549,10 @@ def main() -> None:
             batch_pp = compute_osu_weighted_pp([e.osu_raw_pp for e in flat_eps], decay=0.95)
             mean_acc = sum(e.osu_accuracy for e in flat_eps) / max(1, len(flat_eps))
             grades_str = ",".join(e.osu_grade for e in flat_eps)
+            task_ids_str = ",".join(t.task_id for t in batch_tasks)
             rec = {
                 "step": step,
+                "tasks": task_ids_str,
                 "wall_s": round(time.perf_counter() - t0, 1),
                 "mean_reward": round(float(rewards_mat.mean()), 4),
                 "max_reward": round(float(rewards_mat.max()), 4),
@@ -553,10 +567,12 @@ def main() -> None:
                 "clip_frac": round(clip_acc / max(1, n_updates), 4),
                 "peak_vram_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2),
             }
+            steps_done = step
+            hist_records.append(rec)
             log_f.write(json.dumps(rec) + "\n")
             log_f.flush()
             print(
-                f"  [GRPO {step:3d}/{args.steps}] r={rec['mean_reward']:.3f} (max={rec['max_reward']:.3f}) "
+                f"  [GRPO {step:3d}/{args.steps}] ({task_ids_str}) r={rec['mean_reward']:.3f} (max={rec['max_reward']:.3f}) "
                 f"acc={rec['mean_osu_acc'] * 100:.1f}% pp={rec['batch_osu_pp']:.1f} [{grades_str}] "
                 f"pass={rec['pass_rate'] * 100:.1f}% spd={rec['gmean_spd_compile']:.2f}x "
                 f"act={rec['active_group_frac'] * 100:.0f}% kl={rec['kl_loss']:.4f} "
@@ -578,10 +594,49 @@ def main() -> None:
         shutil.rmtree(args.out_ckpt_dir)
     if hasattr(policy, "save_grafted_checkpoint"):
         policy.save_grafted_checkpoint(args.out_ckpt_dir, tok)
+        src_mod = Path(__file__).resolve().parents[1] / "inkling2_graft" / "modeling_osai_inkling2_graft.py"
+        if src_mod.exists():
+            shutil.copy2(src_mod, args.out_ckpt_dir / "modeling_osai_inkling2_graft.py")
     else:
         policy.save_pretrained(args.out_ckpt_dir)
         tok.save_pretrained(args.out_ckpt_dir)
+
+    hf_sha = ""
+    if args.upload_repo and args.upload_subdir:
+        import os
+
+        from huggingface_hub import HfApi
+
+        token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        api = HfApi(token=token)
+        api.upload_folder(
+            folder_path=str(args.out_ckpt_dir),
+            repo_id=args.upload_repo,
+            path_in_repo=args.upload_subdir,
+            repo_type="model",
+            commit_message=f"Upload {args.run_name} ({steps_done} multi-turn osu!-GRPO steps)",
+        )
+        hf_sha = str(api.model_info(args.upload_repo).sha)
+
+    harvested = sorted(p.name for p in harvest_dir.glob("*.py")) if harvest_dir.exists() else []
+    report = {
+        "run_name": args.run_name,
+        "hardware": hw.__dict__,
+        "steps_completed": steps_done,
+        "wall_minutes": round((time.perf_counter() - t_run_start) / 60.0, 2),
+        "n_harvested_kernels": len(harvested),
+        "harvested_kernels": harvested[:50],
+        "mean_reward_first5": round(float(np.mean([r["mean_reward"] for r in hist_records[:5]])), 4) if hist_records else 0.0,
+        "mean_reward_last5": round(float(np.mean([r["mean_reward"] for r in hist_records[-5:]])), 4) if hist_records else 0.0,
+        "pass_rate_first5": round(float(np.mean([r["pass_rate"] for r in hist_records[:5]])), 4) if hist_records else 0.0,
+        "pass_rate_last5": round(float(np.mean([r["pass_rate"] for r in hist_records[-5:]])), 4) if hist_records else 0.0,
+        "peak_vram_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2),
+        "out_ckpt": str(args.out_ckpt_dir),
+        "hf_sha": hf_sha,
+    }
+    (run_dir / "grpo_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"=== GRPO COMPLETE -> Saved checkpoint to {args.out_ckpt_dir} ===", flush=True)
+    print(json.dumps(report, indent=2), flush=True)
 
 
 if __name__ == "__main__":
