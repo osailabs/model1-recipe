@@ -411,6 +411,10 @@ def main() -> None:
     print(f"  GPU: {hw.prompt_header()}", flush=True)
 
     policy, tok = _load_model_and_tok(args.ckpt_dir, is_inkling2_graft=args.inkling2_graft, device=device)
+    if hasattr(policy, "base") and hasattr(policy.base, "gradient_checkpointing_enable"):
+        policy.base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    elif hasattr(policy, "gradient_checkpointing_enable"):
+        policy.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     ref_model, _ = _load_model_and_tok(args.ckpt_dir, is_inkling2_graft=args.inkling2_graft, device=device)
     ref_model.eval()
     for p in ref_model.parameters():

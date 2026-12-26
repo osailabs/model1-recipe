@@ -1289,6 +1289,8 @@ def main() -> None:
     model = OSAIInkling2GraftedForCausalLM.load_grafted_checkpoint(
         args.ckpt_dir, device=device, experts_implementation="grouped_mm"
     )
+    if hasattr(model.base, "gradient_checkpointing_enable"):
+        model.base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     pgs = [{"params": [p for p in model.parameters() if p.requires_grad], "lr": args.lr, "weight_decay": 0.01}]
     opt = FusedStochasticBF16FactoredAdamW(pgs, betas=(0.9, 0.95), weight_decay=0.01, seed=args.seed, cautious_wd=True)
 
