@@ -337,3 +337,18 @@ def test_procedural_kernel_fuzzer_integrity() -> None:
         assert "make_inputs" in fns and "reference_op" in fns
         assert len(t.parity_shapes) >= 2
 
+
+def test_grpo_k3_kl_clamp_safety() -> None:
+    import numpy as np
+
+    from model1.rl.algos.grpo import kl_penalty_k3_np
+
+    kl_extreme = kl_penalty_k3_np(
+        np.array([-25.0, -10.0, 0.0, 10.0], dtype=np.float32),
+        np.array([0.0, 0.0, 0.0, 0.0], dtype=np.float32),
+    )
+    assert np.all(np.isfinite(kl_extreme))
+    assert float(kl_extreme.max()) <= 100.0
+    assert float(kl_extreme.min()) >= 0.0
+
+
