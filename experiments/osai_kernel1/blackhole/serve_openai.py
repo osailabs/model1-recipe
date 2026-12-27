@@ -220,19 +220,20 @@ class ServerState:
     quiet: bool = False
 
     def health_payload(self) -> dict[str, Any]:
-        with self.lock:
-            return {
-                "status": "ok",
-                "model": self.model_name,
-                "backend": self.backend,
-                "model_dir": self.model_dir,
-                "max_batch": self.max_batch,
-                "max_seq": self.max_seq,
-                "weight_dtype": self.weight_dtype,
-                "total_requests": self.total_requests,
-                "total_completion_tokens": self.total_completion_tokens,
-                "recent_tok_per_s": round(self.recent_tok_per_s, 2),
-            }
+        # Lock-free read so /health stays <1ms responsive even while Blackhole generates a batch.
+        return {
+            "status": "ok",
+            "busy": self.lock.locked(),
+            "model": self.model_name,
+            "backend": self.backend,
+            "model_dir": self.model_dir,
+            "max_batch": self.max_batch,
+            "max_seq": self.max_seq,
+            "weight_dtype": self.weight_dtype,
+            "total_requests": self.total_requests,
+            "total_completion_tokens": self.total_completion_tokens,
+            "recent_tok_per_s": round(self.recent_tok_per_s, 2),
+        }
 
     def models_payload(self) -> dict[str, Any]:
         return {

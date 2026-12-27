@@ -1688,6 +1688,10 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--midtrain-replay-pt", type=Path, default=None, help="Optional Phase-1 midtrain .pt pack for anti-forgetting replay")
     ap.add_argument("--replay-count", type=int, default=0, help="Number of 1024-token midtrain sequences mixed per epoch")
+    ap.add_argument("--extra-jsonl", type=Path, nargs="*", default=[], help="Extra trajectory JSONL files with `segments: [[text, is_asst], ...]`")
+    ap.add_argument("--extra-weights", type=float, nargs="*", default=[], help="Optional per-file loss weights matching --extra-jsonl")
+    ap.add_argument("--skip-builtin-sft", action="store_true", help="Train only on --extra-jsonl (+ optional midtrain replay)")
+    ap.add_argument("--warmup-frac", type=float, default=0.08, help="Linear LR warmup fraction")
     ap.add_argument("--include-compiler-repairs", action="store_true", help="Add live-verified Triton compiler/runtime 2-turn repair trajectories")
     ap.add_argument("--max-seq-len", type=int, default=4608, help="Max token length for single+multi-turn SFT trajectories")
     ap.add_argument("--upload-repo", type=str, default="")
@@ -1702,23 +1706,47 @@ def main() -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"=== Phase-2 Cold-Start Verified SFT ({args.run_name}) ===", flush=True)
-    verifier = KernelGymVerifier(timeout_sec=90.0, cache_dir=run_dir / "bench_cache", hardware_profile=hw)
-    records = build_verified_sft_corpus(
-        hw=hw,
-        verifier=verifier,
-        verify_one_per_family=True,
-        n_examples=args.n_examples,
-        seed=args.seed,
-        include_compiler_repairs=args.include_compiler_repairs,
-    )
-    print(f"Built {len(records)} 100%-verified single+multi-turn SFT trajectories!", flush=True)
+    records_weighted: list[tuple[str, list[tuple[str, bool]], float]] = []
+    if not args.skip_builtin_sft:
+        verifier = KernelGymVerifier(timeout_sec=90.0, cache_dir=run_dir / "bench_cache", hardware_profile=hw)
+        records = build_verified_sft_corpus(
+            hw=hw,
+            verifier=verifier,
+            verify_one_per_family=True,
+            n_examples=args.n_examples,
+            seed=args.seed,
+            include_compiler_repairs=args.include_compiler_repairs,
+        )
+        for fam, segs in records:
+            records_weighted.append((fam, segs, 1.0))
+        print(f"Built {len(records)} 100%-verified built-in single+multi-turn SFT trajectories!", flush=True)
+
+    for fi, jpath in enumerate(args.extra_jsonl):
+        base_w = float(args.extra_weights[fi]) if fi < len(args.extra_weights) else 1.0
+        n_loaded = 0
+        with jpath.open("r", encoding="utf-8") as jf:
+            for line in jf:
+                line = line.strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                raw_segs = obj.get("segments")
+                if not isinstance(raw_segs, list) or not raw_segs:
+                    continue
+                segs = [(str(s[0]), bool(s[1])) for s in raw_segs]
+                rec_w = float(obj.get("weight", 1.0))
+                eff_w = max(0.25, min(3.0, base_w * rec_w))
+                fam = str(obj.get("family") or obj.get("kind") or jpath.stem)
+                records_weighted.append((fam, segs, eff_w))
+                n_loaded += 1
+        print(f"Loaded {n_loaded} extra trajectories from {jpath} (base_weight={base_w:.2f})", flush=True)
 
     tok = AutoTokenizer.from_pretrained(args.ckpt_dir)
     eos_id = int(tok.eos_token_id if tok.eos_token_id is not None else 199999)
 
-    encoded: list[tuple[list[int], list[int]]] = []
+    encoded: list[tuple[list[int], list[int], float]] = []
     n_dropped = 0
-    for _fam, segs in records:
+    for _fam, segs, w in records_weighted:
         ids: list[int] = []
         mask: list[int] = []
         for si, (txt, is_asst) in enumerate(segs):
@@ -1727,8 +1755,8 @@ def main() -> None:
             mask.extend([1 if is_asst else 0] * len(piece))
         ids.append(eos_id)
         mask.append(1)
-        if len(ids) <= args.max_seq_len:
-            encoded.append((ids, mask))
+        if len(ids) <= args.max_seq_len and sum(mask[1:]) > 0:
+            encoded.append((ids, mask, float(w)))
         else:
             n_dropped += 1
     print(f"Kept {len(encoded)} trajectories (dropped {n_dropped} > {args.max_seq_len} tok).", flush=True)
@@ -1743,7 +1771,7 @@ def main() -> None:
         idxs = rng.sample(range(n_rows), k=take)
         for ri in idxs:
             row = [int(x) for x in pack[ri].tolist()]
-            encoded.append((row, [1] * len(row)))
+            encoded.append((row, [1] * len(row), 0.75))
         print(f"Mixed {take} Phase-1 Midtrain replay sequences -> total {len(encoded)} training sequences.", flush=True)
 
     model = OSAIInkling2GraftedForCausalLM.load_grafted_checkpoint(
@@ -1755,6 +1783,7 @@ def main() -> None:
     opt = FusedStochasticBF16FactoredAdamW(pgs, betas=(0.9, 0.95), weight_decay=0.01, seed=args.seed, cautious_wd=True)
 
     total_opt_steps = max(1, (len(encoded) * args.epochs) // args.grad_accum)
+    warmup_steps = max(1, round(total_opt_steps * float(args.warmup_frac)))
     t0 = time.perf_counter()
     step = 0
     log_f = (run_dir / "sft_metrics.jsonl").open("w", encoding="utf-8")
@@ -1764,21 +1793,25 @@ def main() -> None:
         opt.zero_grad(set_to_none=True)
         loss_acc = 0.0
         n_mb = 0
-        for ids, mask in encoded:
+        for ids, mask, sample_w in encoded:
             ids_t = torch.tensor([ids], device=device, dtype=torch.long)
             mask_t = torch.tensor([mask[1:]], device=device, dtype=torch.float32)
             model.train()
             logp = _compute_sequence_token_logps(model, ids_t, need_grad=True)
-            loss = -(logp * mask_t).sum() / mask_t.sum().clamp_min(1.0)
+            raw_loss = -(logp * mask_t).sum() / mask_t.sum().clamp_min(1.0)
+            loss = raw_loss * float(sample_w)
             (loss / float(args.grad_accum)).backward()
             if hasattr(model, "_ctx"):
                 model._ctx.clear()
-            loss_acc += float(loss.item())
+            loss_acc += float(raw_loss.item())
             n_mb += 1
             if n_mb >= args.grad_accum:
                 step += 1
-                prog = float(step) / float(max(1, total_opt_steps))
-                lr_cur = args.lr * (0.10 + 0.45 * (1.0 + math.cos(math.pi * min(1.0, prog))))
+                if step <= warmup_steps:
+                    lr_cur = args.lr * (float(step) / float(warmup_steps))
+                else:
+                    prog = float(step - warmup_steps) / float(max(1, total_opt_steps - warmup_steps))
+                    lr_cur = args.lr * (0.10 + 0.45 * (1.0 + math.cos(math.pi * min(1.0, prog))))
                 for pg in opt.param_groups:
                     pg["lr"] = lr_cur
                 gn = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item())
