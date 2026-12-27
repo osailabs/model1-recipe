@@ -585,6 +585,7 @@ def run_exam_loop(
                     max_tokens=max_new_tokens,
                     temperature=temperature,
                     top_p=top_p,
+                    stop=["__STOP_AFTER_CODE_BLOCK__"],
                     timeout_sec=timeout_sec,
                     max_retries=max_retries,
                 )
