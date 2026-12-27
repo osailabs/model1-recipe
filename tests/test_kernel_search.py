@@ -186,3 +186,37 @@ def test_evolutionary_kernel_search_repair_and_speedup_upgrade(tmp_path: Path) -
     kinds = {r["comeback_kind"] for r in cb_lines}
     assert "repair" in kinds
     assert "speedup_upgrade" in kinds
+
+
+def test_audit_harvested_kernels_dedup_and_leaderboard(tmp_path: Path) -> None:
+    """Verify harvested kernel discovery, deduplication, and graduation ranking."""
+    from experiments.osai_kernel1.audit_harvested_kernels import audit_harvested_kernels
+
+    task = list_kernel_tasks(split="train")[0]
+    hdir = tmp_path / "harvested_kernels"
+    hdir.mkdir()
+    (hdir / f"{task.task_id}_fast.py").write_text(
+        f"# task={task.task_id} split=train\n# SUPERHUMAN_FAST\ndef triton_op(x): return x\n",
+        encoding="utf-8",
+    )
+    (hdir / f"{task.task_id}_fast_dup.py").write_text(
+        f"# task={task.task_id} split=train\n# SUPERHUMAN_FAST\ndef triton_op(x): return x\n",
+        encoding="utf-8",
+    )
+    (hdir / f"{task.task_id}_slow.py").write_text(
+        f"# task={task.task_id} split=train\n# REPAIRED_PASS_A\ndef triton_op(x): return x * 1\n",
+        encoding="utf-8",
+    )
+    hw = GPUHardwareProfile(name="NVIDIA H200 NVL", sm_arch="sm_90", peak_hbm_gbps=4800.0)
+    report = audit_harvested_kernels(
+        harvest_dirs=[hdir],
+        verifier=_ScriptedVerifier(),
+        hw=hw,
+        out_json=tmp_path / "leaderboard.json",
+        min_graduation_speedup=1.25,
+    )
+    assert report["unique_candidates_audited"] == 2  # deduplicated identical fast files
+    assert report["tasks_passing"] == 1
+    assert report["tasks_graduation_ready"] == 1
+    assert report["leaderboard"][0]["speedup_vs_compile"] == 1.6
+
