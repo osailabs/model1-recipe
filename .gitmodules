@@ -7,3 +7,6 @@
 [submodule "evals/sft-eval"]
 	path = evals/sft-eval
 	url = https://github.com/osailabs/sft-eval.git
+[submodule "zeller"]
+	path = zeller
+	url = https://github.com/osailabs/Zeller.git

@@ -17,9 +17,12 @@ htmlcov/
 dist/
 build/
 
-# Native builds (CUDA / CMake / TT-Metalium)
+# Native builds (CUDA / CMake / Zig / Rust / TT-Metalium)
 _skbuild/
 cmake-build-*/
+zig-out/
+.zig-cache/
+target/
 *.o
 *.a
 *.cubin
