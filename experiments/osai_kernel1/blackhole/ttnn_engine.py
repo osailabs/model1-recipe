@@ -3050,9 +3050,11 @@ class BlackholeOSAIKernel1Engine:
                 prompt_ids_list.append([int(x) for x in item])
 
         self._reset_states()
-        rng = np.random.default_rng(0)
+        rng = np.random.default_rng() if temperature > 0.0 else np.random.default_rng(0)
         eos_id = self.cfg.eos_token_id
         apply_softcap = self.copy_pointer is not None or temperature > 0.0
+        stop_after_code = bool(stop and "__STOP_AFTER_CODE_BLOCK__" in stop)
+        literal_stops = [s for s in (stop or []) if s != "__STOP_AFTER_CODE_BLOCK__"]
 
         # Prefill: feed each prompt token across active sequences (supports staggered lengths!)
         t_pf0 = time.perf_counter()
@@ -3157,11 +3159,16 @@ class BlackholeOSAIKernel1Engine:
                     finished[b] = True
                     finish_reason[b] = "stop"
                     continue
-                if stop:
+                if literal_stops or (stop_after_code and len(gen_ids[b]) % 8 == 0):
                     text_so_far = self.tokenizer.decode(gen_ids[b], skip_special_tokens=False)
-                    if any(s in text_so_far for s in stop):
+                    if literal_stops and any(s in text_so_far for s in literal_stops):
                         finished[b] = True
                         finish_reason[b] = "stop"
+                    elif stop_after_code and "```python" in text_so_far:
+                        after_open = text_so_far.split("```python", 1)[1]
+                        if "```" in after_open:
+                            finished[b] = True
+                            finish_reason[b] = "stop"
 
         decode_ms = (time.perf_counter() - t_dec0) * 1000.0
         total_gen = sum(len(g) for g in gen_ids)
@@ -3170,8 +3177,8 @@ class BlackholeOSAIKernel1Engine:
         results: list[dict[str, Any]] = []
         for b in range(b_size):
             text = self.tokenizer.decode(gen_ids[b], skip_special_tokens=True)
-            if stop:
-                for s in stop:
+            if literal_stops:
+                for s in literal_stops:
                     if s in text:
                         text = text.split(s, 1)[0]
             results.append(
