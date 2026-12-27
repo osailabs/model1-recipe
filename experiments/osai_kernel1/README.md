@@ -51,3 +51,38 @@ All checkpoints are backed up privately to **`OSAILABS/model1-seed-ckpt`** (neve
 1. **Zero-Waste Start (Milestone 2 Ready on Private HF):** Download `OSAILABS/model1-seed-ckpt/datasets/osai-kernel1-superhuman-seed-v1/` (`1,123` firewalled verified + production OSS trajectories) and train **Phase-2 Superhuman SFT** from `EXP-0069` (`osai-kernel1-midtrain-v1`) + Midtrain replay (~15–20 min on 1× B200) to break out of the `act=0%` exploration desert.
 2. **Scale Midtrain & High-Batch Un-Hackable RLVR on B200 (`180 GB` HBM3e):** Expand Phase-1 Midtrain (`31.8M → 500M–1B` tok incl. CUTLASS/CuTe/PTX + GitHub kernel bug-fix commits) and run `B=24–32` CUDA-graphed un-hackable multi-turn `osu!`-GRPO with `4–6` parallel async verifier workers (`~3.5×–6×` higher rollout throughput than H100).
 3. **Superhuman Hardware Feedback & Test-Time Search (`KernelGym v2`):** Add live `ncu` occupancy/bank-conflict/roofline diagnostics + CuTe/CUDA/PTX support and a **32–64 branch × 6-turn evolutionary `KernelSearch`** test-time harness to systematically beat both human engineers and general frontier LLMs on Blackwell (`sm_100`/`sm_120`).
+
+---
+
+## Native Tenstorrent Blackhole `p150a` Inference & 3-Node Async RLVR Pipeline
+
+To decouple expensive rollout generation from cloud H100/B200 training hours, `OSAI-Kernel-1` (`Inkling-2-3.76B-Grafted`) now has a **native `ttnn` inference engine + OpenAI-compatible HTTP server** for Tenstorrent **Blackhole `p150a` (`32 GB` GDDR6)** paired with a zero-weight **RTX 5070 (`12 GB`) `KernelGym` Exam Runner**:
+
+| Component | Path | Purpose |
+| :--- | :--- | :--- |
+| Architecture & Tensor Spec | [`blackhole/SPEC.md`](./blackhole/SPEC.md) | Verified safetensors key map + exact 48-effective-layer Inkling-2-Loop & OSAI graft math |
+| Pure-NumPy FP32 Reference | [`blackhole/ref_numpy.py`](./blackhole/ref_numpy.py) | Zero-`torch`/zero-`ttnn` reference (`tests/test_blackhole_ref.py`: `PCC > 0.99999` prefill vs decode) |
+| Native Blackhole `ttnn` Engine | [`blackhole/ttnn_engine.py`](./blackhole/ttnn_engine.py) | DRAM-sharded `BFP8` weights, NVMe `tensorbin` cache (`1.0s` warm load), batched `B=1..32` single-tile decode, disjoint L1-sharded `paged_fused_update_cache`, GQA-packed FastRPB + dynamic sinks, fused SITU MoE, `UnifiedCopyPointerHead`, and Blackhole Trace Capture |
+| OpenAI HTTP Server & Launcher | [`blackhole/serve_openai.py`](./blackhole/serve_openai.py), [`blackhole/run_blackhole.sh`](./blackhole/run_blackhole.sh) | Zero-dep stdlib `ThreadingHTTPServer` (`/health`, `/v1/models`, `/v1/completions` batched `n=1..32`, `/v1/chat/completions`, `/admin/reload` hot weight swap) |
+| RTX 5070 Parallel Exam Runner | [`api_exam_runner.py`](./api_exam_runner.py) | Calls `http://devbox:8000/v1`, grades rollouts concurrently on local GPU via `KernelGymVerifier`, runs Turn-2+ compiler/parity repair, and writes `rft_winners.jsonl`, `multiturn_comebacks.jsonl`, `dpo_pairs.jsonl`, and `harvested_kernels/` |
+
+### Measured Tenstorrent Blackhole `p150a` Parity & Throughput (`devbox`, Dec 27, 2026)
+
+- **Warm NVMe `tensorbin` load:** **`1.01s`** (`30.6s` one-time cold build from `7.1 GB` safetensors).
+- **`BFP8` vs `BFP4` Full 48-Effective-Layer Parity (vs FP32 `ref_numpy.py` on real `osai-kernel1-grpo-v2`):**
+  - **`BFP8` (Recommended):** Eager **`PCC = 0.998717`**, Traced **`PCC = 0.998346`**, exact raw & `UnifiedCopyPointerHead` top-1 token match (`111 == 111`).
+  - **`BFP4` (Diagnostic Refutation):** **`PCC = 0.937963`** (top-1 mismatch `108 != 111`) with only `+2.2%` speed (`193.3` vs `189.1 tok/s`) because 48 looped layers are kernel-launch bound and accumulate 4-bit drift; **`BFP8` is mandatory**.
+- **Measured End-to-End `BFP8` Traced Throughput (incl. `UnifiedCopyPointerHead`, `max_seq=2048`):**
+  - `B = 8`: **`58.8 tok/s`** | `B = 16`: **`113.4 tok/s`** | **`B = 32`: `211.8 tok/s`** (`2,048` tokens in `9.67s`).
+- **Live Tailscale Serving (`devbox:8000`, `max_seq=4096, max_batch=16`):** Verified end-to-end `POST /v1/completions` (`n=16`, real `KernelGym` `l1_softcapped_swiglu` prompt, `10,512` prompt + `4,005` completion tokens at `68.7 tok/s` at 1K context bucket), generating diverse `<think>...</think>` + `@triton.jit` implementations.
+
+```bash
+# 1. On devbox (Tenstorrent Blackhole p150a): serve OSAI-Kernel-1 over Tailscale
+./experiments/osai_kernel1/blackhole/run_blackhole.sh serve \
+  --host 0.0.0.0 --port 8000 --weight-dtype bfp8 --max-seq 4096 --max-batch 16
+
+# 2. On RTX 5070 workstation (WSL2 / Linux): run parallel KernelGym exams against Blackhole
+uv run python experiments/osai_kernel1/api_exam_runner.py \
+  --api-base http://devbox:8000/v1 --target-hw rtx5070 \
+  --split train --group-size 16 --max-turns 2 --out-dir runs/bh_rtx5070_exams
+```
