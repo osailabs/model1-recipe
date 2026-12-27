@@ -917,7 +917,9 @@ class _CopyPointerCPUState:
         p_scores = (self.k_hist[b, :s_len] @ q_last) * self.qk_scale + off + self._log_prior_row(t)
         return p_scores.astype(np.float32), self.token_hist[b, :s_len]
 
-    def step_slot(self, b: int, h_vec: np.ndarray, token_id: int) -> tuple[np.ndarray, np.ndarray]:
+    def step_slot(
+        self, b: int, h_vec: np.ndarray, token_id: int, *, compute_scores: bool = True
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Incremental single-token update for batch slot ``b``."""
         t = int(self.lengths[b])
         h_n = _np_rms_norm(h_vec.reshape(1, -1), None, EPS_NORM)[0]
@@ -929,6 +931,8 @@ class _CopyPointerCPUState:
         self.k_hist[b, t] = k_cur
         self.token_hist[b, t] = int(token_id)
         self.lengths[b] = t + 1
+        if not compute_scores:
+            return np.empty((0,), dtype=np.float32), self.token_hist[b, : t + 1]
 
         q_t = _np_rms_norm(h_n @ self.q_proj.T, None, EPS_NORM)
         off = float(np.dot(h_n, self.copy_offset_w) + self.copy_offset_b)
@@ -3081,14 +3085,14 @@ class BlackholeOSAIKernel1Engine:
             )
             for b in range(b_size):
                 if pos < len(prompt_ids_list[b]):
+                    is_last_pf = pos == len(prompt_ids_list[b]) - 1
                     if self.copy_pointer is not None:
-                        p_sc, all_ids = self.copy_pointer.step_slot(b, h_np[b], cur_ids[b])
-                        if pos == len(prompt_ids_list[b]) - 1:
+                        self.copy_pointer.step_slot(b, h_np[b], cur_ids[b], compute_scores=False)
+                        if is_last_pf:
                             last_h[b] = h_np[b]
                             assert l_np is not None
                             last_logits[b] = l_np[b]
-                            _ = (p_sc, all_ids)
-                    elif pos == len(prompt_ids_list[b]) - 1:
+                    elif is_last_pf:
                         last_h[b] = h_np[b]
                         assert l_np is not None
                         last_logits[b] = l_np[b]
