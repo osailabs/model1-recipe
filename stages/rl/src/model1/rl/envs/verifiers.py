@@ -28,7 +28,7 @@ from model1.rl.envs.protocol import RewardResult, Trajectory
 _BOXED_RE = re.compile(r"\\boxed\{")
 _HASH_ANS_RE = re.compile(r"####\s*([^\n]+)")
 _FINAL_ANS_RE = re.compile(
-    r"(?:final\s+answer|the\s+answer\s+is|answer)\s*(?:is|:|=)\s*([^\n.;]+)",
+    r"(?:final\s+answer|the\s+answer\s+is|answer)\s*(?:is|:|=)\s*((?:[^\n.;]|\.(?=\d))+)",
     re.IGNORECASE,
 )
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)

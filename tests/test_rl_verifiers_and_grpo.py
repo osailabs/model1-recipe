@@ -54,6 +54,14 @@ def test_math_verifier_equivalence_format_and_antihack() -> None:
     assert penalized.reward < 1.0
 
 
+def test_math_verifier_preserves_decimals_in_final_answers() -> None:
+    v = MathVerifier()
+    assert v.score(_traj("Final Answer: 0.75", answer="0.75")).passed
+    assert not v.score(_traj("Final Answer: 0.75", answer="0")).passed
+    assert v.score(_traj("The answer is 2.5. Next question.", answer="2.5")).passed
+    assert v.score(_traj("Answer: 12.5%", answer="0.125")).passed
+
+
 def test_python_code_verifier_sandbox_and_partial_credit() -> None:
     v = PythonCodeVerifier(timeout_s=3.0)
     tests = [
