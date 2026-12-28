@@ -161,6 +161,7 @@ def pack_zrlv_bytes(
     *,
     seq_len: int,
     normalize_by_active: bool = True,
+    step_seqs: int = 0,
     old_logps: Sequence[Sequence[float]] | None = None,
     ref_logps: Sequence[Sequence[float]] | None = None,
     v_valid: int = V_UNPADDED,
@@ -242,8 +243,19 @@ def pack_zrlv_bytes(
     if not rows_in or total_active == 0:
         raise ValueError("No valid trajectories fit inside seq_len")
 
-    denom = float(total_active) if normalize_by_active else 1.0
     n_seqs = len(rows_in)
+    # Compute exact denominator per optimizer step chunk when step_seqs > 0 (e.g. multi-step SFT warmup)
+    # so every optimizer step has exact mean-per-active-token gradient magnitude.
+    step_denoms: list[float] = [1.0] * n_seqs
+    if normalize_by_active:
+        chunk_sz = step_seqs if (step_seqs > 0 and step_seqs < n_seqs) else n_seqs
+        for s0 in range(0, n_seqs, chunk_sz):
+            s1 = min(s0 + chunk_sz, n_seqs)
+            chunk_active = sum(rows_raw_adv[j][1] - rows_raw_adv[j][0] for j in range(s0, s1))
+            d_val = float(max(chunk_active, 1))
+            for j in range(s0, s1):
+                step_denoms[j] = d_val
+
     flat_in: list[int] = []
     flat_tgt: list[int] = []
     flat_w: list[float] = []
@@ -255,7 +267,7 @@ def pack_zrlv_bytes(
         flat_tgt.extend(rows_tgt[i])
         s_p, e_p, adv = rows_raw_adv[i]
         w_row = [0.0] * seq_len
-        w_tok = adv / denom if math.isfinite(adv) else 0.0
+        w_tok = adv / step_denoms[i] if math.isfinite(adv) else 0.0
         for pos in range(s_p, e_p):
             w_row[pos] = w_tok
         flat_w.extend(w_row)
@@ -1131,7 +1143,10 @@ def run_sft_warmup(
         for (p, c, sk) in pairs
     ]
     trajs = _encode_trajectories(bridge, raw_items, append_eos_on_pass=True)
-    zrlv_bytes, meta = pack_zrlv_bytes(trajs, seq_len=args.seq_len, normalize_by_active=True)
+    sft_step_seqs = args.train_batch * max(args.grad_accum, 1)
+    zrlv_bytes, meta = pack_zrlv_bytes(
+        trajs, seq_len=args.seq_len, normalize_by_active=True, step_seqs=sft_step_seqs
+    )
     zrlv_path = out_dir / "zrlv" / "stage0_sft_warmup.zrlv"
     write_zrlv_atomic(zrlv_path, zrlv_bytes)
 
