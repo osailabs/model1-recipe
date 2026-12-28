@@ -837,9 +837,35 @@ def sample_raw_completions(
     }
     if stop:
         payload["stop"] = list(stop)
-    resp = _http_post_json(api_base.rstrip("/") + "/v1/completions", payload)
-    choices = resp.get("choices", [])
-    return [(str(c.get("text", "")), str(c.get("finish_reason", "length"))) for c in choices]
+    cur_prompt = prompt
+    cur_max_tokens = int(max_tokens)
+    for attempt in range(4):
+        payload["prompt"] = cur_prompt
+        payload["max_tokens"] = cur_max_tokens
+        try:
+            resp = _http_post_json(api_base.rstrip("/") + "/v1/completions", payload)
+            choices = resp.get("choices", [])
+            return [(str(c.get("text", "")), str(c.get("finish_reason", "length"))) for c in choices]
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            with contextlib.suppress(Exception):
+                err_body = exc.read().decode("utf-8", errors="replace")[:300]
+            if exc.code != 400 or attempt == 3:
+                print(f"[Warn] /v1/completions HTTP {exc.code} (attempt {attempt + 1}/4): {err_body}", flush=True)
+                if exc.code == 400:
+                    return []
+                raise
+            # Shrink max_tokens first, then trim prompt middle if prompt exceeds serve_max_seq
+            if cur_max_tokens > 384:
+                cur_max_tokens = max(256, cur_max_tokens // 2)
+            elif len(cur_prompt) > 1200:
+                keep = int(len(cur_prompt) * 0.65)
+                head_len = keep // 2
+                tail_len = keep - head_len
+                cur_prompt = cur_prompt[:head_len] + "\n... [truncated] ...\n" + cur_prompt[-tail_len:]
+            else:
+                cur_max_tokens = max(128, cur_max_tokens // 2)
+    return []
 
 
 def _format_training_completion(
