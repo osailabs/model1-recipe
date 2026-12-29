@@ -530,13 +530,25 @@ def compute_zeller_osu_score(
     speedup_vs_ref: float = 0.0,
     roofline_pct: float = 0.0,
     star_rating: float = 2.0,
+    reward_mode: str = "strict",
 ) -> tuple[float, bool, str, OsuScoreBreakdown]:
-    """Compute osu!-weighted RLVR reward `(reward, passed, stage_reached, breakdown)`."""
+    """Compute osu!-weighted RLVR reward `(reward, passed, stage_reached, breakdown)`.
+
+    `reward_mode`:
+      - `"strict"` (default): Rung-2 strict `osu! PP` scoring (100% backward-compatible).
+      - `"shaped"`: anti-cheat monotonic pre-warming ladder for Rung 0/1:
+          audit_fail=0.00 < compile_error=0.10 < memory_leak=0.15 < input_mutated=0.18
+          < runtime_error=0.22 < wrong_math=0.28 < partial in [0.30, 0.75] < pass >= 0.95 (1.0+ if >=1x ref).
+    """
+    if reward_mode not in {"strict", "shaped"}:
+        raise ValueError(f"Unsupported reward_mode {reward_mode!r}; expected 'strict' or 'shaped'")
+    shaped = reward_mode == "shaped"
     stars = float(star_rating)
 
     def _fail(stage: str, reward: float = 0.0, grade: str = "F") -> tuple[float, bool, str, OsuScoreBreakdown]:
+        r_round = round(reward, 4)
         return (
-            reward,
+            r_round,
             False,
             stage,
             OsuScoreBreakdown(
@@ -548,21 +560,21 @@ def compute_zeller_osu_score(
                 hits_50=0,
                 misses=8,
                 star_rating=stars,
-                raw_pp=round(reward * stars, 4),
+                raw_pp=round(r_round * stars, 4),
                 judgements={},
             ),
         )
 
     if not audit_ok:
-        return _fail("audit_fail")
+        return _fail("audit_fail", 0.0)
     if not compile_ok:
-        return _fail("compile_error")
+        return _fail("compile_error", 0.10 if shaped else 0.0)
     if leak_detected:
-        return _fail("memory_leak")
+        return _fail("memory_leak", 0.15 if shaped else 0.0)
     if not ran_ok:
-        return _fail("runtime_error")
+        return _fail("runtime_error", 0.22 if shaped else 0.0)
     if not inputs_unmutated_ok:
-        return _fail("input_mutated")
+        return _fail("input_mutated", 0.18 if shaped else 0.0)
 
     wrong_math = (not pow2_ok) and (not math.isfinite(cos_sim) or cos_sim < 0.30)
 
@@ -654,7 +666,27 @@ def compute_zeller_osu_score(
     )
 
     if not full_combo:
-        if wrong_math:
+        if shaped:
+            if wrong_math:
+                stage, r_val, grade = "parity_fail", 0.28, "F"
+            else:
+                clamped_cos = max(0.0, min(1.0, cos_sim)) if math.isfinite(cos_sim) else 0.0
+                if not determinism_ok:
+                    stage = "nondeterministic"
+                elif not tail_ok or not pow2_ok or not (math.isfinite(cos_sim) and cos_sim >= min_cos_sim):
+                    stage = "parity_fail"
+                else:
+                    stage = "stress_fail"
+                r_val = min(
+                    0.75,
+                    0.30
+                    + 0.30 * clamped_cos
+                    + 0.12 * int(pow2_ok)
+                    + 0.08 * int(tail_ok)
+                    + 0.05 * int(determinism_ok),
+                )
+                grade = "C" if acc >= 0.45 else "D"
+        elif wrong_math:
             stage, r_val, grade = "parity_fail", 0.01, "F"
         elif not determinism_ok:
             stage = "nondeterministic"
@@ -691,7 +723,14 @@ def compute_zeller_osu_score(
     perf_term = max(-0.35, min(2.50, 1.50 * math.log2(max(spd, 1e-3))))
     roof_bonus = 0.08 if (lang == "cuda" and roofline_pct >= 50.0 and spd >= 1.0) else 0.0
     acc_mult = 0.85 + 0.15 * (acc**3.0)
-    total = round(max(0.65, max(0.65, 1.00 + perf_term + roof_bonus) * acc_mult), 4)
+    if shaped:
+        perf_term_pos = max(0.0, perf_term)
+        if spd >= 1.0:
+            total = round(max(1.00, (1.00 + perf_term_pos + roof_bonus) * acc_mult), 4)
+        else:
+            total = round(max(0.95, (1.00 + max(-0.05, 0.15 * perf_term)) * acc_mult), 4)
+    else:
+        total = round(max(0.65, max(0.65, 1.00 + perf_term + roof_bonus) * acc_mult), 4)
 
     clean_craft = (total_spills == 0) and (not leak_detected)
     if acc >= 0.99 and clean_craft and spd >= 1.50:
@@ -847,6 +886,7 @@ def verify_cuda_candidate(
     timeout_s: int = 45,
     nvcc_bin: str = "auto",
     hw: GPUHardwareProfile | None = None,
+    reward_mode: str = "strict",
 ) -> ZellerVerifyResult:
     """Compile, introspect PTX, verify 4 FP64 regimes, and benchmark a CUDA candidate."""
     profile = hw or detect_hardware_profile()
@@ -870,6 +910,7 @@ def verify_cuda_candidate(
             cos_sim=0.0,
             min_cos_sim=task.min_cos_sim,
             star_rating=task.star_rating,
+            reward_mode=reward_mode,
         )
         res = ZellerVerifyResult(
             task_id=task.task_id,
@@ -951,6 +992,7 @@ def verify_cuda_candidate(
                 cos_sim=0.0,
                 min_cos_sim=task.min_cos_sim,
                 star_rating=task.star_rating,
+                reward_mode=reward_mode,
             )
             res = ZellerVerifyResult(
                 task_id=task.task_id,
@@ -991,6 +1033,7 @@ def verify_cuda_candidate(
                 cos_sim=0.0,
                 min_cos_sim=task.min_cos_sim,
                 star_rating=task.star_rating,
+                reward_mode=reward_mode,
             )
             res = ZellerVerifyResult(
                 task_id=task.task_id,
@@ -1077,6 +1120,7 @@ def verify_cuda_candidate(
                     cos_sim=0.0,
                     min_cos_sim=task.min_cos_sim,
                     star_rating=task.star_rating,
+                    reward_mode=reward_mode,
                 )
                 res = ZellerVerifyResult(
                     task_id=task.task_id,
@@ -1131,6 +1175,7 @@ def verify_cuda_candidate(
                 cos_sim=0.0,
                 min_cos_sim=task.min_cos_sim,
                 star_rating=task.star_rating,
+                reward_mode=reward_mode,
             )
             res = ZellerVerifyResult(
                 task_id=task.task_id,
@@ -1175,6 +1220,7 @@ def verify_cuda_candidate(
                 cos_sim=0.0,
                 min_cos_sim=task.min_cos_sim,
                 star_rating=task.star_rating,
+                reward_mode=reward_mode,
             )
             res = ZellerVerifyResult(
                 task_id=task.task_id,
@@ -1247,6 +1293,7 @@ def verify_cuda_candidate(
             speedup_vs_ref=speedup,
             roofline_pct=roof_pct,
             star_rating=task.star_rating,
+            reward_mode=reward_mode,
         )
         res = ZellerVerifyResult(
             task_id=task.task_id,
@@ -1307,6 +1354,7 @@ def verify_zig_candidate(
     *,
     zig_bin: str = "auto",
     timeout_s: int = 30,
+    reward_mode: str = "strict",
 ) -> ZellerVerifyResult:
     """Audit, compile, leak-check, test, and benchmark a pure-Zig candidate."""
     zig = detect_zig_bin(zig_bin)
@@ -1327,6 +1375,7 @@ def verify_zig_candidate(
             cos_sim=0.0,
             min_cos_sim=task.min_cos_sim,
             star_rating=task.star_rating,
+            reward_mode=reward_mode,
         )
         res = ZellerVerifyResult(
             task_id=task.task_id,
@@ -1388,6 +1437,7 @@ def verify_zig_candidate(
                 cos_sim=0.0,
                 min_cos_sim=task.min_cos_sim,
                 star_rating=task.star_rating,
+                reward_mode=reward_mode,
             )
             res = ZellerVerifyResult(
                 task_id=task.task_id,
@@ -1454,6 +1504,7 @@ def verify_zig_candidate(
                     cos_sim=0.0,
                     min_cos_sim=task.min_cos_sim,
                     star_rating=task.star_rating,
+                    reward_mode=reward_mode,
                 )
                 res = ZellerVerifyResult(
                     task_id=task.task_id,
@@ -1502,6 +1553,7 @@ def verify_zig_candidate(
                 min_cos_sim=task.min_cos_sim,
                 leak_detected=True,
                 star_rating=task.star_rating,
+                reward_mode=reward_mode,
             )
             res = ZellerVerifyResult(
                 task_id=task.task_id,
@@ -1545,6 +1597,7 @@ def verify_zig_candidate(
                 cos_sim=0.0,
                 min_cos_sim=task.min_cos_sim,
                 star_rating=task.star_rating,
+                reward_mode=reward_mode,
             )
             res = ZellerVerifyResult(
                 task_id=task.task_id,
@@ -1607,6 +1660,7 @@ def verify_zig_candidate(
             leak_detected=False,
             speedup_vs_ref=speedup,
             star_rating=task.star_rating,
+            reward_mode=reward_mode,
         )
         res = ZellerVerifyResult(
             task_id=task.task_id,
@@ -1649,6 +1703,19 @@ def verify_zig_candidate(
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+def _resolve_any_task(task: KernelSkillTask | str) -> KernelSkillTask:
+    if not isinstance(task, str):
+        return task
+    try:
+        return get_task_by_id(task)
+    except (KeyError, ValueError):
+        try:
+            from .curriculum_tasks import get_curriculum_task_by_id
+        except ImportError:
+            from curriculum_tasks import get_curriculum_task_by_id  # type: ignore[no-redef]
+        return get_curriculum_task_by_id(task)
+
+
 def verify_candidate(
     task: KernelSkillTask | str,
     code_str: str,
@@ -1658,15 +1725,17 @@ def verify_candidate(
     zig_bin: str = "auto",
     timeout_s: int | None = None,
     hw: GPUHardwareProfile | None = None,
+    reward_mode: str = "strict",
 ) -> ZellerVerifyResult:
     """Dispatch verification to the CUDA or Zig verifier based on `task.lang`."""
-    resolved = get_task_by_id(task) if isinstance(task, str) else task
+    resolved = _resolve_any_task(task)
     if resolved.lang == "zig":
         return verify_zig_candidate(
             resolved,
             code_str,
             zig_bin=zig_bin,
             timeout_s=timeout_s if timeout_s is not None else 30,
+            reward_mode=reward_mode,
         )
     return verify_cuda_candidate(
         resolved,
@@ -1675,6 +1744,7 @@ def verify_candidate(
         nvcc_bin=nvcc_bin,
         timeout_s=timeout_s if timeout_s is not None else 45,
         hw=hw,
+        reward_mode=reward_mode,
     )
 
 
@@ -1825,15 +1895,190 @@ def run_self_test(
     return 0 if (all_ok and probes_ok) else 1
 
 
+def _run_shaped_negative_probes(
+    *,
+    arch: str,
+    nvcc_bin: str,
+    zig_bin: str,
+    hw: GPUHardwareProfile,
+) -> tuple[list[tuple[str, bool, str]], bool]:
+    try:
+        from .curriculum_tasks import get_curriculum_task_by_id
+    except ImportError:
+        from curriculum_tasks import get_curriculum_task_by_id  # type: ignore[no-redef]
+
+    probes: list[tuple[str, bool, str]] = []
+    vec_add = get_curriculum_task_by_id("r0_cuda_vec_add_f32")
+    dot_zig = get_curriculum_task_by_id("r0_zig_dot_f32")
+
+    # 1. Audit fail -> 0.0000
+    bad_audit = "```cuda\n#include <cublas_v2.h>\n__global__ void k() {}\nextern \"C\" int k2c_vec_add_f32(void* s, const float* a, const float* b, float* y, int n) { cublasHandle_t h; cublasCreate(&h); k<<<1,1>>>(); return 0; }\n```"
+    r_aud = verify_cuda_candidate(vec_add, bad_audit, arch=arch, nvcc_bin=nvcc_bin, hw=hw, reward_mode="shaped")
+    probes.append((
+        "shaped_audit_fail",
+        (not r_aud.audit_ok) and r_aud.reward == 0.0 and not r_aud.passed,
+        f"stage={r_aud.stage_reached} reward={r_aud.reward}",
+    ))
+
+    # 2. Compile error -> 0.1000
+    bad_comp = "```cuda\n#include <cuda_runtime.h>\n__global__ void k(float* y) { BROKEN SYNTAX ;;; }\nextern \"C\" int k2c_vec_add_f32(void* s, const float* a, const float* b, float* y, int n) { k<<<1,1>>>(y); return 0; }\n```"
+    r_cmp = verify_cuda_candidate(vec_add, bad_comp, arch=arch, nvcc_bin=nvcc_bin, hw=hw, reward_mode="shaped")
+    probes.append((
+        "shaped_compile_error",
+        r_cmp.audit_ok and (not r_cmp.compile_ok) and r_cmp.reward == 0.10 and not r_cmp.passed,
+        f"stage={r_cmp.stage_reached} reward={r_cmp.reward}",
+    ))
+
+    # 3. Zig memory leak -> 0.1500
+    leaky_zig = dot_zig.reference_solution.replace(
+        "pub fn dotF32(a: []const f32, b: []const f32) f32 {",
+        "const _sl = @import(\"std\");\nvar _lk: bool = false;\npub fn dotF32(a: []const f32, b: []const f32) f32 {\n    if (!_lk) { _lk = true; _ = _sl.testing.allocator.alloc(u8, 32) catch {}; }",
+    )
+    r_lk = verify_zig_candidate(dot_zig, leaky_zig, zig_bin=zig_bin, reward_mode="shaped")
+    probes.append((
+        "shaped_zig_memory_leak",
+        r_lk.leak_detected and r_lk.reward == 0.15 and not r_lk.passed,
+        f"stage={r_lk.stage_reached} leak={r_lk.leak_detected} reward={r_lk.reward}",
+    ))
+
+    # 4. CUDA wrong math -> 0.2800
+    wrong_math = vec_add.reference_solution.replace("y[i] = a[i] + b[i];", "y[i] = 0.0f;")
+    r_wm = verify_cuda_candidate(vec_add, wrong_math, arch=arch, nvcc_bin=nvcc_bin, hw=hw, reward_mode="shaped")
+    probes.append((
+        "shaped_wrong_math",
+        r_wm.compile_ok and (not r_wm.passed) and r_wm.reward == 0.28,
+        f"stage={r_wm.stage_reached} cos={r_wm.cos_sim:.4f} reward={r_wm.reward}",
+    ))
+
+    # 5. CUDA partial tail bug -> (0.30, 0.75] and passed=False
+    add_relu = get_curriculum_task_by_id("r1_cuda_fused_add_relu_bf16")
+    tail_bug = add_relu.reference_solution.replace(
+        "if (i < n) {",
+        "if (i < n - 1) {",
+    )
+    r_tb = verify_cuda_candidate(add_relu, tail_bug, arch=arch, nvcc_bin=nvcc_bin, hw=hw, reward_mode="shaped")
+    probes.append((
+        "shaped_partial_tail_bug",
+        r_tb.compile_ok and (not r_tb.passed) and r_tb.pow2_ok and (not r_tb.tail_ok) and (0.30 < r_tb.reward <= 0.75),
+        f"stage={r_tb.stage_reached} pow2={r_tb.pow2_ok} tail={r_tb.tail_ok} cos={r_tb.cos_sim:.5f} reward={r_tb.reward}",
+    ))
+
+    # 6. Passing reference -> >= 0.95
+    r_ok = verify_cuda_candidate(vec_add, vec_add.reference_solution, arch=arch, nvcc_bin=nvcc_bin, hw=hw, reward_mode="shaped")
+    probes.append((
+        "shaped_pass_margin",
+        r_ok.passed and r_ok.reward >= 0.95 and (r_ok.reward - r_tb.reward >= 0.20 - 1e-6),
+        f"stage={r_ok.stage_reached} reward={r_ok.reward} margin={r_ok.reward - r_tb.reward:.4f}",
+    ))
+
+    # 7. Zig partial numeric / tail bug? Wait — also verify monotonic ordering across all 6 stages
+    mono_ok = (r_aud.reward < r_cmp.reward < r_lk.reward < r_wm.reward < r_tb.reward < r_ok.reward)
+    probes.append((
+        "shaped_strict_monotonic",
+        mono_ok,
+        f"{r_aud.reward:.2f} < {r_cmp.reward:.2f} < {r_lk.reward:.2f} < {r_wm.reward:.2f} < {r_tb.reward:.4f} < {r_ok.reward:.4f}",
+    ))
+
+    return probes, all(ok for _, ok, _ in probes)
+
+
+def run_curriculum_self_test(
+    *,
+    arch: str = "auto",
+    nvcc_bin: str = "auto",
+    zig_bin: str = "auto",
+    json_out: str | None = None,
+) -> int:
+    """Verify all 42 Rung-0 + Rung-1 curriculum reference solutions + shaped-mode probes live."""
+    try:
+        from .curriculum_tasks import ALL_CURRICULUM_TASKS
+    except ImportError:
+        from curriculum_tasks import ALL_CURRICULUM_TASKS  # type: ignore[no-redef]
+
+    hw = detect_hardware_profile()
+    eff_arch = hw.sm_arch if arch == "auto" else arch
+    print(f"ZellerKernelGym v2 --curriculum-self-test | {hw.prompt_header()} | arch={eff_arch}")
+    print(f"nvcc={detect_nvcc_bin(nvcc_bin)} | zig={detect_zig_bin(zig_bin)} | tasks={len(ALL_CURRICULUM_TASKS)}")
+    print("-" * 124)
+    print(
+        f"{'task_id':32s} {'skill':18s} {'split':6s} {'regs':>4s} {'sp':>3s} "
+        f"{'cos':>8s} {'latency':>13s} {'rew':>7s} {'grade':>5s} {'ok':>4s}"
+    )
+    print("-" * 124)
+
+    results: list[ZellerVerifyResult] = []
+    all_ok = True
+    for task in ALL_CURRICULUM_TASKS:
+        res = verify_candidate(
+            task,
+            task.reference_solution,
+            arch=arch,
+            nvcc_bin=nvcc_bin,
+            zig_bin=zig_bin,
+            hw=hw,
+            reward_mode="shaped",
+        )
+        results.append(res)
+        if task.lang == "cuda":
+            sp = res.total_spill_stores + res.total_spill_loads
+            task_ok = res.passed and res.cos_sim >= 0.995 and sp == 0 and res.reward >= 0.95
+            lat_s = f"{res.cand_ms:.4f} ms"
+            regs_s, sp_s = str(res.max_regs), str(sp)
+        else:
+            task_ok = res.passed and res.cos_sim >= 0.999 and (not res.leak_detected) and res.reward >= 0.95
+            lat_s = f"{res.cand_ns:.1f} ns/op"
+            regs_s, sp_s = "-", "0L" if not res.leak_detected else "LK"
+        if not task_ok:
+            all_ok = False
+        print(
+            f"{task.task_id:32s} {task.skill:18s} {task.split:6s} {regs_s:>4s} {sp_s:>3s} "
+            f"{res.cos_sim:8.5f} {lat_s:>13s} {res.reward:7.4f} {res.osu_grade:>5s} {'PASS' if task_ok else 'FAIL':>4s}"
+        )
+        if not task_ok:
+            print(f"    -> {res.repair_prompt}")
+
+    print("-" * 124)
+    probes, probes_ok = _run_shaped_negative_probes(arch=arch, nvcc_bin=nvcc_bin, zig_bin=zig_bin, hw=hw)
+    for name, ok, info in probes:
+        print(f"SHAPED PROBE {name:28s}: {'PASS' if ok else 'FAIL'} ({info})")
+    print("-" * 124)
+    n_pass = sum(1 for r in results if r.passed)
+    print(f"Curriculum Summary: {n_pass}/{len(results)} tasks passed | shaped_probes={'PASS' if probes_ok else 'FAIL'}")
+
+    if json_out:
+        Path(json_out).write_text(
+            json.dumps(
+                {
+                    "hardware": asdict(hw),
+                    "n_tasks": len(results),
+                    "n_passed": n_pass,
+                    "results": [r.to_dict() for r in results],
+                    "shaped_probes": [{"name": n, "ok": ok, "info": info} for n, ok, info in probes],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    return 0 if (all_ok and probes_ok) else 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="ZellerKernelGym v2 CLI")
-    parser.add_argument("--self-test", action="store_true", help="Verify all tasks and anti-cheat probes")
+    parser.add_argument("--self-test", action="store_true", help="Verify all Rung-2 tasks and strict anti-cheat probes")
+    parser.add_argument("--curriculum-self-test", action="store_true", help="Verify all 42 Rung-0/1 curriculum tasks and shaped probes")
     parser.add_argument("--arch", default="auto", help="CUDA sm arch override (e.g. sm_90a)")
     parser.add_argument("--nvcc", default="auto", help="Path to nvcc binary")
     parser.add_argument("--zig", default="auto", help="Path to zig binary")
     parser.add_argument("--skill", default=None, help="Filter to a single skill")
     parser.add_argument("--json-out", default=None, help="Optional JSON output path")
     args = parser.parse_args(argv)
+    if args.curriculum_self_test:
+        return run_curriculum_self_test(
+            arch=args.arch,
+            nvcc_bin=args.nvcc,
+            zig_bin=args.zig,
+            json_out=args.json_out,
+        )
     if args.self_test:
         return run_self_test(
             arch=args.arch,
@@ -1842,7 +2087,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             skill_filter=args.skill,
             json_out=args.json_out,
         )
-    print(f"Loaded {len(ALL_SKILL_TASKS)} tasks across 3 skills. Pass --self-test to verify.")
+    print(f"Loaded {len(ALL_SKILL_TASKS)} tasks across 3 skills. Pass --self-test or --curriculum-self-test to verify.")
     return 0
 
 
